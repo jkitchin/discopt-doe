@@ -26,6 +26,7 @@ parts:
   - caption: Active-Learning Optimization
     chapters:
       - file: notebooks/active-learning
+      - file: notebooks/categorical-descriptors
   - caption: Appendix
     chapters:
       - file: references

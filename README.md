@@ -122,6 +122,18 @@ result = optimize_round(
 print(result.next_designs)
 ```
 
+Choosing among solvents, ligands or other named options: give each option a few
+numbers that describe it, and a run with one informs the choice of similar ones
+(the idea of [Gryffin](https://doi.org/10.1063/5.0048164)). Use
+`categorical={"solvent": [...]}` when you have no such numbers.
+
+```python
+result = optimize_round(
+    workbook="opt.xlsx",
+    descriptors={"solvent": {"THF": [7.6, 1.8], "DMF": [36.7, 3.8], "water": [78.4, 1.9]}},
+)
+```
+
 Several objectives at once -- with a mechanistic model, or trading information
 against cost:
 
@@ -399,6 +411,9 @@ here are deliberately introductory; for production campaigns these are stronger.
 - [**BayBE**](https://emdgroup.github.io/baybe/) — Bayesian experimental design
   aimed squarely at chemistry and formulation, with good handling of categorical
   and mixture-like search spaces.
+- [**Gryffin**](https://github.com/aspuru-guzik-group/gryffin) — Bayesian
+  optimization of categorical variables guided by descriptors, which it can also
+  recombine as data come in; see `benchmarks/gryffin_comparison/REPORT.md`.
 - [**SMT**](https://smt.readthedocs.io/) — surrogate modelling toolbox, including
   sampling plans and gradient-enhanced models.
 

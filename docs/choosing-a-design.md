@@ -265,7 +265,10 @@ separate them, and the diagnostics say so before you spend the runs.
 about the model that gets you there, run active-learning rounds instead: fit a
 surrogate to what you have, propose the next batch by an acquisition function,
 repeat {cite:p}`Jones1998,Snoek2012,Rasmussen2006`. That is `discopt doe
-optimize`, worked through in {doc}`notebooks/active-learning`.
+optimize`, worked through in {doc}`notebooks/active-learning`. To choose among
+named options (solvents, ligands, catalysts), use `optimize_round` from Python and
+describe each option with a few numbers {cite:p}`hase2021-gryffin`; see
+{doc}`notebooks/categorical-descriptors`.
 
 **Several runs at once.** With parallel capacity, design the batch jointly
 rather than one point at a time — the information matrix is additive over

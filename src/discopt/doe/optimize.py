@@ -114,11 +114,30 @@ times P(feasible); Schonlau, Welch & Jones 1998; Gramacy et al. 2016).
 Categorical and mixed-input factors
 -----------------------------------
 
-The driver currently expects every input column in the workbook to be
-numeric (it builds an X matrix). If you have categorical factors,
-encode them upstream as 0/1 indicator columns or a small integer
-code, and add the encoded columns to the workbook's ``input_specs``.
-Future versions may auto-encode at the adapter boundary.
+Declare a factor that takes one of a fixed set of values (a catalyst, a
+solvent) with ``categorical={"solvent": ["THF", "DMF", ...]}``. By default its
+levels are one-hot encoded, which makes every pair equally different: a run in
+one solvent says nothing about which untried solvent to prefer.
+
+If you know numbers that make levels *similar* -- polarity, pKa, a cone angle --
+pass them as ``descriptors={"solvent": {"THF": [7.6, 1.75], ...}}``. The
+surrogate then counts levels with similar properties as close, so one run
+informs its neighbours and untried levels are ranked. The one-hot columns are
+kept alongside, because properties rarely explain everything a level does: with
+them the search falls back to roughly one-hot performance when the descriptors
+turn out to be irrelevant, instead of being misled. ``level_effects=False``
+drops them, which is faster only if the descriptors are known to be nearly
+sufficient. The idea is that of the static formulation of Gryffin (Hase et al.
+2021), used here with a Gaussian process instead of Gryffin's kernel-density
+surrogate; ``benchmarks/gryffin_comparison`` has the numbers. Gryffin's *dynamic*
+formulation, which learns new combinations of the descriptors, is not
+implemented; the ``"gp"`` preset can only weight the descriptors you supply,
+through its per-input length-scales.
+
+Runs already in the workbook are not proposed again unless
+``allow_repeats=True``. This matters when the candidate pool is finite (all
+factors categorical, or explicit ``candidates``), where a surrogate that allows
+for measurement noise can otherwise ask for the incumbent over and over.
 
 Quick start
 -----------
@@ -144,6 +163,10 @@ References
   methodology.
 * Snoek, Larochelle, Adams (2012). *Practical Bayesian Optimization
   of Machine Learning Algorithms.* NeurIPS. -- modern BO recipes.
+* Hase, Aldeghi, Hickman, Roch, Aspuru-Guzik (2021). *Gryffin: An
+  algorithm for Bayesian optimization of categorical variables informed
+  by expert knowledge.* Appl. Phys. Rev. 8:031406. -- descriptors for
+  categorical factors.
 """
 
 from __future__ import annotations
@@ -322,6 +345,55 @@ def _objective_matrix(
     return np.column_stack(columns)
 
 
+def _level_key(level: Any) -> str:
+    """A level's identity as text. A numeric 5 may come back from Excel as 5.0."""
+    if isinstance(level, (int, float, np.number)) and not isinstance(level, bool):
+        return f"{float(level):.12g}"
+    return str(level)
+
+
+def _descriptor_features(
+    name: str, levels: Sequence[Any], table: Mapping[Any, Any], level_effects: bool
+) -> np.ndarray:
+    """One row per level: scaled descriptors, then indicators if ``level_effects``."""
+    by_key = {_level_key(level): values for level, values in table.items()}
+    missing = [level for level in levels if _level_key(level) not in by_key]
+    extra = sorted(set(by_key) - set(map(_level_key, levels)))
+    if missing or extra:
+        raise ValueError(
+            f"descriptors for {name!r} must cover exactly its levels: "
+            f"missing {missing}, not a level {extra}"
+        )
+    values = [by_key[_level_key(level)] for level in levels]
+    if all(isinstance(v, Mapping) for v in values):
+        fields = list(values[0])
+        if any(set(v) != set(fields) for v in values):
+            raise ValueError(f"every level of {name!r} needs the same descriptors {fields}")
+        values = [[v[f] for f in fields] for v in values]
+    elif any(isinstance(v, Mapping) for v in values):
+        raise ValueError(f"give the descriptors of {name!r} all as mappings or all as sequences")
+    rows = [np.atleast_1d(np.asarray(v, dtype=float)) for v in values]
+    if any(r.ndim != 1 or r.size == 0 or r.size != rows[0].size for r in rows):
+        raise ValueError(f"every level of {name!r} needs the same number of descriptors")
+    matrix = np.vstack(rows)
+    if not np.all(np.isfinite(matrix)):
+        raise ValueError(f"descriptors for {name!r} contain missing or non-finite values")
+
+    # A descriptor that is the same for every level says nothing about them.
+    matrix = matrix[:, np.ptp(matrix, axis=0) > 0.0]
+    if not level_effects and len(np.unique(matrix, axis=0)) < len(levels):
+        # Levels the surrogate cannot tell apart would look like replicates of one
+        # experiment, and their real difference would be booked as measurement noise.
+        raise ValueError(
+            f"some levels of {name!r} have identical descriptors, so the surrogate could "
+            "not tell them apart; add a descriptor that separates them, or keep "
+            "level_effects=True"
+        )
+    if matrix.shape[1]:
+        matrix = (matrix - matrix.mean(axis=0)) / matrix.std(axis=0) / math.sqrt(matrix.shape[1])
+    return np.hstack([matrix, np.eye(len(levels))]) if level_effects else matrix
+
+
 class _InputEncoder:
     """Turns run dicts into the numeric matrix a surrogate sees, and back.
 
@@ -331,6 +403,16 @@ class _InputEncoder:
     that level 1 lies between the other two and is equally far from each. The
     honest encoding is **one-hot**: one indicator column per level, so every
     pair of levels is the same distance apart and none is between any others.
+
+    With ``descriptors`` for a factor, columns that place its levels in
+    descriptor space are added to the indicators, so levels with similar
+    properties are closer than others and a run at one informs the rest. The
+    indicators stay so that a level can still differ from its neighbours in ways
+    the descriptors miss; ``level_effects=False`` drops them. Each descriptor is
+    standardized over the levels, and the descriptor columns are divided by the
+    square root of their number. The mean squared distance between levels then
+    does not grow with the number of descriptors, so a factor described by ten
+    numbers does not outweigh one described by two.
 
     Continuous inputs are standardized (mean 0, sd 1) when asked; the indicator
     columns are left alone, since their scale already is the distance between
@@ -342,17 +424,30 @@ class _InputEncoder:
         names: Sequence[str],
         categorical: Mapping[str, Sequence[Any]] | None,
         standardize: bool,
+        descriptors: Mapping[str, Mapping[Any, Any]] | None = None,
+        level_effects: bool = True,
     ) -> None:
         self.names = list(names)
         self.categorical = {str(k): list(v) for k, v in (categorical or {}).items()}
+        # A descriptor table already lists the levels, so it can declare the factor.
+        for name, table in (descriptors or {}).items():
+            self.categorical.setdefault(str(name), list(table))
         unknown = [k for k in self.categorical if k not in self.names]
         if unknown:
             raise ValueError(f"categorical factor(s) {unknown} are not inputs {self.names}")
         for name, levels in self.categorical.items():
             if len(levels) < 2:
                 raise ValueError(f"categorical factor {name!r} needs at least two levels")
-            if len(set(map(str, levels))) != len(levels):
+            if len(set(map(_level_key, levels))) != len(levels):
                 raise ValueError(f"categorical factor {name!r} has repeated levels")
+        # One row of surrogate features per level: indicators and/or descriptors.
+        self._level_features = {
+            name: np.eye(len(levels)) for name, levels in self.categorical.items()
+        }
+        for name, table in (descriptors or {}).items():
+            self._level_features[str(name)] = _descriptor_features(
+                str(name), self.categorical[str(name)], table, level_effects
+            )
         self.continuous = [n for n in self.names if n not in self.categorical]
         self.standardize = bool(standardize)
         self._mu: np.ndarray | None = None
@@ -375,7 +470,7 @@ class _InputEncoder:
         return self
 
     def encode(self, rows: Sequence[Mapping[str, Any]]) -> np.ndarray:
-        """``(n, d)`` features: standardized continuous columns, then indicators."""
+        """``(n, d)`` features: standardized continuous columns, then the level features."""
         if self._mu is None:
             raise RuntimeError("encoder used before fit")
         blocks = []
@@ -383,17 +478,35 @@ class _InputEncoder:
             values = np.array([[float(r[n]) for n in self.continuous] for r in rows], dtype=float)
             blocks.append((values - self._mu) / self._sd)
         for name, levels in self.categorical.items():
-            keys = [str(level) for level in levels]
-            indicator = np.zeros((len(rows), len(levels)), dtype=float)
-            for i, row in enumerate(rows):
-                value = str(row[name])
-                if value not in keys:
+            position = {_level_key(level): i for i, level in enumerate(levels)}
+            index = []
+            for row in rows:
+                key = _level_key(row[name])
+                if key not in position:
                     raise ValueError(
                         f"run has {name}={row[name]!r}, which is not one of its levels {levels}"
                     )
-                indicator[i, keys.index(value)] = 1.0
-            blocks.append(indicator)
+                index.append(position[key])
+            blocks.append(self._level_features[name][index])
         return np.hstack(blocks) if blocks else np.zeros((len(rows), 0))
+
+    def run_key(self, row: Mapping[str, Any]) -> tuple[Any, ...] | None:
+        """A hashable identity for a run's settings; None if any is blank or unreadable."""
+        key: list[Any] = []
+        for name in self.names:
+            value = row.get(name)
+            if value is None:
+                return None
+            if name in self.categorical:
+                key.append(_level_key(value))
+                continue
+            try:
+                # 12 significant digits: enough to tell settings apart, few
+                # enough to survive a round trip through a spreadsheet.
+                key.append(float(f"{float(value):.12g}"))
+            except (TypeError, ValueError):
+                return None
+        return tuple(key)
 
 
 def optimize_round(
@@ -415,6 +528,9 @@ def optimize_round(
     feasibility_column: str | None = None,
     categorical: Mapping[str, Sequence[Any]] | None = None,
     objectives: Sequence[str] | Mapping[str, str] | None = None,
+    descriptors: Mapping[str, Mapping[Any, Sequence[float] | Mapping[str, float]]] | None = None,
+    level_effects: bool = True,
+    allow_repeats: bool = False,
 ) -> OptimizationRoundResult:
     """Propose the next batch of experiments using an active-learning surrogate.
 
@@ -481,6 +597,27 @@ def optimize_round(
         proposed on its merits. Coding them as 0, 1, 2 instead would assert an
         ordering and a spacing the chemistry does not have. The levels are
         written back to the workbook as given, not as numbers.
+    descriptors : mapping name -> {level: numbers}, optional
+        Numeric properties of a categorical factor's levels, e.g.
+        ``{"solvent": {"THF": [7.6, 1.75], "DMF": [36.7, 3.82]}}``, or
+        ``{"THF": {"dielectric": 7.6, "dipole": 1.75}, ...}`` with names. The
+        surrogate then sees the (standardized) properties next to the one-hot
+        indicators, so a run at one level informs similar ones. Every level
+        needs the same descriptors. A factor given here need not be repeated in
+        ``categorical``; factors without descriptors stay one-hot. Descriptors
+        help to the extent that the response varies smoothly with them.
+    level_effects : bool, default True
+        Keep the one-hot columns of a factor that has ``descriptors``, so a level
+        can differ from its neighbours in ways the descriptors do not capture.
+        With False the surrogate sees only the descriptors: faster when they
+        explain the response almost completely, and much slower than one-hot
+        when they do not. No two levels may then share all their descriptors.
+    allow_repeats : bool, default False
+        By default, settings already in the workbook (completed, failed or
+        still pending) are not proposed again. Pass True to let the acquisition
+        choose to replicate a run, which can be worthwhile when the measurement
+        is noisy. If fewer new candidates remain than ``batch_size``, the batch
+        is shortened with a warning; if none remain, ``ValueError`` is raised.
     feasibility_column : str, optional
         A workbook column marking each finished run as feasible (1, True,
         "yes") or not (0, False, "no", "fail", "infeasible").
@@ -503,7 +640,7 @@ def optimize_round(
 
     specs = wb.input_specs()
     names = list(input_names) if input_names is not None else [s.name for s in specs]
-    categorical_names = set(categorical or {})
+    categorical_names = {str(k) for k in (*(categorical or {}), *(descriptors or {}))}
     if bounds is None:
         # A categorical factor has levels, not a range, so it needs no bounds --
         # and it may be a plain column rather than a declared input. Its row is
@@ -543,7 +680,8 @@ def optimize_round(
             "column before calling optimize_round"
         )
 
-    encoder = _InputEncoder(names, categorical, standardize_inputs).fit(completed)
+    encoder = _InputEncoder(names, categorical, standardize_inputs, descriptors, level_effects)
+    encoder.fit(completed)
     X = encoder.encode(completed)
     if objective_senses:
         Y = _objective_matrix(completed, objective_senses)
@@ -567,6 +705,21 @@ def optimize_round(
     )
     if not candidate_rows:
         raise ValueError("the candidate pool is empty")
+    if not allow_repeats:
+        done = {encoder.run_key(r) for r in all_rows} - {None}
+        candidate_rows = [r for r in candidate_rows if encoder.run_key(r) not in done]
+        if not candidate_rows:
+            raise ValueError(
+                "every candidate is already in the workbook, so there is nothing new to "
+                "propose; pass allow_repeats=True to replicate runs"
+            )
+    n_picks = min(int(batch_size), len(candidate_rows))
+    if n_picks < int(batch_size):
+        warnings.warn(
+            f"only {n_picks} candidate(s) left to propose; batch_size={int(batch_size)} "
+            "was shortened",
+            stacklevel=2,
+        )
     candidates_std = encoder.encode(candidate_rows)
 
     # Unknown constraints: P(feasible) from a classifier on feasible vs failed runs.
@@ -602,7 +755,8 @@ def optimize_round(
     y_fantasy = y.copy()
     incumbent_for_acq = incumbent_y if incumbent_y is not None else float(np.max(y))
 
-    for _ in range(int(batch_size)):
+    available = np.ones(len(candidate_rows), dtype=bool)
+    for _ in range(n_picks):
         if Y is not None:
             # ParEGO: a fresh weight vector per requested run. The spread of a
             # batch comes from the spread of the weights, so the fantasy
@@ -632,9 +786,11 @@ def optimize_round(
                 scores = scores * p_feasible
             else:  # signed scores (UCB, steepest ascent): drop likely failures
                 scores = np.where(p_feasible >= 0.5, scores, -np.inf)
-        if chosen_idx:
-            scores[chosen_idx] = -np.inf
-        pick = int(np.argmax(scores))
+        # Choose among the rows not yet picked, rather than masking with -inf: the
+        # feasibility screen may already have put every remaining score at -inf.
+        open_idx = np.flatnonzero(available)
+        pick = int(open_idx[np.argmax(scores[open_idx])])
+        available[pick] = False
         chosen_idx.append(pick)
         chosen_scores.append(float(scores[pick]))
 
@@ -664,7 +820,7 @@ def optimize_round(
         {
             "criterion": crit.value,
             "acquisition": acquisition if isinstance(acquisition, str) else acq_fn.__name__,
-            "batch_size": int(batch_size),
+            "batch_size": n_picks,
             "n_completed": len(completed),
             "surrogate_mode": getattr(s, "mode", None),
         },

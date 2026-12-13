@@ -1,0 +1,26 @@
+441 candidates, 5 random starting runs, 20 seeds
+explored % = runs until the optimum was measured / candidates
+
+surface  mode              rho  found  mean %   sem  median
+dejong   onehot-repeats          6/20 >  27.4   2.6    34.0
+dejong   onehot                 20/20     7.3   0.7     7.5
+dejong   descriptors       1.0  20/20     3.7   0.2     3.6
+dejong   descriptors-only  1.0  20/20     2.1   0.1     2.0
+ackley   onehot-repeats          2/20 >  32.1   1.6    34.0
+ackley   onehot                 20/20     7.9   0.7     8.2
+ackley   descriptors       1.0  20/20     3.9   0.5     3.3
+ackley   descriptors-only  1.0  20/20     2.8   0.2     2.6
+slope    onehot-repeats          3/20 >  31.2   1.9    34.0
+slope    onehot                 20/20     7.0   0.5     7.4
+slope    descriptors       1.0  20/20     1.5   0.0     1.4
+slope    descriptors-only  1.0  20/20     1.4   0.0     1.4
+slope    descriptors       0.9  20/20     2.7   0.2     2.6
+slope    descriptors       0.8  20/20     3.9   0.4     3.9
+slope    descriptors       0.5  20/20     6.3   0.7     6.6
+slope    descriptors       0.2  20/20     6.9   0.7     6.2
+slope    descriptors       0.0  20/20     8.0   0.6     8.5
+slope    descriptors-only  0.9  20/20     5.4   1.6     2.6
+slope    descriptors-only  0.8  20/20     9.3   2.4     4.0
+slope    descriptors-only  0.5  20/20    17.6   3.3    10.1
+slope    descriptors-only  0.2  20/20    21.9   3.8    13.8
+slope    descriptors-only  0.0  20/20    28.4   3.8    27.0

@@ -12,7 +12,10 @@ different question:
    active-learning round: fit a surrogate to the experiments completed so
    far, recommend the next batch via an acquisition function (expected
    improvement, UCB, steepest ascent) {cite:p}`Jones1998,Snoek2012`, and
-   append the batch to an Excel workbook for execution.
+   append the batch to an Excel workbook for execution. Named options such as
+   solvents or catalysts can carry descriptors, so that similar ones inform each
+   other {cite:p}`hase2021-gryffin`; see
+   {doc}`notebooks/categorical-descriptors`.
 
 2. **"Does this factor matter?"** — 2-level full and fractional factorial
    screening designs {cite:p}`BoxHunter2005,Montgomery2017`, signed
