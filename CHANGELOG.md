@@ -7,12 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Descriptors for categorical factors.** `optimize_round(descriptors={"solvent":
+  {"THF": [7.6, 1.8], ...}})` tells the surrogate which levels are alike, so a run
+  at one informs similar ones and untried levels can be ranked. This is the idea
+  of Gryffin's static formulation (Häse et al. 2021, doi:10.1063/5.0048164). The
+  one-hot columns are kept next to the descriptors, so uninformative descriptors
+  do little harm; `level_effects=False` drops them. New notebook
+  *Choosing a Solvent* and `benchmarks/gryffin_comparison`.
+- `optimize_round(allow_repeats=True)` lets the acquisition replicate a run (see
+  below).
+
 ### Changed
 - **Requires discopt 0.15.** The dependency floor is now `discopt[jax]>=0.15`
   (which pulls `pounce-solver>=0.20`), and the lockfile resolves `discopt`
   0.15.0, `pounce-solver` 0.20.0 and `highspy` 1.16.1.
   The import-time version check (`_MIN_DISCOPT`) now matches, so an older
   discopt fails at `import discopt.doe` with an upgrade message.
+- **`optimize_round` no longer proposes settings already in the workbook**
+  (completed, failed or pending). On a finite candidate pool it could ask for the
+  incumbent again and again and never reach the optimum. If fewer new candidates
+  remain than `batch_size` the batch is shortened with a warning, and if none
+  remain a `ValueError` is raised. Pass `allow_repeats=True` for the old behaviour.
+
+### Fixed
+- When every remaining candidate looked infeasible, a batch could contain the same
+  run more than once.
+- A categorical level given as `5` is recognised when Excel returns `5.0`.
 
 ## [0.7.1] - 2026-11-23
 

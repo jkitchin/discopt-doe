@@ -449,9 +449,12 @@ There is no fixed budget. Common heuristics:
 
 ### Limitations of the current implementation
 
-* Inputs must be numeric in the workbook. Encode categorical
-  factors as 0/1 indicators upstream.
-* Constraints other than the input box bounds are not yet supported.
+* Categorical factors need `categorical=` (and, when you have them,
+  `descriptors=`), which the Python API takes but the command line does not.
+  See [](categorical-descriptors.ipynb).
+* Known constraints other than box bounds go in through `candidates=` or a
+  `candidate_sampler`; failed runs marked with `infeasible_runs=` or
+  `feasibility_column=` are learned from.
 * The greedy mean-imputation batch construction is fast but
   suboptimal for very large batches; for $\\text{batch} > 8$
   consider running rounds with smaller batches more often.
