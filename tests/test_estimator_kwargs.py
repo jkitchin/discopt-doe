@@ -17,7 +17,11 @@ from discopt.estimate import EstimationResult
 import discopt.doe.discrimination_sequential as dseq
 import discopt.doe.sequential as seq
 from discopt.doe import mse_subset_selection, profile_all, profile_likelihood
-from discopt.doe._estimation import DevianceFunction, estimate_parameters, estimator_options
+from discopt.doe._estimation import (
+    DevianceFunction,
+    _validate_estimator_kwargs,
+    estimate_parameters,
+)
 from discopt.doe.runs import _FitStatus
 
 OPTS = {"solver_options": {"pounce_options": {"hessian_approximation": "limited-memory"}}}
@@ -142,10 +146,10 @@ def test_keys_the_loop_sets_are_refused(call, key):
     assert exp.calls == []
 
 
-def test_estimator_options_rejects_a_non_mapping():
+def test_estimator_kwargs_must_be_a_mapping():
     with pytest.raises(TypeError, match="mapping"):
-        estimator_options([("solver_options", {})])
-    assert estimator_options(None) == {}
+        _validate_estimator_kwargs([("solver_options", {})])
+    assert _validate_estimator_kwargs(None) == {}
 
 
 class _Stop(Exception):
@@ -185,4 +189,104 @@ def test_sequential_discrimination_forwards_options(monkeypatch):
             {"x": (0.0, 1.0)},
             estimator_kwargs=OPTS,
         )
+    assert seen[0]["solver_options"] == OPTS["solver_options"]
+
+
+class StrictLinearFit(LinearFit):
+    """Like LinearFit, but rejects unknown keywords as the base estimator does."""
+
+    def estimate(self, data, *, initial_guess=None, fixed_parameters=None, solver_options=None):
+        kw = {} if solver_options is None else {"solver_options": solver_options}
+        return super().estimate(
+            data, initial_guess=initial_guess, fixed_parameters=fixed_parameters, **kw
+        )
+
+
+def test_combination_profile_accepts_wrapper_options():
+    """n_starts is for the global fit; the fixed-fit evaluations must not receive it."""
+    exp = StrictLinearFit()
+    prof = profile_likelihood(
+        exp, exp.data(), expression="a + b", estimator_kwargs={"n_starts": 2, **OPTS}
+    )
+    assert prof.ci_lower is not None and prof.ci_upper is not None
+    assert _all_carry(exp.calls)
+
+
+def test_combination_profile_end_to_end_forwards_options():
+    exp = LinearFit()
+    profile_likelihood(exp, exp.data(), expression="a + b", estimator_kwargs=OPTS)
+    assert len(exp.calls) > 2
+    assert _all_carry(exp.calls)
+
+
+def test_mse_subset_selection_uses_plain_fixed_fits_for_a_black_box():
+    """A model with no compiled deviance gets one fixed-parameter fit per subset size."""
+    exp = LinearFit()
+    mse_subset_selection(
+        exp, exp.data(), {"a": 1.0, "b": 2.0}, ranking=["b", "a"], estimator_kwargs=OPTS
+    )
+    assert len(exp.calls) == 2
+    assert _all_carry(exp.calls)
+
+
+def test_estimability_rank_cutoff_refuses_estimator_kwargs():
+    from discopt.doe import estimability_rank
+
+    with pytest.raises(ValueError, match="method='mse'"):
+        estimability_rank(LinearFit(), {"a": 1.0, "b": 2.0}, estimator_kwargs=OPTS)
+
+
+def test_profile_target_forwards_options():
+    from discopt.doe import SymbolicModel, Target, profile_target
+    from discopt.doe.runs import campaign_experiment
+
+    model = SymbolicModel(
+        source="a + b*x", parameter_names=("a", "b"), input_names=("x",), measurement_error=0.1
+    )
+    runs = [{"x": x, "y": 1.0 + 2.0 * x + e} for x, e in zip([0, 1, 2, 3], [0.05, -0.1, 0, 0.1])]
+    camp = campaign_experiment(model, runs)
+    seen: list[dict[str, Any]] = []
+    real = camp.estimate
+
+    def recording(data, **kwargs):
+        seen.append(kwargs)
+        return real(data, **kwargs)
+
+    camp.estimate = recording
+    # A campaign fits with scipy's least_squares, so its solver options are scipy's.
+    scipy_opts = {"solver_options": {"xtol": 1e-12}}
+    check = profile_target(
+        camp,
+        camp.data_from_runs(runs),
+        Target.parameters(["b"]),
+        mode="full",
+        estimator_kwargs=scipy_opts,
+    )
+    assert "b" in check.profiles
+    # A campaign has predict(), so the profile minimizes its deviance directly and
+    # only the global fit goes through the estimator.
+    assert len(seen) == 1
+    assert all(k.get("solver_options") == scipy_opts["solver_options"] for k in seen)
+
+
+def test_sequential_doe_runs_path_goes_through_the_wrapper(monkeypatch):
+    """With initial_runs, wrapper options such as n_starts are honoured, not dropped."""
+    from discopt.doe import SymbolicModel
+
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(seq, "estimate_parameters", _recorder(seen))
+    model = SymbolicModel(
+        source="a + b*x", parameter_names=("a", "b"), input_names=("x",), measurement_error=0.1
+    )
+    runs = [{"x": 0.0, "y": 1.0}, {"x": 1.0, "y": 3.1}]
+    with pytest.raises(_Stop):
+        seq.sequential_doe(
+            model,
+            None,
+            {"a": 0.0, "b": 0.0},
+            {"x": (0.0, 3.0)},
+            initial_runs=runs,
+            estimator_kwargs={"n_starts": 3, **OPTS},
+        )
+    assert seen[0]["n_starts"] == 3
     assert seen[0]["solver_options"] == OPTS["solver_options"]

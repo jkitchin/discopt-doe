@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   620 s to 45 s. Keys the loop sets itself (`initial_guess`, `fixed_parameters`,
   `design`, and `n_starts` for the subset fits) raise a `ValueError` if they
   appear in `estimator_kwargs`. `DevianceFunction` takes `estimator_kwargs` too.
+  It drops the wrapper-only options (`n_starts`, `seed`, `quiet`,
+  `tie_tolerance`) from its fixed-parameter fits.
+
+### Fixed
+- `mse_subset_selection` now runs one plain fixed-parameter fit per subset size
+  when a model has no compiled deviance. The check compared against a path name
+  `DevianceFunction` never sets, so these models ran L-BFGS-B over full solves
+  with finite-difference gradients instead.
 
 ### Changed
 - **Requires discopt 0.15.** The dependency floor is now `discopt[jax]>=0.15`

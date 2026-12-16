@@ -40,8 +40,9 @@ from scipy.stats import chi2
 
 from discopt.doe._estimation import (
     DevianceFunction,
+    FIT_KEYS,
+    _validate_estimator_kwargs,
     estimate_parameters,
-    estimator_options,
     parameter_bounds,
 )
 from discopt.doe._logging import quiet_solver
@@ -97,10 +98,6 @@ class ProfileLikelihoodResult:
     threshold: float
     shape: ProfileShape
     warnings: list[str]
-
-
-# Keys every profile fit sets itself; estimator_kwargs may not repeat them.
-_PROFILE_RESERVED = ("initial_guess", "fixed_parameters", "design")
 
 
 def profile_likelihood(
@@ -182,7 +179,7 @@ def profile_likelihood(
     given = sum(x is not None for x in (parameter_name, expression, function))
     if given != 1:
         raise ValueError("pass exactly one of parameter_name, expression or function")
-    extra = estimator_options(estimator_kwargs, reserved=_PROFILE_RESERVED)
+    extra = _validate_estimator_kwargs(estimator_kwargs, reserved=FIT_KEYS)
     if design:
         extra["design"] = dict(design)
 
@@ -406,7 +403,7 @@ def profile_all(
     with quiet_solver(quiet):
         if initial_estimate is None:
             design = kwargs.get("design")
-            extra = estimator_options(estimator_kwargs, reserved=_PROFILE_RESERVED)
+            extra = _validate_estimator_kwargs(estimator_kwargs, reserved=FIT_KEYS)
             if design:
                 extra["design"] = dict(design)
             initial_estimate = estimate_parameters(experiment, data, **extra)
@@ -968,7 +965,7 @@ def profile_target(
         raise TypeError("profile_target needs a Target (it evaluates the targets nonlinearly)")
     if mode not in ("auto", "quick", "full"):
         raise ValueError(f"mode must be 'auto', 'quick' or 'full', got {mode!r}")
-    extra = estimator_options(estimator_kwargs, reserved=_PROFILE_RESERVED)
+    extra = _validate_estimator_kwargs(estimator_kwargs, reserved=FIT_KEYS)
     if design:
         extra["design"] = dict(design)
     with quiet_solver(quiet):

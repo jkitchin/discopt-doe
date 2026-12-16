@@ -33,7 +33,7 @@ from discopt.doe.discrimination import (
     discriminate_design,
 )
 from discopt.doe.selection import ModelSelectionResult, model_selection
-from discopt.doe._estimation import estimate_parameters, estimator_options
+from discopt.doe._estimation import _validate_estimator_kwargs, estimate_parameters
 from discopt.estimate import EstimationResult, Experiment
 
 
@@ -144,7 +144,7 @@ def sequential_discrimination(
     if n_rounds < 1:
         raise ValueError(f"n_rounds must be >= 1; got {n_rounds}")
 
-    opts = estimator_options(estimator_kwargs, reserved=("initial_guess",))
+    opts = _validate_estimator_kwargs(estimator_kwargs, reserved=("initial_guess",))
     initial_guesses = dict(initial_guesses or {})
     rng = np.random.default_rng(seed)
 

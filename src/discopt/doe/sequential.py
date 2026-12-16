@@ -24,7 +24,7 @@ from discopt.doe.design import (
     optimal_experiment,
 )
 from discopt.doe.targets import Target, TargetPrecision
-from discopt.doe._estimation import estimate_parameters, estimator_options
+from discopt.doe._estimation import _validate_estimator_kwargs, estimate_parameters
 from discopt.estimate import (
     EstimationResult,
     Experiment,
@@ -227,7 +227,7 @@ def sequential_doe(
         raise ValueError(f"experiments_per_round must be >= 1, got {experiments_per_round}")
     if stop_at_tolerance and target is None:
         raise ValueError("stop_at_tolerance needs a target with tolerances")
-    opts = estimator_options(estimator_kwargs, reserved=("initial_guess",))
+    opts = _validate_estimator_kwargs(estimator_kwargs, reserved=("initial_guess",))
     if initial_runs is not None:
         if initial_data:
             raise ValueError("pass either initial_data or initial_runs, not both")
@@ -368,7 +368,10 @@ def _sequential_runs(
     for round_idx in range(n_rounds):
         campaign = campaign_experiment(model, all_runs)
         data = campaign.data_from_runs(all_runs)
-        est = campaign.estimate(data, initial_guess=current_guess, **(estimator_kwargs or {}))
+        # Through the wrapper, so its options (n_starts, ...) work here as with initial_data.
+        est = estimate_parameters(
+            campaign, data, initial_guess=current_guess, **(estimator_kwargs or {})
+        )
         design, round_designs, precision = _round_design(
             design_model,
             est,

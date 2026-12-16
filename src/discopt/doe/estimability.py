@@ -253,7 +253,8 @@ def estimability_rank(
         Observed responses, required for ``method="mse"``.
     estimator_kwargs : mapping, optional
         With ``method="mse"``: passed to every subset fit (see
-        :func:`mse_subset_selection`).
+        :func:`mse_subset_selection`). Any other method fits nothing, so
+        passing it there raises a ``ValueError``.
 
     Returns
     -------
@@ -265,6 +266,8 @@ def estimability_rank(
         raise ValueError(f"method must be 'cutoff' or 'mse', got {method!r}")
     if method == "mse" and data is None:
         raise ValueError("method='mse' needs the observed data (data=...)")
+    if method != "mse" and estimator_kwargs:
+        raise ValueError("estimator_kwargs is only used with method='mse' (which fits the data)")
     if _cache is not None:
         Z, names = _cache
     else:
@@ -332,7 +335,6 @@ def _subset_deviances(
     design_values: Mapping[str, float] | None,
     n_starts: int,
     extra: Mapping[str, Any],
-    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> np.ndarray:
     """Minimized deviance with the top ``k`` of ``ranking`` free, for every ``k``.
 
@@ -348,13 +350,11 @@ def _subset_deviances(
 
     dev: DevianceFunction | None = None
     try:
-        dev = DevianceFunction(
-            experiment, data, nominal, design=design_values, estimator_kwargs=estimator_kwargs
-        )
+        dev = DevianceFunction(experiment, data, nominal, design=design_values)
     except Exception:  # noqa: BLE001 - any build problem: use the estimator
         dev = None
-    if dev is not None and dev.path == "fallback":
-        # The fallback path evaluates through the estimator anyway, so it would
+    if dev is not None and dev.path == "fixed-fit":
+        # The fixed-fit path evaluates through the estimator anyway, so it would
         # be the same work with a worse optimizer.
         dev = None
 
@@ -480,11 +480,9 @@ def mse_subset_selection(
     p = len(ranking)
     if p == 0:
         raise ValueError("no parameters to rank")
-    from discopt.doe._estimation import estimator_options
+    from discopt.doe._estimation import FIT_KEYS, _validate_estimator_kwargs
 
-    opts = estimator_options(
-        estimator_kwargs, reserved=("initial_guess", "fixed_parameters", "n_starts", "design")
-    )
+    opts = _validate_estimator_kwargs(estimator_kwargs, reserved=(*FIT_KEYS, "n_starts"))
     extra: dict[str, Any] = dict(opts)
     if design_values:
         extra["design"] = dict(design_values)
@@ -504,7 +502,6 @@ def mse_subset_selection(
         design_values=design_values,
         n_starts=n_starts,
         extra=extra,
-        estimator_kwargs=opts,
     )
 
     Jp = J[-1]

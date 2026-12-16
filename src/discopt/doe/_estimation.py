@@ -36,6 +36,11 @@ from discopt.doe._logging import quiet_solver
 
 _FIT_ERRORS = (RuntimeError, ValueError, ArithmeticError, np.linalg.LinAlgError)
 
+# Keys a refitting loop sets on each fit itself: estimator_kwargs may not repeat them.
+FIT_KEYS = ("initial_guess", "fixed_parameters", "design")
+# Options of the estimate_parameters wrapper below, not of the estimator it calls.
+_WRAPPER_KEYS = ("n_starts", "seed", "quiet", "tie_tolerance")
+
 
 def estimate_parameters(
     experiment: Any,
@@ -85,7 +90,7 @@ def estimate_parameters(
         return _multistart(experiment, data, n_starts, seed, tie_tolerance, kwargs)
 
 
-def estimator_options(
+def _validate_estimator_kwargs(
     estimator_kwargs: Mapping[str, Any] | None, *, reserved: Sequence[str] = ()
 ) -> dict[str, Any]:
     """Validate the ``estimator_kwargs`` a refitting loop forwards to every fit.
@@ -200,9 +205,7 @@ def _multistart(
     theta_hat = {k: float(v) for k, v in first.parameters.items()}
     bounds = parameter_bounds(experiment, {**guess, **fixed})
     free = [n for n in theta_hat if n not in fixed]
-    passthrough = {
-        k: v for k, v in kwargs.items() if k not in ("initial_guess", "fixed_parameters", "design")
-    }
+    passthrough = {k: v for k, v in kwargs.items() if k not in FIT_KEYS}
     dev = DevianceFunction(experiment, data, theta_hat, design=design, estimator_kwargs=passthrough)
     pos = {n: i for i, n in enumerate(dev.names)}
     base_vec = dev.vector(theta_hat)
@@ -369,7 +372,10 @@ class DevianceFunction:
        with JAX, and the deviance and its gradient are JIT-compiled;
     3. anything else: a fit with every parameter fixed, which evaluates the
        objective through the base estimator (slower, but always available).
-       ``estimator_kwargs`` (e.g. ``solver_options``) are passed to that fit.
+       ``estimator_kwargs`` (e.g. ``solver_options``) are passed to that fit;
+       options of the :func:`estimate_parameters` wrapper (``n_starts``,
+       ``seed``, ``quiet``, ``tie_tolerance``) are dropped, since a fit with
+       every parameter fixed has nothing to restart.
     """
 
     def __init__(
@@ -382,9 +388,11 @@ class DevianceFunction:
         estimator_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         self.experiment = experiment
-        self.estimator_kwargs = estimator_options(
-            estimator_kwargs, reserved=("initial_guess", "fixed_parameters", "design")
-        )
+        self.estimator_kwargs = {
+            k: v
+            for k, v in _validate_estimator_kwargs(estimator_kwargs, reserved=FIT_KEYS).items()
+            if k not in _WRAPPER_KEYS
+        }
         self.data = {k: np.atleast_1d(np.asarray(v, dtype=float)) for k, v in data.items()}
         self.design = dict(design) if design else None
         self.names = list(theta0)
@@ -592,4 +600,4 @@ class DevianceFunction:
         return None if self._grad is None else self._grad(np.asarray(theta, dtype=float))
 
 
-__all__ = ["DevianceFunction", "estimate_parameters", "estimator_options", "parameter_bounds"]
+__all__ = ["DevianceFunction", "estimate_parameters", "parameter_bounds"]
