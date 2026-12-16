@@ -24,7 +24,7 @@ from discopt.doe.design import (
     optimal_experiment,
 )
 from discopt.doe.targets import Target, TargetPrecision
-from discopt.doe._estimation import estimate_parameters
+from discopt.doe._estimation import _validate_estimator_kwargs, estimate_parameters
 from discopt.estimate import (
     EstimationResult,
     Experiment,
@@ -132,6 +132,7 @@ def sequential_doe(
     callback: Callable[[DoERound], None] | None = None,
     target: Target | None = None,
     stop_at_tolerance: bool = False,
+    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> list[DoERound]:
     """Run the full sequential MBDoE loop.
 
@@ -207,6 +208,11 @@ def sequential_doe(
         standard error is within its tolerance, without running that round's
         recommendation (the round is marked ``stopped``). The budget
         ``n_rounds`` still caps the loop.
+    estimator_kwargs : mapping, optional
+        Extra keyword arguments for every round's fit, e.g.
+        ``{"solver_options": {"pounce_options": {"hessian_approximation":
+        "limited-memory"}}}``. ``initial_guess`` is set by the loop and may not
+        appear.
 
     Returns
     -------
@@ -221,6 +227,7 @@ def sequential_doe(
         raise ValueError(f"experiments_per_round must be >= 1, got {experiments_per_round}")
     if stop_at_tolerance and target is None:
         raise ValueError("stop_at_tolerance needs a target with tolerances")
+    opts = _validate_estimator_kwargs(estimator_kwargs, reserved=("initial_guess",))
     if initial_runs is not None:
         if initial_data:
             raise ValueError("pass either initial_data or initial_runs, not both")
@@ -237,6 +244,7 @@ def sequential_doe(
             callback=callback,
             target=target,
             stop_at_tolerance=stop_at_tolerance,
+            estimator_kwargs=opts,
         )
     if initial_data is None:
         raise ValueError("initial_data is required unless initial_runs is given")
@@ -251,6 +259,7 @@ def sequential_doe(
             experiment,
             all_data,
             initial_guess=current_guess,
+            **opts,
         )
 
         # Step 2: Design next experiment(s). est.fim is fit on *all*
@@ -339,6 +348,7 @@ def _sequential_runs(
     callback: Callable[[DoERound], None] | None,
     target: Target | None = None,
     stop_at_tolerance: bool = False,
+    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> list[DoERound]:
     """The loop on runs-with-conditions: refit the campaign, design, run, repeat."""
     from discopt.doe.runs import campaign_experiment, symbolic_experiment
@@ -358,7 +368,10 @@ def _sequential_runs(
     for round_idx in range(n_rounds):
         campaign = campaign_experiment(model, all_runs)
         data = campaign.data_from_runs(all_runs)
-        est = campaign.estimate(data, initial_guess=current_guess)
+        # Through the wrapper, so its options (n_starts, ...) work here as with initial_data.
+        est = estimate_parameters(
+            campaign, data, initial_guess=current_guess, **(estimator_kwargs or {})
+        )
         design, round_designs, precision = _round_design(
             design_model,
             est,

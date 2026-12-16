@@ -23,7 +23,7 @@ Usage
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Literal, Union
+from typing import Any, Callable, Literal, Mapping, Union
 
 import numpy as np
 
@@ -33,7 +33,7 @@ from discopt.doe.discrimination import (
     discriminate_design,
 )
 from discopt.doe.selection import ModelSelectionResult, model_selection
-from discopt.doe._estimation import estimate_parameters
+from discopt.doe._estimation import _validate_estimator_kwargs, estimate_parameters
 from discopt.estimate import EstimationResult, Experiment
 
 
@@ -81,6 +81,7 @@ def sequential_discrimination(
     n_starts: int = 10,
     local_refine: bool = True,
     seed: int | None = None,
+    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> list[DiscriminationRound]:
     """Run the sequential discrimination loop.
 
@@ -129,6 +130,10 @@ def sequential_discrimination(
         Forwarded to :func:`discriminate_design` for MI criterion.
     n_starts, local_refine, seed
         Forwarded to :func:`discriminate_design`.
+    estimator_kwargs : mapping, optional
+        Extra keyword arguments for every model fit, e.g.
+        ``{"solver_options": ...}``. ``initial_guess`` is set by the loop and
+        may not appear.
 
     Returns
     -------
@@ -139,6 +144,7 @@ def sequential_discrimination(
     if n_rounds < 1:
         raise ValueError(f"n_rounds must be >= 1; got {n_rounds}")
 
+    opts = _validate_estimator_kwargs(estimator_kwargs, reserved=("initial_guess",))
     initial_guesses = dict(initial_guesses or {})
     rng = np.random.default_rng(seed)
 
@@ -148,7 +154,9 @@ def sequential_discrimination(
 
     for k in range(n_rounds):
         estimation_results = {
-            name: estimate_parameters(exp, accumulated, initial_guess=initial_guesses.get(name))
+            name: estimate_parameters(
+                exp, accumulated, initial_guess=initial_guesses.get(name), **opts
+            )
             for name, exp in experiments.items()
         }
         selection = model_selection(estimation_results, method=selection_method)

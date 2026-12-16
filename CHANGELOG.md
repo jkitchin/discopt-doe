@@ -17,6 +17,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   *Choosing a Solvent* and `benchmarks/gryffin_comparison`.
 - `optimize_round(allow_repeats=True)` lets the acquisition replicate a run (see
   below).
+- **`estimator_kwargs` for the loops that refit internally** (#66).
+  `profile_likelihood`, `profile_all`, `profile_target`, `estimability_rank`
+  (`method="mse"`), `mse_subset_selection`, `sequential_doe` and
+  `sequential_discrimination` take `estimator_kwargs`. It is forwarded to every
+  inner fit, including the fixed-parameter fits a combination profile runs for a
+  model without a compiled deviance. For example,
+  `estimator_kwargs={"solver_options": {"pounce_options":
+  {"hessian_approximation": "limited-memory"}}}` cut one black-box ODE fit from
+  620 s to 45 s. Keys the loop sets itself (`initial_guess`, `fixed_parameters`,
+  `design`, `quiet` for the profile functions, and `n_starts` for the subset
+  fits) raise a `ValueError` if they
+  appear in `estimator_kwargs`. `DevianceFunction` takes `estimator_kwargs` too.
+  It drops the wrapper-only options (`n_starts`, `seed`, `quiet`,
+  `tie_tolerance`) from its fixed-parameter fits.
+
+### Fixed
+- `mse_subset_selection` now runs one plain fixed-parameter fit per subset size
+  when a model has no compiled deviance. The check compared against a path name
+  `DevianceFunction` never sets, so these models ran L-BFGS-B over full solves
+  with finite-difference gradients instead.
 
 ### Changed
 - **Requires discopt 0.15.** The dependency floor is now `discopt[jax]>=0.15`
