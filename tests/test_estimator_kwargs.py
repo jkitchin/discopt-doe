@@ -121,6 +121,7 @@ def test_mse_subset_selection_forwards_options():
     ("call", "key"),
     [
         (lambda e: profile_likelihood(e, e.data(), "a", estimator_kwargs={"design": {}}), "design"),
+        (lambda e: profile_all(e, e.data(), estimator_kwargs={"quiet": False}), "quiet"),
         (
             lambda e: profile_likelihood(
                 e, e.data(), "a", estimator_kwargs={"fixed_parameters": {"b": 1.0}}

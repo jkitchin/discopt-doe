@@ -100,6 +100,10 @@ class ProfileLikelihoodResult:
     warnings: list[str]
 
 
+# The profile functions take ``quiet`` themselves, so estimator_kwargs may not repeat it.
+_PROFILE_KEYS = (*FIT_KEYS, "quiet")
+
+
 def profile_likelihood(
     experiment: Experiment,
     data: dict,
@@ -167,8 +171,15 @@ def profile_likelihood(
         when ``initial_estimate`` is omitted, and each fixed-parameter refit),
         e.g. ``{"solver_options": {"pounce_options": {"hessian_approximation":
         "limited-memory"}}}`` to make each solve of a black-box model cheaper.
-        ``initial_guess``, ``fixed_parameters`` and ``design`` are set by the
-        profile and may not appear here.
+        ``initial_guess``, ``fixed_parameters``, ``design`` and ``quiet`` are
+        set by the profile and may not appear here.
+
+        A combination profile (``expression`` or ``function``) of an experiment
+        with ``predict()`` (an :class:`~discopt.doe.ODEExperiment`, a campaign)
+        or a compiled response model minimizes the deviance directly and runs
+        no inner fits. There these options reach only the global fit, and so
+        must suit that experiment's own estimator (for a campaign,
+        :func:`scipy.optimize.least_squares` options, not pounce ones).
 
     Returns
     -------
@@ -179,7 +190,7 @@ def profile_likelihood(
     given = sum(x is not None for x in (parameter_name, expression, function))
     if given != 1:
         raise ValueError("pass exactly one of parameter_name, expression or function")
-    extra = _validate_estimator_kwargs(estimator_kwargs, reserved=FIT_KEYS)
+    extra = _validate_estimator_kwargs(estimator_kwargs, reserved=_PROFILE_KEYS)
     if design:
         extra["design"] = dict(design)
 
@@ -403,7 +414,7 @@ def profile_all(
     with quiet_solver(quiet):
         if initial_estimate is None:
             design = kwargs.get("design")
-            extra = _validate_estimator_kwargs(estimator_kwargs, reserved=FIT_KEYS)
+            extra = _validate_estimator_kwargs(estimator_kwargs, reserved=_PROFILE_KEYS)
             if design:
                 extra["design"] = dict(design)
             initial_estimate = estimate_parameters(experiment, data, **extra)
@@ -965,7 +976,7 @@ def profile_target(
         raise TypeError("profile_target needs a Target (it evaluates the targets nonlinearly)")
     if mode not in ("auto", "quick", "full"):
         raise ValueError(f"mode must be 'auto', 'quick' or 'full', got {mode!r}")
-    extra = _validate_estimator_kwargs(estimator_kwargs, reserved=FIT_KEYS)
+    extra = _validate_estimator_kwargs(estimator_kwargs, reserved=_PROFILE_KEYS)
     if design:
         extra["design"] = dict(design)
     with quiet_solver(quiet):

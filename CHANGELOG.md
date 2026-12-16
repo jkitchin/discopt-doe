@@ -26,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `estimator_kwargs={"solver_options": {"pounce_options":
   {"hessian_approximation": "limited-memory"}}}` cut one black-box ODE fit from
   620 s to 45 s. Keys the loop sets itself (`initial_guess`, `fixed_parameters`,
-  `design`, and `n_starts` for the subset fits) raise a `ValueError` if they
+  `design`, `quiet` for the profile functions, and `n_starts` for the subset
+  fits) raise a `ValueError` if they
   appear in `estimator_kwargs`. `DevianceFunction` takes `estimator_kwargs` too.
   It drops the wrapper-only options (`n_starts`, `seed`, `quiet`,
   `tie_tolerance`) from its fixed-parameter fits.
