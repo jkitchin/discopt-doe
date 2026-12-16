@@ -211,6 +211,7 @@ def estimability_rank(
     noise_covariance: np.ndarray | None = None,
     method: Literal["cutoff", "mse"] = "cutoff",
     data: Mapping[str, Any] | None = None,
+    estimator_kwargs: Mapping[str, Any] | None = None,
     _cache: tuple[np.ndarray, list[str]] | None = None,
 ) -> EstimabilityResult:
     """Rank parameters by estimability (Yao et al. 2003).
@@ -250,6 +251,9 @@ def estimability_rank(
         critical ratio (Wu et al. 2011; see :func:`mse_subset_selection`).
     data : mapping, optional
         Observed responses, required for ``method="mse"``.
+    estimator_kwargs : mapping, optional
+        With ``method="mse"``: passed to every subset fit (see
+        :func:`mse_subset_selection`).
 
     Returns
     -------
@@ -284,7 +288,12 @@ def estimability_rank(
     if method == "mse":
         assert data is not None
         mse_result = mse_subset_selection(
-            experiment, data, param_values, ranking=ranking, design_values=design_values
+            experiment,
+            data,
+            param_values,
+            ranking=ranking,
+            design_values=design_values,
+            estimator_kwargs=estimator_kwargs,
         )
         recommended = list(mse_result.recommended_subset)
 
@@ -323,6 +332,7 @@ def _subset_deviances(
     design_values: Mapping[str, float] | None,
     n_starts: int,
     extra: Mapping[str, Any],
+    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> np.ndarray:
     """Minimized deviance with the top ``k`` of ``ranking`` free, for every ``k``.
 
@@ -338,7 +348,9 @@ def _subset_deviances(
 
     dev: DevianceFunction | None = None
     try:
-        dev = DevianceFunction(experiment, data, nominal, design=design_values)
+        dev = DevianceFunction(
+            experiment, data, nominal, design=design_values, estimator_kwargs=estimator_kwargs
+        )
     except Exception:  # noqa: BLE001 - any build problem: use the estimator
         dev = None
     if dev is not None and dev.path == "fallback":
@@ -421,6 +433,7 @@ def mse_subset_selection(
     ranking: Sequence[str] | None = None,
     design_values: Mapping[str, float] | None = None,
     n_starts: int = 1,
+    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> MSESubsetResult:
     """Choose how many ranked parameters to estimate (Wu, McAuley & Harris 2011).
 
@@ -449,6 +462,11 @@ def mse_subset_selection(
         Design conditions for experiments whose fit needs them.
     n_starts : int, default 1
         Starting points per fit (see :func:`discopt.doe._estimation.estimate_parameters`).
+    estimator_kwargs : mapping, optional
+        Extra keyword arguments for every fit, e.g. ``{"solver_options": ...}``
+        (see :func:`discopt.doe.profile_likelihood`). ``initial_guess``,
+        ``fixed_parameters``, ``n_starts`` and ``design`` are set here and may
+        not appear.
 
     References
     ----------
@@ -462,7 +480,14 @@ def mse_subset_selection(
     p = len(ranking)
     if p == 0:
         raise ValueError("no parameters to rank")
-    extra: dict[str, Any] = {"design": dict(design_values)} if design_values else {}
+    from discopt.doe._estimation import estimator_options
+
+    opts = estimator_options(
+        estimator_kwargs, reserved=("initial_guess", "fixed_parameters", "n_starts", "design")
+    )
+    extra: dict[str, Any] = dict(opts)
+    if design_values:
+        extra["design"] = dict(design_values)
     nominal = {k: float(v) for k, v in param_values.items()}
     n_obs = int(sum(np.atleast_1d(np.asarray(v)).size for v in data.values()))
 
@@ -479,6 +504,7 @@ def mse_subset_selection(
         design_values=design_values,
         n_starts=n_starts,
         extra=extra,
+        estimator_kwargs=opts,
     )
 
     Jp = J[-1]

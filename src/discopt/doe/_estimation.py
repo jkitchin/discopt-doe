@@ -85,6 +85,33 @@ def estimate_parameters(
         return _multistart(experiment, data, n_starts, seed, tie_tolerance, kwargs)
 
 
+def estimator_options(
+    estimator_kwargs: Mapping[str, Any] | None, *, reserved: Sequence[str] = ()
+) -> dict[str, Any]:
+    """Validate the ``estimator_kwargs`` a refitting loop forwards to every fit.
+
+    The loops that refit internally (profiles, estimability, the sequential
+    loops) accept ``estimator_kwargs`` -- e.g.
+    ``{"solver_options": {"pounce_options": {"hessian_approximation":
+    "limited-memory"}}}`` -- and pass it to each :func:`estimate_parameters`
+    call. Keys the loop sets itself (``reserved``) are refused, since a
+    second value for them would be either a ``TypeError`` or silently ignored.
+    """
+    if estimator_kwargs is None:
+        return {}
+    if not isinstance(estimator_kwargs, Mapping):
+        raise TypeError(
+            f"estimator_kwargs must be a mapping, got {type(estimator_kwargs).__name__}"
+        )
+    clash = sorted(set(estimator_kwargs) & set(reserved))
+    if clash:
+        raise ValueError(
+            f"estimator_kwargs may not set {', '.join(map(repr, clash))}: "
+            "this function sets it for each fit (use its own argument instead)"
+        )
+    return dict(estimator_kwargs)
+
+
 def _fit_once(experiment: Any, data: Any, kwargs: Mapping[str, Any]):
     own = getattr(experiment, "estimate", None)
     if callable(own):
@@ -173,7 +200,10 @@ def _multistart(
     theta_hat = {k: float(v) for k, v in first.parameters.items()}
     bounds = parameter_bounds(experiment, {**guess, **fixed})
     free = [n for n in theta_hat if n not in fixed]
-    dev = DevianceFunction(experiment, data, theta_hat, design=design)
+    passthrough = {
+        k: v for k, v in kwargs.items() if k not in ("initial_guess", "fixed_parameters", "design")
+    }
+    dev = DevianceFunction(experiment, data, theta_hat, design=design, estimator_kwargs=passthrough)
     pos = {n: i for i, n in enumerate(dev.names)}
     base_vec = dev.vector(theta_hat)
     for k, v in fixed.items():
@@ -339,6 +369,7 @@ class DevianceFunction:
        with JAX, and the deviance and its gradient are JIT-compiled;
     3. anything else: a fit with every parameter fixed, which evaluates the
        objective through the base estimator (slower, but always available).
+       ``estimator_kwargs`` (e.g. ``solver_options``) are passed to that fit.
     """
 
     def __init__(
@@ -348,8 +379,12 @@ class DevianceFunction:
         theta0: Mapping[str, float],
         *,
         design: Mapping[str, float] | None = None,
+        estimator_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         self.experiment = experiment
+        self.estimator_kwargs = estimator_options(
+            estimator_kwargs, reserved=("initial_guess", "fixed_parameters", "design")
+        )
         self.data = {k: np.atleast_1d(np.asarray(v, dtype=float)) for k, v in data.items()}
         self.design = dict(design) if design else None
         self.names = list(theta0)
@@ -524,7 +559,11 @@ class DevianceFunction:
     def _setup_fallback(self) -> None:
         def value(theta: np.ndarray) -> float:
             fixed = dict(zip(self.names, map(float, theta)))
-            kw: dict[str, Any] = {"initial_guess": fixed, "fixed_parameters": fixed}
+            kw: dict[str, Any] = {
+                **self.estimator_kwargs,
+                "initial_guess": fixed,
+                "fixed_parameters": fixed,
+            }
             if self.design is not None:
                 kw["design"] = self.design
             with quiet_solver():
@@ -553,4 +592,4 @@ class DevianceFunction:
         return None if self._grad is None else self._grad(np.asarray(theta, dtype=float))
 
 
-__all__ = ["DevianceFunction", "estimate_parameters", "parameter_bounds"]
+__all__ = ["DevianceFunction", "estimate_parameters", "estimator_options", "parameter_bounds"]

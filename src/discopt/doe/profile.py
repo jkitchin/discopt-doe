@@ -38,7 +38,12 @@ from typing import Any, Literal
 import numpy as np
 from scipy.stats import chi2
 
-from discopt.doe._estimation import DevianceFunction, estimate_parameters, parameter_bounds
+from discopt.doe._estimation import (
+    DevianceFunction,
+    estimate_parameters,
+    estimator_options,
+    parameter_bounds,
+)
 from discopt.doe._logging import quiet_solver
 from discopt.estimate import EstimationResult, Experiment
 
@@ -94,6 +99,10 @@ class ProfileLikelihoodResult:
     warnings: list[str]
 
 
+# Keys every profile fit sets itself; estimator_kwargs may not repeat them.
+_PROFILE_RESERVED = ("initial_guess", "fixed_parameters", "design")
+
+
 def profile_likelihood(
     experiment: Experiment,
     data: dict,
@@ -109,6 +118,7 @@ def profile_likelihood(
     initial_step: float | None = None,
     design: Mapping[str, float] | None = None,
     quiet: bool = True,
+    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> ProfileLikelihoodResult:
     """Compute the profile likelihood for one parameter, or for a combination.
 
@@ -155,6 +165,13 @@ def profile_likelihood(
         :class:`~discopt.doe.ODEExperiment` with design inputs).
     quiet : bool, default True
         Hide the base solver's per-solve log messages.
+    estimator_kwargs : mapping, optional
+        Extra keyword arguments for every fit the profile runs (the global fit
+        when ``initial_estimate`` is omitted, and each fixed-parameter refit),
+        e.g. ``{"solver_options": {"pounce_options": {"hessian_approximation":
+        "limited-memory"}}}`` to make each solve of a black-box model cheaper.
+        ``initial_guess``, ``fixed_parameters`` and ``design`` are set by the
+        profile and may not appear here.
 
     Returns
     -------
@@ -165,7 +182,9 @@ def profile_likelihood(
     given = sum(x is not None for x in (parameter_name, expression, function))
     if given != 1:
         raise ValueError("pass exactly one of parameter_name, expression or function")
-    extra: dict[str, Any] = {"design": dict(design)} if design else {}
+    extra = estimator_options(estimator_kwargs, reserved=_PROFILE_RESERVED)
+    if design:
+        extra["design"] = dict(design)
 
     with quiet_solver(quiet):
         if initial_estimate is None:
@@ -183,6 +202,7 @@ def profile_likelihood(
                 target=target_delta_loglik,
                 initial_step=initial_step,
                 design=design,
+                estimator_kwargs=estimator_kwargs,
             )
         return _profile_parameter(
             experiment,
@@ -375,15 +395,21 @@ def profile_all(
     confidence_level: float = 0.95,
     initial_estimate: EstimationResult | None = None,
     quiet: bool = True,
+    estimator_kwargs: Mapping[str, Any] | None = None,
     **kwargs,
 ) -> dict[str, ProfileLikelihoodResult]:
-    """Run :func:`profile_likelihood` for every unknown parameter."""
+    """Run :func:`profile_likelihood` for every unknown parameter.
+
+    ``estimator_kwargs`` and the other keyword arguments are passed to each
+    :func:`profile_likelihood` call.
+    """
     with quiet_solver(quiet):
         if initial_estimate is None:
             design = kwargs.get("design")
-            initial_estimate = estimate_parameters(
-                experiment, data, **({"design": dict(design)} if design else {})
-            )
+            extra = estimator_options(estimator_kwargs, reserved=_PROFILE_RESERVED)
+            if design:
+                extra["design"] = dict(design)
+            initial_estimate = estimate_parameters(experiment, data, **extra)
         return {
             name: profile_likelihood(
                 experiment,
@@ -392,6 +418,7 @@ def profile_all(
                 confidence_level=confidence_level,
                 initial_estimate=initial_estimate,
                 quiet=quiet,
+                estimator_kwargs=estimator_kwargs,
                 **kwargs,
             )
             for name in initial_estimate.parameter_names
@@ -448,6 +475,7 @@ def _profile_combination(
     initial_step: float | None,
     design: Mapping[str, float] | None,
     points: Any = None,
+    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> Any:
     """Profile ``g(theta)`` by minimizing the deviance subject to ``g(theta) = c``.
 
@@ -460,7 +488,9 @@ def _profile_combination(
     names = list(estimate.parameter_names)
     label, g, grad_g = _combination(names, expression, function, name)
     theta_hat_d = {n: float(estimate.parameters[n]) for n in names}
-    dev = DevianceFunction(experiment, data, theta_hat_d, design=design)
+    dev = DevianceFunction(
+        experiment, data, theta_hat_d, design=design, estimator_kwargs=estimator_kwargs
+    )
     theta_hat = dev.vector(theta_hat_d)
     objective_hat = float(estimate.objective)
     c_hat = g(theta_hat)
@@ -890,6 +920,7 @@ def profile_target(
     design: Mapping[str, float] | None = None,
     quiet: bool = True,
     mode: str = "auto",
+    estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> TargetProfileCheck:
     """Check a design target's linearized precision with its profile likelihood.
 
@@ -917,7 +948,7 @@ def profile_target(
     tolerance : float, default 0.25
         A target is ``adequate`` when each profile half-width is within
         ``1 ± tolerance`` of the linearized one.
-    max_steps, initial_estimate, design, quiet
+    max_steps, initial_estimate, design, quiet, estimator_kwargs
         As for :func:`profile_likelihood`.
     mode : {"auto", "quick", "full"}, default "auto"
         ``"quick"``: the two-point check only -- the constrained deviance at
@@ -937,7 +968,9 @@ def profile_target(
         raise TypeError("profile_target needs a Target (it evaluates the targets nonlinearly)")
     if mode not in ("auto", "quick", "full"):
         raise ValueError(f"mode must be 'auto', 'quick' or 'full', got {mode!r}")
-    extra: dict[str, Any] = {"design": dict(design)} if design else {}
+    extra = estimator_options(estimator_kwargs, reserved=_PROFILE_RESERVED)
+    if design:
+        extra["design"] = dict(design)
     with quiet_solver(quiet):
         est = initial_estimate or estimate_parameters(experiment, data, **extra)
     m = experiment if model is None else model
@@ -978,6 +1011,7 @@ def profile_target(
                     initial_step=None,
                     design=design,
                     points=[lin[0], lin[1]],
+                    estimator_kwargs=estimator_kwargs,
                 )
             dd = tuple(
                 None if v is None else max(float(v) - float(est.objective), 0.0) for v in devs
@@ -1011,6 +1045,7 @@ def profile_target(
             initial_step=(0.5 * se if np.isfinite(se) and se > 0 else None),
             design=design,
             quiet=quiet,
+            estimator_kwargs=estimator_kwargs,
         )
         below = None if prof.ci_lower is None or not half > 0 else (psi - prof.ci_lower) / half
         above = None if prof.ci_upper is None or not half > 0 else (prof.ci_upper - psi) / half
