@@ -39,9 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with finite-difference gradients instead.
 
 ### Changed
-- **Requires discopt 0.15.** The dependency floor is now `discopt[jax]>=0.15`
-  (which pulls `pounce-solver>=0.20`), and the lockfile resolves `discopt`
-  0.15.0, `pounce-solver` 0.20.0 and `highspy` 1.16.1.
+- **Requires discopt 0.17.** The dependency floor is now `discopt[jax]>=0.17`
+  (which pulls `pounce-solver>=0.22`), and the lockfile resolves `discopt`
+  0.17.0, `pounce-solver` 0.22.0 and `highspy` 1.16.1.
   The import-time version check (`_MIN_DISCOPT`) now matches, so an older
   discopt fails at `import discopt.doe` with an upgrade message.
 - **`optimize_round` no longer proposes settings already in the workbook**
