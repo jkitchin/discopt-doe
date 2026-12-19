@@ -51,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remain a `ValueError` is raised. Pass `allow_repeats=True` for the old behaviour.
 
 ### Fixed
+- **I- and G-optimal searches stopped short of the optimum.** They were refined on
+  the raw variance, so when it is small the optimizer's absolute gradient
+  tolerance was met too early (0.5 % off in the design in one case). They are now
+  refined on a log scale, as A, E and ME already were. I- and G-optimal designs
+  may shift slightly.
 - When every remaining candidate looked infeasible, a batch could contain the same
   run more than once.
 - A categorical level given as `5` is recognised when Excel returns `5.0`.

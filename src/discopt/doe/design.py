@@ -1053,11 +1053,15 @@ def _project_candidates(
 # box (A: 1e-2 at the optimum, 1e7 near a singular corner; E: ~1e-6 in the
 # units of an activation energy), which stalls a gradient search -- L-BFGS-B's
 # gradient tolerance is absolute, so a criterion of size 1e-6 looks converged
-# at the first step. log() is monotone, so the optimum is unchanged.
+# at the first step. I and G are variances in the squared units of the response,
+# so they are just as arbitrary in size (5e-4 stopped the search 0.5% short in
+# the design). log() is monotone, so the optimum is unchanged.
 _LOG_SCALED_CRITERIA = (
     DesignCriterion.A_OPTIMAL,
     DesignCriterion.E_OPTIMAL,
     DesignCriterion.ME_OPTIMAL,
+    DesignCriterion.I_OPTIMAL,
+    DesignCriterion.G_OPTIMAL,
 )
 
 

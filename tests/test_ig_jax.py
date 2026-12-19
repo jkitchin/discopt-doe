@@ -241,6 +241,38 @@ def test_greedy_batch_predicts_where_it_was_told(given) -> None:
     assert single.design["t"] == pytest.approx(2.45, rel=0.03)
 
 
+@pytest.mark.parametrize("criterion", [DesignCriterion.I_OPTIMAL, DesignCriterion.G_OPTIMAL])
+@pytest.mark.parametrize("joint", [False, True])
+def test_refinement_reaches_the_optimum_of_a_small_criterion(criterion, joint) -> None:
+    """The variance here is ~5e-4, so L-BFGS-B's absolute gradient tolerance
+    stopped the search at t = 2.459, short of the optimum at 2.4459."""
+    from scipy.optimize import minimize_scalar
+
+    exp = Amplitude()
+    theta = {"A": 2.0, "k": 0.5}
+    prior = compute_fim(exp, theta, {"t": 0.3}).fim
+    # y = A exp(-k t): the gradient of y(6), and so its variance, in closed form.
+    g = np.exp(-3.0) * np.array([1.0, -12.0])
+
+    def variance(t: float) -> float:
+        fim = compute_fim(exp, theta, {"t": float(t)}, prior_fim=prior).fim
+        return float(g @ np.linalg.solve(fim, g))
+
+    best = minimize_scalar(variance, bounds=(1.5, 4.0), method="bounded", options={"xatol": 1e-8})
+    kwargs = dict(criterion=criterion, prior_fim=prior, prediction_points=[{"t": 6.0}])
+    bounds = {"t": (0.05, 10.0)}
+    if joint:
+        res = batch_optimal_experiment(
+            exp, theta, bounds, n_experiments=1, strategy="joint", **kwargs
+        )
+        t = res.designs[0]["t"]
+    else:
+        res = optimal_experiment(exp, theta, bounds, **kwargs)
+        t = res.design["t"]
+    assert t == pytest.approx(best.x, rel=1e-4)
+    assert res.criterion_value == pytest.approx(best.fun, rel=1e-7)
+
+
 # ---------------------------------------------------------------------------
 # The region itself
 # ---------------------------------------------------------------------------
