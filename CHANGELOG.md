@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-19
+
 ### Added
 - **Descriptors for categorical factors.** `optimize_round(descriptors={"solvent":
   {"THF": [7.6, 1.8], ...}})` tells the surrogate which levels are alike, so a run
@@ -32,12 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It drops the wrapper-only options (`n_starts`, `seed`, `quiet`,
   `tie_tolerance`) from its fixed-parameter fits.
 
-### Fixed
-- `mse_subset_selection` now runs one plain fixed-parameter fit per subset size
-  when a model has no compiled deviance. The check compared against a path name
-  `DevianceFunction` never sets, so these models ran L-BFGS-B over full solves
-  with finite-difference gradients instead.
-
 ### Changed
 - **Requires discopt 0.17.** The dependency floor is now `discopt[jax]>=0.17`
   (which pulls `pounce-solver>=0.22`), and the lockfile resolves `discopt`
@@ -59,6 +55,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When every remaining candidate looked infeasible, a batch could contain the same
   run more than once.
 - A categorical level given as `5` is recognised when Excel returns `5.0`.
+- `mse_subset_selection` now runs one plain fixed-parameter fit per subset size
+  when a model has no compiled deviance. The check compared against a path name
+  `DevianceFunction` never sets, so these models ran L-BFGS-B over full solves
+  with finite-difference gradients instead.
+- **Browser app: numeric low/high levels are numbers again.** Levels such as `-1`/`1`
+  were read as text, so every factor was treated as categorical and centre points
+  were refused.
 
 ## [0.7.1] - 2026-11-23
 
@@ -1349,7 +1352,8 @@ First public release on PyPI.
 ### Changed
 - Depend on `discopt>=0.6` from PyPI (removed the temporary `[tool.uv.sources]` git pin).
 
-[Unreleased]: https://github.com/jkitchin/discopt-doe/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/jkitchin/discopt-doe/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/jkitchin/discopt-doe/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/jkitchin/discopt-doe/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/jkitchin/discopt-doe/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jkitchin/discopt-doe/compare/v0.5.1...v0.6.0
