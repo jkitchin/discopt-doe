@@ -1147,6 +1147,64 @@ def test_uniform_template_rejects_levels_that_do_not_divide_n(tmp_path):
         )
 
 
+def test_uniform_template_refuses_two_levels_with_a_quadratic_basis(tmp_path):
+    with pytest.raises(DoEError, match="at least 3 levels"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                "uniform",
+                n=12,
+                inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+                criterion="classical",
+                basis="quadratic",
+                ud_levels=2,
+            )
+        )
+    # Three levels estimate the quadratic.
+    out = do_new(
+        _screen_params(
+            tmp_path,
+            "uniform",
+            n=12,
+            inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+            criterion="classical",
+            basis="quadratic",
+            ud_levels=3,
+        )
+    )
+    assert len(out["parameter_names"]) == 6
+
+
+def test_uniform_template_names_the_flags_when_levels_do_not_divide_runs(tmp_path):
+    with pytest.raises(DoEError, match="--n-levels must be at least 2 and divide --n"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                "uniform",
+                n=12,
+                inputs=[("T", 300.0, 400.0)],
+                criterion="classical",
+                basis="linear",
+                ud_levels=5,
+            )
+        )
+
+
+@pytest.mark.parametrize("template", ["maxpro", "latin-hypercube", "uniform"])
+def test_classical_design_with_fewer_runs_than_coefficients_is_refused(tmp_path, template):
+    with pytest.raises(DoEError, match="6 coefficients but the design has only 3 runs"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                template,
+                n=3,
+                inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+                criterion="classical",
+                basis="quadratic",
+            )
+        )
+
+
 def test_space_filling_template_flags_parse(tmp_path, capsys):
     import argparse
 
@@ -1192,7 +1250,24 @@ def test_space_filling_template_flags_parse(tmp_path, capsys):
             "--latin",
         ]
     )
-    assert mp.maxpro_latin is True and mp.n == 8
+    assert mp.maxpro_latin is True and mp.n == 8 and mp.maxpro_polish_iter is None
+    capped = top.parse_args(
+        [
+            "doe",
+            "new",
+            "maxpro",
+            "-o",
+            str(tmp_path / "c.xlsx"),
+            "--input",
+            "T:0:1",
+            "--input",
+            "P:0:1",
+            "--polish-iter",
+            "0",
+        ]
+    )
+    assert capped.maxpro_polish_iter == 0
+    assert capped.doe_func(capped) == 0
     assert mp.doe_func(mp) == 0
     assert len(Workbook.open(tmp_path / "m.xlsx").all_runs()) == 8
 

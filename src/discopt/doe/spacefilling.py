@@ -40,6 +40,7 @@ numpy and scipy only, so it works in the browser build as well.
 from __future__ import annotations
 
 import math
+import numbers
 import warnings
 from typing import Mapping, Sequence
 
@@ -74,6 +75,25 @@ def _unit_matrix(
             stacklevel=3,
         )
     return x, None
+
+
+def _count(name: str, value: object, *, minimum: int) -> int:
+    """An integer argument, refusing booleans, fractions and values below ``minimum``.
+
+    ``int(5.7)`` would quietly build 5 runs and ``int(True)`` one, so a value
+    that is not exactly an integer is an error rather than a guess.
+    """
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise TypeError(f"{name} must be an integer, got {value!r}")
+    try:
+        as_int = int(value)
+    except (OverflowError, ValueError) as e:  # inf, nan
+        raise ValueError(f"{name} must be a whole number, got {value!r}") from e
+    if as_int != value:
+        raise ValueError(f"{name} must be a whole number, got {value!r}")
+    if as_int < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {as_int}")
+    return as_int
 
 
 def space_filling_metrics(
@@ -188,9 +208,7 @@ def quasi_random_design(
     from scipy.stats import qmc
 
     names, lbs, ubs = _validate_factors(factors)
-    n = int(n)
-    if n < 2:
-        raise ValueError(f"n must be >= 2, got {n}")
+    n = _count("n", n, minimum=2)
     key = method.strip().lower()
     k = len(names)
     if key == "sobol":
@@ -222,11 +240,29 @@ def quasi_random_design(
 # ──────────────────────────────────────────────────────────────────
 
 
+def _require_unit_cube(x: np.ndarray, what: str) -> None:
+    """Refuse non-finite values and runs outside ``[0, 1]^k``.
+
+    Both the MaxPro criterion and the discrepancies are defined on the unit
+    cube: scoring a raw matrix in natural units would silently depend on the
+    units (kelvin next to bar).
+    """
+    if not np.all(np.isfinite(x)):
+        raise ValueError(f"{what} needs finite values; the design contains NaN or inf")
+    if np.any(x < -1e-12) or np.any(x > 1 + 1e-12):
+        raise ValueError(
+            f"{what} is defined only for runs inside the unit cube; pass "
+            "bounds=[(lb, ub), ...] to scale a matrix in natural units"
+        )
+
+
 def _maxpro_log_terms(x: np.ndarray) -> np.ndarray:
     """``L_ij = -2 sum_l log|x_il - x_jl|`` for every pair (``+inf`` on ties and the diagonal)."""
-    diff = np.abs(x[:, None, :] - x[None, :, :])
+    n, k = x.shape
+    logs = np.zeros((n, n))
     with np.errstate(divide="ignore"):
-        logs = -2.0 * np.sum(np.log(diff), axis=2)
+        for col in range(k):  # one factor at a time: O(n^2) memory, not O(n^2 k)
+            logs -= 2.0 * np.log(np.abs(x[:, col, None] - x[None, :, col]))
     np.fill_diagonal(logs, -np.inf)
     return logs
 
@@ -265,6 +301,7 @@ def maxpro_criterion(
     x, _ = _unit_matrix(design, bounds)
     if x.shape[0] < 2:
         raise ValueError("the MaxPro criterion needs at least 2 runs")
+    _require_unit_cube(x, "the MaxPro criterion")
     return _maxpro_value(x)
 
 
@@ -331,6 +368,12 @@ def _maxpro_swaps(unit: np.ndarray, rng: np.random.Generator, n_iter: int) -> np
 
 
 _MAXPRO_GAP_FLOOR = 1e-9
+# Default L-BFGS-B iterations of the continuous polish, and the largest design
+# it runs on by default: each evaluation costs O(n^2 k), so at a few hundred
+# runs the polish dominates (about 12 s at n = 500, k = 5) and, in the browser
+# build, blocks the page.
+_MAXPRO_POLISH_ITER = 500
+_MAXPRO_POLISH_AUTO_MAX_N = 200
 
 
 def _maxpro_continuous(unit: np.ndarray, maxiter: int = 500) -> np.ndarray:
@@ -345,22 +388,27 @@ def _maxpro_continuous(unit: np.ndarray, maxiter: int = 500) -> np.ndarray:
     from scipy.optimize import minimize
 
     n, k = unit.shape
-    iu = np.triu_indices(n, 1)
 
     def fun(flat: np.ndarray) -> tuple[float, np.ndarray]:
+        # Column by column, so memory stays O(n^2) however many factors.
         x = flat.reshape(n, k)
-        diff = x[:, None, :] - x[None, :, :]
-        # Floor the gaps: a trial step that makes two runs tie in a factor
-        # then costs a large but finite penalty with a gradient that pushes
-        # them apart, where an infinite one would stall the line search.
-        absd = np.maximum(np.abs(diff), _MAXPRO_GAP_FLOOR)
-        signed = np.where(diff < 0.0, -absd, absd)
-        logs = -2.0 * np.sum(np.log(absd), axis=2)
+        logs = np.zeros((n, n))
+        signed = []
+        for col in range(k):
+            diff = x[:, col, None] - x[None, :, col]
+            # Floor the gaps: a trial step that makes two runs tie in a factor
+            # then costs a large but finite penalty with a gradient that pushes
+            # them apart, where an infinite one would stall the line search.
+            gap = np.maximum(np.abs(diff), _MAXPRO_GAP_FLOOR)
+            logs -= 2.0 * np.log(gap)
+            signed.append(np.copysign(gap, diff))
         np.fill_diagonal(logs, -np.inf)
-        shift = float(logs[iu].max())
+        shift = float(logs.max())
         w = np.exp(logs - shift)  # symmetric, zero diagonal
-        s = float(np.sum(w[iu]))
-        grad = -2.0 * np.einsum("ij,ijl->il", w, 1.0 / signed) / s
+        s = float(w.sum()) / 2.0
+        grad = np.empty((n, k))
+        for col in range(k):
+            grad[:, col] = -2.0 * np.einsum("ij,ij->i", w, 1.0 / signed[col]) / s
         return shift + math.log(s), grad.ravel()
 
     start = np.asarray(unit, dtype=np.float64)
@@ -379,7 +427,15 @@ def _maxpro_continuous(unit: np.ndarray, maxiter: int = 500) -> np.ndarray:
     return start
 
 
-def _maxpro_unit(k: int, n: int, *, latin: bool, seed: int | None, n_starts: int = 3) -> np.ndarray:
+def _maxpro_unit(
+    k: int,
+    n: int,
+    *,
+    latin: bool,
+    seed: int | None,
+    n_starts: int = 3,
+    polish_iter: int = _MAXPRO_POLISH_ITER,
+) -> np.ndarray:
     """MaxPro design on the unit cube: best of ``n_starts`` annealed Latin hypercubes."""
     rng = np.random.default_rng(seed)
     n_iter = int(min(30000, max(3000, 100 * n)))
@@ -393,8 +449,8 @@ def _maxpro_unit(k: int, n: int, *, latin: bool, seed: int | None, n_starts: int
         if val < best_val:
             best, best_val = cand, val
     assert best is not None
-    if not latin and k > 1:
-        best = _maxpro_continuous(best)
+    if not latin and polish_iter > 0:
+        best = _maxpro_continuous(best, maxiter=polish_iter)
     return best
 
 
@@ -404,6 +460,7 @@ def maxpro_design(
     *,
     latin: bool = False,
     n_starts: int = 3,
+    polish_iter: int | None = None,
     seed: int | None = None,
 ) -> ClassicalDesign:
     """Build a maximum projection (MaxPro) design over a continuous box.
@@ -429,9 +486,17 @@ def maxpro_design(
         hypercube of the paper, optimized by column-swap annealing. With
         ``False`` the best Latin hypercube is then polished by continuous
         optimization, which lowers the criterion further and moves runs toward
-        the edges of the box.
+        the edges of the box (with one factor, the runs spread to both ends of
+        its range).
     n_starts : int, default 3
         Independent annealing runs; the best is kept.
+    polish_iter : int, optional
+        L-BFGS-B iterations of the continuous polish (ignored with
+        ``latin=True``; ``0`` skips the polish). Each iteration costs
+        ``O(n^2 k)`` time and ``O(n^2)`` memory. By default the polish runs
+        for up to 500 iterations when ``n <= 200`` and is skipped above that,
+        with a warning, since it then dominates the cost (seconds to minutes
+        at several hundred runs). Pass a value to run it anyway.
     seed : int, optional
         Reproducible construction and run order.
 
@@ -447,12 +512,25 @@ def maxpro_design(
     (8, 'maxpro')
     """
     names, lbs, ubs = _validate_factors(factors)
-    n = int(n)
-    if n < 2:
-        raise ValueError(f"n must be >= 2, got {n}")
-    if int(n_starts) < 1:
-        raise ValueError(f"n_starts must be >= 1, got {n_starts}")
-    unit = _maxpro_unit(len(names), n, latin=bool(latin), seed=seed, n_starts=int(n_starts))
+    n = _count("n", n, minimum=2)
+    n_starts = _count("n_starts", n_starts, minimum=1)
+    if polish_iter is None:
+        iters = _MAXPRO_POLISH_ITER
+        if not latin and n > _MAXPRO_POLISH_AUTO_MAX_N:
+            warnings.warn(
+                f"skipping the continuous MaxPro polish for n={n} > "
+                f"{_MAXPRO_POLISH_AUTO_MAX_N}, where it is slow (O(n^2 k) per "
+                "iteration); the design is the annealed MaxPro Latin hypercube. Pass "
+                "polish_iter=... to polish anyway, or latin=True to silence this.",
+                UserWarning,
+                stacklevel=2,
+            )
+            iters = 0
+    else:
+        iters = _count("polish_iter", polish_iter, minimum=0)
+    unit = _maxpro_unit(
+        len(names), n, latin=bool(latin), seed=seed, n_starts=n_starts, polish_iter=iters
+    )
     values = lbs + unit * (ubs - lbs)
     return _finalize("maxpro", names, lbs, ubs, values, is_center=[False] * n, seed=seed)
 
@@ -502,8 +580,9 @@ def design_discrepancy(
     method : {"centered", "wrap-around", "mixture"}, default "centered"
         * ``"centered"`` (Hickernell 1998): invariant to reflecting any factor
           about its midpoint, and it measures uniformity of every projection.
-        * ``"wrap-around"``: treats the cube as a torus, so the edges are not
-          special; invariant to shifting a factor cyclically.
+        * ``"wrap-around"`` (Hickernell 1998): treats the cube as a torus, so
+          the edges are not special; invariant to shifting a factor
+          cyclically.
         * ``"mixture"`` (Zhou, Fang & Ning 2013): combines the two and avoids
           known blind spots of each; the current recommendation for uniform
           designs.
@@ -517,8 +596,7 @@ def design_discrepancy(
 
     key = _resolve_discrepancy(method)
     x, _ = _unit_matrix(design, bounds)
-    if np.any(x < -1e-12) or np.any(x > 1 + 1e-12):
-        raise ValueError("discrepancy is defined only for runs inside the unit cube")
+    _require_unit_cube(x, "discrepancy")
     return float(qmc.discrepancy(np.clip(x, 0.0, 1.0), method=_DISCREPANCIES[key]))
 
 
@@ -745,8 +823,11 @@ def uniform_design(
     discrepancy : {"centered", "wrap-around", "mixture"}, default "centered"
         The uniformity measure to minimize; see :func:`design_discrepancy`.
     n_iter : int, optional
-        Swap proposals in the local search (default scales with ``n``; ``0``
-        returns the best lattice or random start).
+        Swap proposals in the local search (default ``150 n``, between 3000
+        and 30000; ``0`` returns the best lattice or random start). Each costs
+        ``O(n)``, and scoring the lattice starts costs ``O(n^2 k)`` each, so the
+        whole construction takes about a second at a few hundred runs and
+        several seconds at a few thousand.
     seed : int, optional
         Reproducible construction and run order.
 
@@ -762,12 +843,10 @@ def uniform_design(
     [312.5, 337.5, 362.5, 387.5]
     """
     names, lbs, ubs = _validate_factors(factors)
-    n = int(n)
-    if n < 2:
-        raise ValueError(f"n must be >= 2, got {n}")
-    q = n if levels is None else int(levels)
-    if q < 2:
-        raise ValueError(f"levels must be >= 2, got {levels}")
+    n = _count("n", n, minimum=2)
+    q = n if levels is None else _count("levels", levels, minimum=2)
+    if n_iter is not None:
+        n_iter = _count("n_iter", n_iter, minimum=0)
     if n % q != 0:
         raise ValueError(
             f"levels must divide n so each level is used equally often; {q} does not divide {n}"

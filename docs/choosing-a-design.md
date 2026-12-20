@@ -245,6 +245,8 @@ near-duplicate runs in it. The maximum projection criterion
 factor, so a MaxPro design stays space-filling in every subset of the factors.
 By default the design is polished continuously and runs may leave the Latin
 strata; **Keep it a Latin hypercube** (`--latin`) keeps one run per stratum.
+The polish costs $O(n^2 k)$ per iteration, so above 200 runs it is skipped
+unless you ask for it (`polish_iter=`, `--polish-iter`).
 Choose it over `latin-hypercube` when you expect effect sparsity, for example
 before a Gaussian-process surrogate with a length scale per factor. See
 {doc}`notebooks/maxpro-designs`.
@@ -252,13 +254,16 @@ before a Gaussian-process surrogate with a length scale per factor. See
 **`uniform`.** A uniform design {cite:p}`fang2000` puts each factor on
 **Levels per factor** equally spaced values, each used equally often, and
 chooses how to combine them so that the runs cover the box as evenly as
-possible, measured by a **discrepancy**: `centered` {cite:p}`hickernell1998`,
-`wrap-around`, or `mixture` {cite:p}`zhou2013`, the current recommendation. Use
+possible, measured by a **discrepancy**: `centered` or `wrap-around`
+{cite:p}`hickernell1998`, or `mixture` {cite:p}`zhou2013`, the current
+recommendation. Use
 it when a factor can only be set to a few values (oven set points, fixed dosing
 steps) and you still want even coverage rather than a factorial grid, or when
 you want a design that does not bet on a model form. The level count must divide
-the run count; leaving it blank gives one level per run. See
-{doc}`notebooks/uniform-designs`.
+the run count; leaving it blank gives one level per run. A quadratic fit model
+needs at least 3 levels (with 2, $x^2$ is a combination of $x$ and the
+intercept), and the app refuses a design whose runs cannot estimate the fit
+model. See {doc}`notebooks/uniform-designs`.
 
 ## Estimate a known model precisely — optimal design
 

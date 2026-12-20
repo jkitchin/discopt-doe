@@ -111,13 +111,19 @@ When the user has no model to design for (first batch for a surrogate,
 mapping a region, computer experiments), recommend a space-filling design, not
 an FIM-optimal one. Pick by what the user knows:
 
-| Situation | Design | Python | CLI |
-| --- | --- | --- | --- |
-| General coverage of a continuous box | Latin hypercube (discrepancy-optimized) | `latin_hypercube_design(f, n)` | `new latin-hypercube --n N` |
-| Runs must not nearly duplicate each other; GP surrogate | maximin Latin hypercube | `latin_hypercube_design(f, n, optimize="maximin")` | `--optimize maximin` |
-| Only a few factors will probably matter (effect sparsity) | MaxPro | `maxpro_design(f, n)`; Latin: `latin=True` | `new maxpro --n N [--latin]` |
-| Each factor can only be set to a few values | uniform design | `uniform_design(f, n, levels=q)` | `new uniform --n N --n-levels Q` |
-| Runs will be added later, a few at a time | Sobol sequence | `quasi_random_design(f, n)` (n a power of 2) | (`new optimize` seeds with Sobol) |
+- **General coverage of a continuous box**: discrepancy-optimized Latin
+  hypercube. `latin_hypercube_design(f, n)`; CLI `new latin-hypercube --n N`.
+- **Runs must not nearly duplicate each other; GP surrogate**: maximin Latin
+  hypercube. `latin_hypercube_design(f, n, optimize="maximin")`; CLI
+  `--optimize maximin`.
+- **Only a few factors will probably matter (effect sparsity)**: MaxPro.
+  `maxpro_design(f, n)`, or `latin=True` for a Latin hypercube; CLI
+  `new maxpro --n N [--latin] [--polish-iter K]`.
+- **Each factor can only be set to a few values**: uniform design.
+  `uniform_design(f, n, levels=q)`; CLI `new uniform --n N --n-levels Q`.
+- **Runs will be added later, a few at a time**: Sobol sequence.
+  `quasi_random_design(f, n)` with `n` a power of 2 (`new optimize` seeds its
+  first batch with Sobol).
 
 `f` is a `{name: (lb, ub)}` mapping. All return a `ClassicalDesign`
 (`.rows`, `.to_matrix()`, `.to_unit_matrix()`, `.design_rows()`, `.metrics()`).
@@ -129,6 +135,8 @@ an FIM-optimal one. Pick by what the user knows:
   distance in the full space. The default polishes continuously, which pushes
   runs toward the faces and raises the centred discrepancy; `latin=True` (or
   `latin_hypercube_design(..., optimize="maxpro")`) keeps one run per stratum.
+  The polish costs `O(n^2 k)` per iteration; above 200 runs it is skipped with
+  a warning unless `polish_iter=` (CLI `--polish-iter`) is given.
   The geometric gain is reliable; a better surrogate is likely but not
   guaranteed, so do not promise it.
 - **Uniform design** (Fang & Wang): U-type, so each factor takes `levels`
@@ -138,6 +146,8 @@ an FIM-optimal one. Pick by what the user knows:
   `"wrap-around"`, or `"mixture"` (the modern recommendation). With few levels
   it is less uniform than a continuous Latin hypercube; that is the price of
   the restriction, so only choose few levels when the equipment requires it.
+  A quadratic basis needs `levels >= 3`: with 2 levels `x^2` is collinear with
+  `x` and the intercept, and the CLI refuses it.
 - **Comparing designs**: `space_filling_metrics(design)` returns
   `min_distance`, `mean_min_distance`, `phi_p`, `centered_discrepancy`,
   `max_projection_gap` and `maxpro` (smaller is better; `inf` when two runs share
@@ -146,8 +156,9 @@ an FIM-optimal one. Pick by what the user knows:
   `bounds=[(lb, ub), ...]` for a raw matrix in natural units.
 - These are classical templates: the workbook records `--basis linear|quadratic`
   (default linear), so `discopt doe fit` and `discopt doe extend` work on them.
-  Make sure `n` exceeds the basis size (a 3-factor quadratic has 10
-  coefficients).
+  `n` must reach the basis size (a 3-factor quadratic has 10 coefficients);
+  `discopt doe new` refuses a Latin hypercube, MaxPro or uniform design whose
+  runs cannot estimate its basis, so pick `n` and `--basis` together.
 
 ## Arguments
 

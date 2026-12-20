@@ -142,6 +142,16 @@ def test_maxpro_criterion_is_infinite_when_runs_share_a_value() -> None:
     assert maxpro_criterion([[300.0, 1.0], [400.0, 5.0]], bounds=[(300, 400), (1, 5)]) > 0
 
 
+def test_maxpro_criterion_refuses_raw_units_and_nan_like_the_discrepancy() -> None:
+    from discopt.doe import design_discrepancy, maxpro_criterion
+
+    for score in (maxpro_criterion, design_discrepancy):
+        with pytest.warns(UserWarning, match="bounds"), pytest.raises(ValueError, match="cube"):
+            score([[2.0, 3.0], [5.0, 7.0]])
+        with pytest.raises(ValueError, match="finite"):
+            score([[0.1, np.nan], [0.5, 0.7]])
+
+
 def test_maxpro_latin_design_is_a_midpoint_latin_hypercube() -> None:
     from discopt.doe import maxpro_design
 
@@ -214,12 +224,67 @@ def test_maxpro_respects_bounds_is_reproducible_and_validates() -> None:
     x = a.to_matrix()
     assert np.all(x >= [300.0, 1.0, 0.1]) and np.all(x <= [400.0, 5.0, 2.0])
     assert not any(r["is_center"] for r in a.rows)
-    one = maxpro_design({"T": (0.0, 1.0)}, 4, seed=0).to_unit_matrix()[:, 0]
-    np.testing.assert_allclose(np.sort(one), [0.125, 0.375, 0.625, 0.875])
     with pytest.raises(ValueError, match="n must be"):
         maxpro_design(f, 1)
     with pytest.raises(ValueError, match="n_starts"):
         maxpro_design(f, 5, n_starts=0)
+    with pytest.raises(ValueError, match="polish_iter"):
+        maxpro_design(f, 5, polish_iter=-1)
+
+
+def test_maxpro_with_one_factor_polishes_to_the_ends_unless_latin() -> None:
+    from discopt.doe import maxpro_criterion, maxpro_design
+
+    latin = maxpro_design({"T": (0.0, 1.0)}, 5, latin=True, seed=0)
+    np.testing.assert_allclose(np.sort(latin.to_unit_matrix()[:, 0]), [0.1, 0.3, 0.5, 0.7, 0.9])
+    free = maxpro_design({"T": (0.0, 1.0)}, 5, seed=0)
+    u = np.sort(free.to_unit_matrix()[:, 0])
+    assert u[0] == pytest.approx(0.0, abs=1e-6) and u[-1] == pytest.approx(1.0, abs=1e-6)
+    assert maxpro_criterion(free) < maxpro_criterion(latin)
+
+
+def test_maxpro_polish_can_be_capped_and_is_skipped_by_default_for_large_n() -> None:
+    from discopt.doe import maxpro_design
+    from discopt.doe.spacefilling import _MAXPRO_POLISH_AUTO_MAX_N
+
+    f2 = {"a": (0.0, 1.0), "b": (0.0, 1.0)}
+    latin = maxpro_design(f2, 12, latin=True, seed=2).to_matrix()
+    # polish_iter=0 stops at the annealed Latin design.
+    np.testing.assert_array_equal(maxpro_design(f2, 12, polish_iter=0, seed=2).to_matrix(), latin)
+    n = _MAXPRO_POLISH_AUTO_MAX_N + 1
+    with pytest.warns(UserWarning, match="skipping the continuous MaxPro polish"):
+        big = maxpro_design(f2, n, n_starts=1, seed=0)
+    np.testing.assert_array_equal(
+        big.to_matrix(), maxpro_design(f2, n, latin=True, n_starts=1, seed=0).to_matrix()
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        maxpro_design(f2, n, latin=True, n_starts=1, seed=0)
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "match"),
+    [
+        (lambda m, u: m(FACTORS, 5.7), ValueError, "whole number"),
+        (lambda m, u: m(FACTORS, True), TypeError, "integer"),
+        (lambda m, u: m(FACTORS, "8"), TypeError, "integer"),
+        (lambda m, u: u(FACTORS, 4, levels=2.9), ValueError, "whole number"),
+        (lambda m, u: u(FACTORS, 8, n_iter=-5), ValueError, "n_iter"),
+        (lambda m, u: u(FACTORS, 8.0 + 0.5), ValueError, "whole number"),
+    ],
+)
+def test_counts_are_not_silently_coerced(call, error, match) -> None:
+    from discopt.doe import maxpro_design, uniform_design
+
+    with pytest.raises(error, match=match):
+        call(maxpro_design, uniform_design)
+
+
+def test_whole_number_floats_and_numpy_ints_are_accepted() -> None:
+    from discopt.doe import maxpro_design, uniform_design
+
+    assert len(maxpro_design(FACTORS, 6.0, seed=0)) == 6
+    assert len(uniform_design(FACTORS, np.int64(8), levels=np.int64(4), seed=0)) == 8
 
 
 def test_latin_hypercube_maxpro_option_is_the_latin_maxpro_design() -> None:
