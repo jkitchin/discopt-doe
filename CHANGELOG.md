@@ -24,9 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sensitivities match a Radau plus central-difference reference to about 1e-9.
 - **Generalized subset designs** (Surowiec et al. 2017). The new
   `generalized_subset_design(levels, reduction, subset=...)` fractions any
-  mixed-level factorial by an integer `reduction`, keeping every level of every
-  factor in near-equal numbers. Its `reduction` complementary subsets together
-  form the full factorial. Several subsets come back as `block`s. The new
+  mixed-level factorial by an integer `reduction`. Every level of every factor
+  is kept, in near-equal numbers, when each factor has at least `reduction`
+  levels; if a chosen subset drops a level, a `UserWarning` names it. The
+  `reduction` complementary subsets together form the full factorial. Several
+  subsets come back as `block`s. The new
   `generalized_subset_indices` returns the raw level indices; it matches
   `pyDOE3.gsd` run for run.
 - **Orthogonal arrays.** The new `orthogonal_array(name)` and
@@ -38,7 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   highest-order interaction columns. `is_orthogonal_array` checks the strength of
   any array.
 - **Taguchi robust design.** The new `taguchi_design(control, noise)` builds the
-  crossed inner x outer product array. `signal_to_noise` computes the larger-,
+  crossed inner x outer product array, reproducibly for a given `seed`.
+  `signal_to_noise` computes the larger-,
   smaller- and nominal-the-best S/N ratios. `taguchi_analysis` gives the S/N and
   mean response tables, deltas, ranks, best levels and additive predictions.
 - New notebook *Mixed-Level Fractions, Orthogonal Arrays and Taguchi Designs*,

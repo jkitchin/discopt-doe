@@ -27,8 +27,9 @@ columns every non-zero vector :math:`v` up to scalar multiples, and the entry is
 two-level arrays and L9/L27 (column 3 of L8 is the A x B interaction column,
 column 7 is A x B x C, and so on); every array records the defining contrast of
 each column in :attr:`OrthogonalArrayInfo.generators`, so interaction columns
-can be located without linear graphs. L12 is the 12-run Plackett-Burman array
-and L18 (:math:`2^1 3^7`) is Taguchi's mixed-level table.
+can be located without linear graphs (Rao 1947). L12 is the 12-run
+Plackett-Burman array (Plackett & Burman 1946) and L18 (:math:`2^1 3^7`) is
+Taguchi's mixed-level table (Taguchi 1987; Phadke 1989).
 
 Levels are coded ``0 .. s-1`` in the raw arrays (Taguchi tables print ``1 .. s``).
 """
@@ -63,7 +64,8 @@ _RAO_HAMMING: dict[str, tuple[int, int]] = {
     "L49": (7, 2),
 }
 
-# Taguchi's L18 (2^1 x 3^7), printed 1-based as in the standard tables.
+# Taguchi's L18 (2^1 x 3^7), printed 1-based as in the standard tables
+# (Taguchi 1987; Phadke 1989). Its strength 2 is checked in the tests.
 _L18 = """
 1 1 1 1 1 1 1 1
 1 1 2 2 2 2 2 2
@@ -86,6 +88,10 @@ _L18 = """
 """
 
 _SN_KINDS = ("larger", "smaller", "nominal", "nominal_variance")
+
+# Columns every design row carries; a factor with one of these names would be
+# silently overwritten.
+_RESERVED = frozenset({"replicate", "run_order"})
 
 
 # --------------------------------------------------------------------------
@@ -243,8 +249,10 @@ class TaguchiDesign(GeneralFactorialDesign):
         The two groups of factors. Pass ``control_factors`` to
         :func:`taguchi_analysis`.
     inner, outer : OrthogonalArrayDesign or None
-        The two arrays before crossing (``outer`` is ``None`` without noise
-        factors, when the repeats are plain replicates).
+        The two arrays before crossing, in **standard (unrandomized) array
+        order**: their ``run_order`` is the array row index, not the order in
+        which runs are made (that is ``rows[i]["run_order"]``). ``outer`` is
+        ``None`` without noise factors, when the repeats are plain replicates.
     """
 
     control_factors: tuple[str, ...]
@@ -295,6 +303,18 @@ def orthogonal_array_design(
     -------
     OrthogonalArrayDesign
     """
+    return _build_oa_design(levels, array, columns, replicates, seed, randomize=True)
+
+
+def _build_oa_design(
+    levels: Mapping[str, Sequence[object]],
+    array: str | None,
+    columns: Mapping[str, int] | Sequence[int] | None,
+    replicates: int,
+    seed: int | None,
+    *,
+    randomize: bool,
+) -> OrthogonalArrayDesign:
     names, lv = _validate_levels(levels)
     if replicates < 1:
         raise ValueError(f"replicates must be >= 1, got {replicates}")
@@ -310,7 +330,11 @@ def orthogonal_array_design(
             }
             row["replicate"] = r
             rows.append(row)
-    _randomize(rows, seed)
+    if randomize:
+        _randomize(rows, seed)
+    else:
+        for i, row in enumerate(rows):
+            row["run_order"] = i
     return OrthogonalArrayDesign(
         factors=names,
         levels=tuple(lv),
@@ -369,21 +393,22 @@ def taguchi_design(
     """
     if replicates < 1:
         raise ValueError(f"replicates must be >= 1, got {replicates}")
-    inner_d = orthogonal_array_design(control, array=inner, columns=inner_columns)
-    outer_d = orthogonal_array_design(noise, array=outer, columns=outer_columns) if noise else None
     if outer is not None and not noise:
         raise ValueError("outer array given but no noise factors")
-    clash = set(inner_d.factors) & set(outer_d.factors if outer_d else ())
+    if outer_columns is not None and not noise:
+        raise ValueError("outer_columns given but no noise factors")
+    clash = set(control) & set(noise or {})
     if clash:
         raise ValueError(f"factor(s) {sorted(clash)} are both control and noise factors")
-    reserved = {"replicate", "run_order"}
-    bad = reserved & (set(inner_d.factors) | set(outer_d.factors if outer_d else ()))
-    if bad:
-        raise ValueError(f"factor names {sorted(bad)} are reserved")
+    # The arrays are crossed in their standard (unrandomized) order, so the
+    # product array, and with it the seeded randomization below, is reproducible.
+    inner_d = _build_oa_design(control, inner, inner_columns, 1, None, randomize=False)
+    outer_d = (
+        _build_oa_design(noise, outer, outer_columns, 1, None, randomize=False) if noise else None
+    )
 
     def strip(d: OrthogonalArrayDesign) -> list[dict[str, object]]:
-        order = sorted(d.rows, key=lambda r: cast(int, r["run_order"]))
-        return [{f: r[f] for f in d.factors} for r in order]
+        return [{f: r[f] for f in d.factors} for r in d.rows]
 
     inner_rows = strip(inner_d)
     outer_rows = strip(outer_d) if outer_d else [{}]
@@ -424,9 +449,14 @@ def signal_to_noise(y: Sequence[float] | np.ndarray, kind: str) -> float:
         * ``"larger"`` (larger-the-better): :math:`-10\\log_{10}\\overline{1/y^2}`.
           Responses must be non-zero.
         * ``"smaller"`` (smaller-the-better): :math:`-10\\log_{10}\\overline{y^2}`.
-        * ``"nominal"`` (nominal-the-best): :math:`10\\log_{10}(\\bar y^2/s^2)`, for
-          a response hit on target by a scaling (adjustment) factor. Needs
-          two or more non-identical values.
+        * ``"nominal"`` (nominal-the-best, Taguchi's type I):
+          :math:`10\\log_{10}(\\bar y^2/s^2)`, with :math:`s^2` the sample
+          variance (``ddof=1``), for a response put on target by a scaling
+          (adjustment) factor (Taguchi 1987). Some texts subtract the bias
+          :math:`s^2/n` from :math:`\\bar y^2` (Phadke 1989), which subtracts
+          :math:`1/n` inside the logarithm; the two agree closely whenever
+          :math:`\\bar y^2/s^2 \\gg 1/n`. Needs two or more non-identical
+          values.
         * ``"nominal_variance"``: :math:`-10\\log_{10} s^2`, nominal-the-best
           when the mean is adjusted by shifting, or can be zero or negative.
     """
@@ -791,6 +821,9 @@ def _validate_levels(
     if not levels:
         raise ValueError("at least one factor required")
     names = tuple(levels.keys())
+    bad = sorted(_RESERVED & set(names))
+    if bad:
+        raise ValueError(f"factor names {bad} are reserved for design bookkeeping columns")
     lv: list[tuple[object, ...]] = []
     for n in names:
         vals = tuple(levels[n])

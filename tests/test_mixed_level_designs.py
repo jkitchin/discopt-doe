@@ -460,3 +460,63 @@ def test_taguchi_analysis_errors():
         res.predict_sn({})
     with pytest.raises(ValueError, match="not in the design"):
         res.predict_sn({"A": 7})
+
+
+# --------------------------------------------------------------------------
+# Review follow-ups (PR #71)
+# --------------------------------------------------------------------------
+
+
+def test_taguchi_design_is_reproducible_with_a_seed():
+    control = {f"C{i}": [1, 2, 3] for i in range(4)}
+    noise = {"N1": ["lo", "hi"], "N2": ["lo", "hi"]}
+    a = taguchi_design(control, noise, seed=0)
+    b = taguchi_design(control, noise, seed=0)
+    assert a.rows == b.rows
+    assert a.inner.rows == b.inner.rows and a.outer.rows == b.outer.rows
+    assert taguchi_design(control, noise, seed=1).rows != a.rows
+    # The sub-arrays are in standard (unrandomized) array order.
+    L9 = orthogonal_array("L9")
+    cols = [c - 1 for c in a.inner.columns]
+    assert [r["run_order"] for r in a.inner.rows] == list(range(9))
+    assert [[control[f].index(r[f]) for f in control] for r in a.inner.rows] == L9[:, cols].tolist()
+
+
+def test_taguchi_design_validates_before_building():
+    with pytest.raises(ValueError, match="outer_columns given but no noise"):
+        taguchi_design({"A": [1, 2], "B": [1, 2]}, outer_columns=[1])
+    # Bad outer array name is not reached: the missing noise is reported first.
+    with pytest.raises(ValueError, match="no noise"):
+        taguchi_design({"A": [1, 2]}, outer="L999")
+
+
+def test_reserved_factor_names_are_rejected():
+    with pytest.raises(ValueError, match="reserved"):
+        orthogonal_array_design({"run_order": [1, 2], "B": [1, 2]})
+    with pytest.raises(ValueError, match="reserved"):
+        orthogonal_array_design({"replicate": [1, 2]})
+    for name in ["block", "replicate", "run_order"]:
+        with pytest.raises(ValueError, match="reserved"):
+            generalized_subset_design({name: [1, 2, 3], "B": [1, 2, 3]}, 3)
+
+
+def test_gsd_warns_when_a_subset_drops_levels():
+    # Subset 1 of [2, 2] / 3 is the single run (0, 1).
+    with pytest.warns(UserWarning, match="leaves out levels"):
+        d = generalized_subset_design({"a": [1, 2], "b": [1, 2]}, 3, subset=1)
+    assert len(d) == 1
+    # Every factor has >= reduction levels: no warning, every level present.
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for s in range(3):
+            generalized_subset_design({"a": [1, 2, 3], "b": list("wxyz")}, 3, subset=s)
+
+
+@pytest.mark.parametrize("reduction", [2, 3, 4])
+def test_gsd_keeps_every_level_when_levels_at_least_reduction(reduction):
+    for lv in itertools.product(range(reduction, 7), repeat=2):
+        for s in generalized_subset_indices(lv, reduction):
+            for j, n in enumerate(lv):
+                assert set(s[:, j].tolist()) == set(range(n))

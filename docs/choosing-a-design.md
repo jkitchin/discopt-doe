@@ -95,16 +95,19 @@ question you wanted answered. Two designs fraction a *mixed-level* factorial
 instead.
 
 **`generalized_subset_design(levels, reduction)`** cuts the full factorial
-by an integer `reduction` {cite:p}`Surowiec2017`. Every level of every factor
-stays in the design in near-equal numbers. The `reduction` complementary
+by an integer `reduction` {cite:p}`Surowiec2017`. When every factor has at
+least `reduction` levels, every level of every factor stays in the design in
+near-equal numbers; a factor with fewer levels can lose levels from a subset,
+and the function warns when it does. The `reduction` complementary
 subsets together make up the full factorial, so you can run subset 0 and add
 subset 1 later if you need to (`subset=[0, 1]` returns them as blocks). It is
 not orthogonal in general, so use it for main effects.
 
 **`orthogonal_array_design(levels)`** assigns factors to the columns of a
 catalogued orthogonal array: L4–L64 for two levels, L9/L27/L81 for three,
-L16b/L64b for four, L25 and L49, and the mixed L12 and L18 ($2^1 3^7$)
-{cite:p}`Hedayat1999`. Main effects are exactly orthogonal. Interactions are
+L16b/L64b for four, L25 and L49 (the Rao-Hamming arrays {cite:p}`Rao1947`),
+L12 (Plackett-Burman {cite:p}`PlackettBurman1946`), and the mixed L18
+($2^1 3^7$) {cite:p}`Hedayat1999`. Main effects are exactly orthogonal. Interactions are
 aliased with main effects, and each column's generator label shows which.
 Columns use Taguchi's 1-based numbering, so a textbook column assignment
 carries over directly.
@@ -116,8 +119,10 @@ production (raw-material lot, humidity, operator), **`taguchi_design(control,
 noise)`** crosses an inner array of control factors with an outer array of
 noise factors. **`taguchi_analysis`** reduces each control setting's responses
 to a signal-to-noise ratio and reports the response tables, ranks and best
-levels {cite:p}`Taguchi1987,Phadke1989`. A combined-array response-surface
-model is the common alternative when runs are expensive {cite:p}`Myers2016`.
+levels {cite:p}`Taguchi1987,Phadke1989`. S/N ratios and crossed arrays have
+well-known critics {cite:p}`Box1988,Nair1992`. A combined-array
+response-surface model is the common alternative when runs are expensive
+{cite:p}`Myers2016`.
 
 All three are worked through in {doc}`notebooks/mixed-level-designs`.
 

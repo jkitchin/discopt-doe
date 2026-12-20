@@ -77,7 +77,10 @@ A GSD deals the levels of each factor round-robin into `reduction` partitions
 and combines the partitions across factors with a cyclic orthogonal array
 {cite:p}`Surowiec2017`. The result is `reduction` disjoint subsets that
 together make up the full factorial. Each subset has about $1/\text{reduction}$
-of the runs, and every level of every factor appears in near-equal numbers.
+of the runs. When every factor has at least `reduction` levels, every level of
+every factor appears in each subset, in near-equal numbers. A factor with fewer
+levels can lose levels from a subset, and `generalized_subset_design` then
+warns.
 
 With `reduction=3` the 72-run screen becomes 24 runs:"""
 )
@@ -97,8 +100,10 @@ for row in gsd.rows[:6]:
 )
 
 md(
-    r"""Every level of every factor is present, and because the solvent has a
-multiple of 3 levels, every factor's levels are *exactly* balanced:"""
+    r"""Every level of every factor is present. That includes the two-level base,
+which has fewer levels than the reduction, so it is not guaranteed; no warning
+was raised, so this subset kept both. Because the solvent has a multiple of 3
+levels, every factor's levels are *exactly* balanced:"""
 )
 
 code(
@@ -184,7 +189,10 @@ matrix supports them.
 An orthogonal array of strength 2 is a stronger guarantee. Every pair of
 columns shows every combination of levels equally often, so main effects are
 estimated independently of one another {cite:p}`Hedayat1999`. The catalogue
-holds Taguchi's standard arrays:"""
+holds Taguchi's standard arrays. Most are Rao-Hamming arrays over a finite field
+{cite:p}`Rao1947`; L12 is the 12-run Plackett-Burman design
+{cite:p}`PlackettBurman1946`, and L18 is Taguchi's mixed-level table
+{cite:p}`Taguchi1987,Phadke1989`:"""
 )
 
 code(
@@ -341,7 +349,7 @@ whose mean is adjusted by shifting rather than scaling.
 
 ```{note}
 Taguchi's S/N ratios mix the mean and the spread into one number, and crossed
-arrays are expensive. A widely used alternative is to put control and noise
+arrays are expensive {cite:p}`Box1988,Nair1992`. A widely used alternative is to put control and noise
 factors in **one** design (a combined array), fit a model with control x noise
 interactions, and read robustness off those interactions
 {cite:p}`Myers2016`. The crossed array remains the simplest layout to explain
@@ -365,6 +373,8 @@ and run, and its analysis needs no model fitting.
 * {cite:t}`Surowiec2017` — generalized subset designs.
 * {cite:t}`Hedayat1999` — the theory and construction of orthogonal arrays.
 * {cite:t}`Taguchi1987`, {cite:t}`Phadke1989` — robust design and S/N ratios.
+* {cite:t}`Box1988`, {cite:t}`Nair1992` — critiques of S/N ratios and the
+  crossed-array layout.
 * {cite:t}`Myers2016` — response-surface treatment of robust design.
 """
 )

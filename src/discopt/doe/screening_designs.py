@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import itertools
 import random
+import warnings
 from dataclasses import dataclass
 from typing import Mapping, Sequence, cast
 
@@ -338,9 +339,14 @@ def generalized_subset_indices(n_levels: Sequence[int], reduction: int) -> list[
       running them one after another builds up to the full design (as
       fold-overs do for two-level fractions).
     * Each subset has about ``prod(n_levels) / reduction`` runs.
-    * Every level of every factor appears, and appears equally often, whenever
-      some *other* factor's number of levels is a multiple of ``reduction``;
-      otherwise level counts differ by a little.
+    * Every level of every factor appears in every subset when each factor
+      has at least ``reduction`` levels. A factor with fewer levels than
+      ``reduction`` can be missing levels from a subset (for example
+      ``generalized_subset_indices([2, 2], 3)``); that factor's main effect is
+      then not estimable from the subset alone.
+    * A factor's levels appear equally often whenever some *other* factor's
+      number of levels is a multiple of ``reduction``; otherwise the counts
+      differ by a little.
 
     Parameters
     ----------
@@ -403,6 +409,10 @@ def generalized_subset_design(
     it, run another to fill in the gaps (see
     :func:`generalized_subset_indices` for the construction).
 
+    Every level of every factor is kept when each factor has at least
+    ``reduction`` levels. Otherwise a subset can drop levels, and a
+    ``UserWarning`` names them.
+
     A GSD is not orthogonal in general, and which effects it can separate
     depends on the levels and the reduction. Check what a model needs with
     :func:`~discopt.doe.anova_report` or the information matrix before relying
@@ -445,6 +455,9 @@ def generalized_subset_design(
     if replicates < 1:
         raise ValueError(f"replicates must be >= 1, got {replicates}")
     names = tuple(levels.keys())
+    reserved = sorted({"replicate", "run_order", "block"} & set(names))
+    if reserved:
+        raise ValueError(f"factor names {reserved} are reserved for design bookkeeping columns")
     lv: list[tuple[object, ...]] = []
     for n in names:
         vals = tuple(levels[n])
@@ -465,6 +478,21 @@ def generalized_subset_design(
     if len(set(chosen)) != len(chosen):
         raise ValueError(f"subsets must be distinct, got {list(chosen)}")
     chosen = tuple(int(s) for s in chosen)
+    for s in chosen:
+        dropped = {
+            n: [lv[i][j] for j in range(len(lv[i])) if j not in set(all_subsets[s][:, i].tolist())]
+            for i, n in enumerate(names)
+        }
+        dropped = {n: d for n, d in dropped.items() if d}
+        if dropped:
+            warnings.warn(
+                f"generalized subset {s} (reduction {reduction}) leaves out levels {dropped}: "
+                "those main effects cannot be estimated from this subset alone. Every level "
+                "is kept when each factor has at least `reduction` levels; use a smaller "
+                "reduction or run more subsets.",
+                UserWarning,
+                stacklevel=2,
+            )
     multi = len(chosen) > 1
     rows: list[dict[str, object]] = []
     for block_idx, s in enumerate(chosen):
