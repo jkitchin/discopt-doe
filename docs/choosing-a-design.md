@@ -157,7 +157,12 @@ fewer. Two properties set it apart:
   last gets 3, and any factor between them gets 7. List the factor that is
   hardest or costliest to change last.
 - **The design is a regular lattice.** A follow-up design shifted toward the
-  optimum, or with a factor added, can reuse runs you have already done.
+  optimum can reuse runs you have already done. In Python,
+  `shift_doehlert(design, best_run)` moves the centre to a run (usually the
+  best one) and splits the new design into `new_runs` and `reused_runs`. With
+  two factors a one-step move needs only 3 new runs; with three factors, 7.
+  The step sizes stay the same, so the new region is the old one translated.
+  Pass `limits=` if a factor cannot go past some value.
 
 What you give up is orthogonality. Beyond two factors the design is not
 rotatable either. Each factor is scaled to its own bounds, so every run stays

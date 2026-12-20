@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Like the other classical designs, the workbook records a regression basis, so
   `fit` and `extend` work on it directly. `doehlert_coded(k)` returns the coded
   points.
+- **`shift_doehlert(design, new_center)`** moves a Doehlert design to a new
+  centre, usually its best run, and returns a `DoehlertShift`. Its `new_runs`
+  are the runs still to do and its `reused_runs` are the runs the old design
+  already did. A one-step move reuses `2k` runs, which leaves 3 new runs for two
+  factors and 7 for three. Step sizes are kept, `limits=` rejects new runs past
+  a hard limit, and the result's `.design` can be shifted again.
 
 ## [0.8.0] - 2026-12-19
 
