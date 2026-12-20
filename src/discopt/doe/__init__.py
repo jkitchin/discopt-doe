@@ -121,6 +121,8 @@ _SUBMODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "ClassicalDesign",
         "box_behnken_design",
         "central_composite_design",
+        "doehlert_coded",
+        "doehlert_design",
         "latin_hypercube_design",
     ),
     "design": (
@@ -474,6 +476,8 @@ __all__ = [
     "build_template",
     "central_composite_design",
     "coerce_surrogate",
+    "doehlert_coded",
+    "doehlert_design",
     "confidence_bound",
     "expected_improvement",
     "optimize_round",

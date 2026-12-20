@@ -23,7 +23,7 @@ design type you want, {doc}`choosing-a-design` routes you there from the
 question you are trying to answer.
 
 - **Space-filling and response surface** — Latin hypercube, central composite,
-  Box-Behnken.
+  Box-Behnken, Doehlert.
 - **Screening and blocking** — 2-level factorial, Latin / Graeco-Latin /
   hyper-Graeco-Latin squares.
 - **Model-based optimal** — linear, 1-D polynomial, 2- and 3-factor response

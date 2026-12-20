@@ -212,6 +212,7 @@ quadratic response surface — need no model up front:
 discopt doe new latin-hypercube   -o lhs.xlsx --input T:300:400 --input P:1:5 --n 12
 discopt doe new central-composite -o ccd.xlsx --input T:300:400 --input P:1:5
 discopt doe new box-behnken       -o bbd.xlsx --input T:300:400 --input P:1:5 --input F:0.1:2
+discopt doe new doehlert          -o dhl.xlsx --input T:300:400 --input P:1:5 --input F:0.1:2
 ```
 
 `fit` estimates the recorded basis (`--basis linear|quadratic`) by least

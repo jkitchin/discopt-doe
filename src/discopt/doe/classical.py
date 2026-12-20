@@ -7,7 +7,7 @@ designs in :mod:`discopt.doe.design` — you reach for these when you want a
 standard, defensible design without committing to a parametric model first,
 and for those you reach for :func:`~discopt.doe.design.optimal_experiment`.
 
-Three families live here:
+Four families live here:
 
 Latin hypercube
     :func:`latin_hypercube_design` — stratified random sampling that puts
@@ -33,6 +33,14 @@ Box-Behnken
     corners are expensive, unsafe, or physically unreachable. All points lie
     on a common sphere, and the designs are rotatable or near-rotatable
     depending on the factor count.
+
+Doehlert
+    :func:`doehlert_design` — a uniform shell design: ``k**2 + k`` points
+    spread evenly over a sphere, every point equidistant from its nearest
+    neighbours, plus the centre. It fits a quadratic surface in close to the
+    minimum number of runs, gives the factors different numbers of levels
+    (so the hard-to-vary factor can get only three), and its regular lattice
+    lets a later design reuse runs when the region moves or a factor is added.
 
 Dependency note
 ---------------
@@ -69,7 +77,7 @@ class ClassicalDesign:
     ----------
     kind : str
         Which generator produced this design: ``"latin-hypercube"``,
-        ``"central-composite"``, or ``"box-behnken"``.
+        ``"central-composite"``, ``"box-behnken"``, or ``"doehlert"``.
     factors : tuple of str
         Factor names, in input order.
     bounds : tuple of (float, float)
@@ -566,9 +574,138 @@ def box_behnken_design(
     )
 
 
+def _doehlert_simplex(k: int) -> np.ndarray:
+    """Vertices of a regular unit-edge simplex in ``k`` dimensions, one at the origin.
+
+    Built one vertex at a time: vertex ``i`` sits above the centroid of the
+    ``i`` vertices before it, at height ``sqrt((i + 1) / (2 i))`` along the new
+    axis, which keeps every edge at length 1. This is Doehlert's orientation,
+    and it is what gives the published level counts (5, 7, ..., 7, 3).
+    """
+    verts = np.zeros((k + 1, k), dtype=np.float64)
+    for i in range(1, k + 1):
+        verts[i, : i - 1] = verts[:i, : i - 1].mean(axis=0)
+        verts[i, i - 1] = math.sqrt((i + 1) / (2.0 * i))
+    return verts
+
+
+def doehlert_coded(k: int) -> np.ndarray:
+    """Return the ``k**2 + k`` non-centre points of a Doehlert design, coded.
+
+    The points are every pairwise difference ``v_i - v_j`` (``i != j``) of a
+    regular unit-edge simplex (Doehlert 1970), so they lie on the unit sphere
+    and each is at distance 1 from its nearest neighbours. Rows are sorted
+    lexicographically, which reproduces the order-independent content of the
+    published tables: for ``k = 2`` the hexagon ``(±1, 0)``, ``(±0.5, ±0.866)``.
+
+    Counting the centre, factor ``0`` takes 5 levels, the last factor 3, and
+    every factor between them 7.
+    """
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    verts = _doehlert_simplex(k)
+    pts = [verts[i] - verts[j] for i in range(k + 1) for j in range(k + 1) if i != j]
+    arr = np.array(pts, dtype=np.float64)
+    # Exact zeros, so a level count does not depend on round-off.
+    arr[np.abs(arr) < 1e-14] = 0.0
+    order = np.lexsort(arr.T[::-1])
+    return arr[order]
+
+
+def doehlert_design(
+    factors: Mapping[str, tuple[float, float]],
+    *,
+    center_points: int = 3,
+    seed: int | None = None,
+) -> ClassicalDesign:
+    """Build a Doehlert (uniform shell) design for a quadratic response surface.
+
+    The ``k**2 + k`` non-centre runs are spread evenly over a sphere: every
+    run is the same distance from its nearest neighbours, so the region is
+    covered uniformly. With two factors this is a regular hexagon around the
+    centre; with three, a cuboctahedron.
+
+    Parameters
+    ----------
+    factors : mapping name -> (lb, ub)
+        Continuous range per factor, 2 to 10 factors. **Order matters**: the
+        first factor gets 5 levels, the last gets 3, and every factor between
+        them gets 7. Put the factor you most want resolved in the middle and
+        the one that is hardest or costliest to change last.
+    center_points : int, default 3
+        Replicates at the centre. One is part of the design itself; more give
+        a pure-error estimate.
+    seed : int, optional
+        Run-order randomization seed.
+
+    Returns
+    -------
+    ClassicalDesign
+        ``kind="doehlert"``. Every run lies within ``(lb, ub)``, and each
+        factor's extreme coded levels land exactly on its bounds.
+
+    Notes
+    -----
+    Total runs are ``k**2 + k + center_points``: 9 for k=2, 15 for k=3 and 23
+    for k=4 at the default 3 centre points. A full quadratic has
+    ``(k + 1)(k + 2) / 2`` coefficients, so for 2 to 4 factors this needs as
+    few runs as a central composite or Box-Behnken design, or fewer.
+
+    Each factor is scaled to its bounds separately (the usual convention:
+    factor ``j``'s largest coded level ``c_j`` maps to ``ub``), so the sphere
+    becomes an ellipsoid in natural units. The design is not orthogonal, and
+    beyond two factors it is not rotatable; what it offers instead is uniform
+    coverage and a lattice that can be shifted or extended reusing old runs.
+
+    References
+    ----------
+    Doehlert, D. H. (1970). Uniform shell designs. *Journal of the Royal
+    Statistical Society, Series C*, 19(3), 231–239.
+
+    Examples
+    --------
+    >>> d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0)}, center_points=1)
+    >>> len(d)
+    7
+    """
+    names, lbs, ubs = _validate_factors(factors)
+    k = len(names)
+    if not 2 <= k <= 10:
+        raise ValueError(
+            f"Doehlert designs support 2 to 10 factors, got {k}. Beyond 10 the "
+            "k**2 + k runs grow faster than the quadratic needs; use an optimal "
+            "design (discopt.doe.design.optimal_experiment)."
+        )
+    if center_points < 1:
+        raise ValueError(f"center_points must be >= 1, got {center_points}")
+
+    shell = doehlert_coded(k)
+    coded = np.vstack([shell, np.zeros((center_points, k), dtype=np.float64)])
+    is_center = [False] * len(shell) + [True] * center_points
+
+    # Scale each factor by its own largest coded level so both extremes hit
+    # the bounds (the shell is symmetric, so max == -min).
+    extent = np.max(np.abs(shell), axis=0)
+    mid = (lbs + ubs) / 2.0
+    half = (ubs - lbs) / 2.0
+    values = mid + coded / extent * half
+
+    return _finalize(
+        "doehlert",
+        names,
+        lbs,
+        ubs,
+        values,
+        is_center=is_center,
+        seed=seed,
+    )
+
+
 __all__ = [
     "ClassicalDesign",
     "box_behnken_design",
     "central_composite_design",
+    "doehlert_coded",
+    "doehlert_design",
     "latin_hypercube_design",
 ]

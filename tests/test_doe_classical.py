@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import math
 import sys
 
 import numpy as np
@@ -13,6 +14,8 @@ from discopt.doe.classical import (
     ClassicalDesign,
     box_behnken_design,
     central_composite_design,
+    doehlert_coded,
+    doehlert_design,
     latin_hypercube_design,
 )
 
@@ -38,6 +41,7 @@ def _all_designs():
         latin_hypercube_design(BOX_3, 12, seed=0),
         central_composite_design(BOX_3, seed=0),
         box_behnken_design(BOX_3, seed=0),
+        doehlert_design(BOX_3, seed=0),
     ]
 
 
@@ -62,7 +66,7 @@ def test_to_matrix_shape(design: ClassicalDesign) -> None:
 
 @pytest.mark.parametrize(
     "generator",
-    [latin_hypercube_design, central_composite_design, box_behnken_design],
+    [latin_hypercube_design, central_composite_design, box_behnken_design, doehlert_design],
 )
 def test_rejects_empty_factors(generator) -> None:
     with pytest.raises(ValueError, match="at least one factor"):
@@ -281,6 +285,96 @@ def test_bbd_rejects_zero_center_points() -> None:
         box_behnken_design(BOX_3, center_points=0)
 
 
+# ─────────────────────────────── Doehlert ───────────────────────────────
+
+
+@pytest.mark.parametrize("k", range(2, 11))
+def test_doehlert_run_count(k: int) -> None:
+    factors = {f"x{i}": (0.0, 1.0) for i in range(k)}
+    d = doehlert_design(factors, center_points=2, seed=0)
+    assert len(d) == k * k + k + 2
+    assert int(center_mask(d).sum()) == 2
+
+
+def test_doehlert_two_factors_is_the_published_hexagon() -> None:
+    """Doehlert (1970), k=2: a regular hexagon of unit radius."""
+    h = math.sqrt(3) / 2
+    expected = {(1.0, 0.0), (-1.0, 0.0), (0.5, h), (-0.5, h), (0.5, -h), (-0.5, -h)}
+    got = {tuple(round(v, 12) for v in row) for row in doehlert_coded(2)}
+    assert got == {tuple(round(v, 12) for v in row) for row in expected}
+
+
+def test_doehlert_three_factors_matches_the_published_table() -> None:
+    """The standard 3-factor table's level sets (Doehlert 1970; Ferreira et al. 2004)."""
+    c = doehlert_coded(3)
+    levels = [sorted({round(v, 3) for v in c[:, j]} | {0.0}) for j in range(3)]
+    assert levels[0] == [-1.0, -0.5, 0.0, 0.5, 1.0]
+    assert levels[1] == [-0.866, -0.577, -0.289, 0.0, 0.289, 0.577, 0.866]
+    assert levels[2] == [-0.816, 0.0, 0.816]
+
+
+@pytest.mark.parametrize("k", range(2, 8))
+def test_doehlert_level_counts(k: int) -> None:
+    """Counting the centre: 5 levels, then 7 for each middle factor, then 3."""
+    c = np.vstack([doehlert_coded(k), np.zeros(k)])
+    counts = [len(np.unique(np.round(c[:, j], 10))) for j in range(k)]
+    assert counts == [5] + [7] * (k - 2) + [3]
+
+
+@pytest.mark.parametrize("k", range(2, 8))
+def test_doehlert_points_form_a_uniform_shell(k: int) -> None:
+    """All on the unit sphere, and every point's nearest neighbour is at distance 1."""
+    c = doehlert_coded(k)
+    assert np.allclose(np.linalg.norm(c, axis=1), 1.0)
+    dist = np.linalg.norm(c[:, None, :] - c[None, :, :], axis=2)
+    np.fill_diagonal(dist, np.inf)
+    assert np.allclose(dist.min(axis=1), 1.0)
+    # No duplicate points, and the shell is symmetric through the centre.
+    assert len({tuple(np.round(r, 10)) for r in c}) == k * k + k
+    assert np.allclose(np.sort(-c, axis=0), np.sort(c, axis=0))
+
+
+def test_doehlert_each_factor_spans_its_bounds() -> None:
+    factors = {"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.1, 2.0)}
+    m = doehlert_design(factors, seed=0).to_matrix()
+    assert np.allclose(m.min(axis=0), [300.0, 1.0, 0.1])
+    assert np.allclose(m.max(axis=0), [400.0, 5.0, 2.0])
+    assert np.allclose(m[center_mask(doehlert_design(factors, seed=0))], [350.0, 3.0, 1.05])
+
+
+@pytest.mark.parametrize("k", range(2, 7))
+def test_doehlert_supports_a_full_quadratic(k: int) -> None:
+    """The quadratic model matrix has full column rank."""
+    from discopt.doe.linear_design import basis_parameter_names
+
+    x = doehlert_coded(k)
+    x = np.vstack([x, np.zeros(k)])
+    cols = [np.ones(len(x))] + [x[:, i] for i in range(k)] + [x[:, i] ** 2 for i in range(k)]
+    cols += [x[:, i] * x[:, j] for i in range(k) for j in range(i + 1, k)]
+    model = np.column_stack(cols)
+    assert model.shape[1] == len(basis_parameter_names("quadratic", k))
+    assert np.linalg.matrix_rank(model) == model.shape[1]
+
+
+@pytest.mark.parametrize("k", [1, 11])
+def test_doehlert_rejects_unsupported_factor_counts(k: int) -> None:
+    factors = {f"x{i}": (0.0, 1.0) for i in range(k)}
+    with pytest.raises(ValueError, match="2 to 10 factors"):
+        doehlert_design(factors)
+
+
+def test_doehlert_rejects_zero_center_points() -> None:
+    with pytest.raises(ValueError, match="center_points must be >= 1"):
+        doehlert_design(BOX_3, center_points=0)
+
+
+def test_doehlert_is_reproducible() -> None:
+    a = doehlert_design(BOX_3, seed=3)
+    b = doehlert_design(BOX_3, seed=3)
+    assert a.rows == b.rows
+    assert a.kind == "doehlert"
+
+
 # ─────────────────────── CLI / workbook integration ───────────────────────
 
 
@@ -328,6 +422,17 @@ class TestClassicalWorkbooks:
             "b23",
         ]
 
+    def test_doehlert_workbook_has_k_squared_plus_k_plus_centre_runs(self, tmp_path) -> None:
+        out = self._new(
+            tmp_path,
+            "doehlert",
+            [("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+            basis="quadratic",
+        )
+        assert len(out["new_run_ids"]) == 2 * 2 + 2 + 3
+        assert out["criterion"] == "classical"
+        assert out["n_parameters"] == 6
+
     def test_central_composite_supports_more_factors_than_the_rsm_templates(self, tmp_path) -> None:
         """k=4 has no response-surface-Nd template, but the quadratic basis covers it."""
         out = self._new(
@@ -339,8 +444,9 @@ class TestClassicalWorkbooks:
         assert len(out["new_run_ids"]) == 2**4 + 2 * 4 + 4
         assert out["n_parameters"] == 15  # 1 + 4 main + 4 square + 6 cross
 
-    def test_fit_recovers_a_known_quadratic(self, tmp_path) -> None:
-        """Box-Behnken is saturated for a 3-factor quadratic: a noise-free fit is exact."""
+    @pytest.mark.parametrize("template", ["box-behnken", "doehlert"])
+    def test_fit_recovers_a_known_quadratic(self, tmp_path, template) -> None:
+        """Both designs support a full 3-factor quadratic: a noise-free fit is exact."""
         import openpyxl
 
         from discopt.doe.cli import do_fit
@@ -374,7 +480,7 @@ class TestClassicalWorkbooks:
 
         out = self._new(
             tmp_path,
-            "box-behnken",
+            template,
             [("T", 300.0, 400.0), ("P", 1.0, 5.0), ("F", 0.1, 2.0)],
             basis="quadratic",
         )

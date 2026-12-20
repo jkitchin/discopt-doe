@@ -43,7 +43,7 @@ TEMPLATE_GROUPS = [
     {
         "label": "Space-filling & response surface",
         "hint": "Closed-form classical designs. No model assumed up front.",
-        "templates": ["latin-hypercube", "central-composite", "box-behnken"],
+        "templates": ["latin-hypercube", "central-composite", "box-behnken", "doehlert"],
     },
     {
         "label": "Screening & blocking",
@@ -112,6 +112,7 @@ TEMPLATE_UI: dict[str, dict[str, Any]] = {
         "max": 6,
     },
     "box-behnken": {"factors": "bounds", "options": ["center_points"], "min": 3, "max": 5},
+    "doehlert": {"factors": "bounds", "options": ["center_points"], "min": 2, "max": 10},
     "factorial-2level": {
         "factors": "levels2",
         "options": ["center_points", "replicates"],

@@ -146,6 +146,11 @@ const CASES = [
     { factors: bounds(["a", 0, 1], ["b", 0, 1]), center_points: 4, alpha: "rotatable" },
     12,
   ],
+  [
+    "doehlert",
+    { factors: bounds(["T", 300, 400], ["P", 1, 5]), center_points: 3, basis: "quadratic" },
+    9,
+  ],
   ["latin-hypercube", { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 12, basis: "linear" }, 12],
   [
     "response-surface-2d",

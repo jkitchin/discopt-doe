@@ -19,7 +19,7 @@ the CLI takes as `discopt doe new --template NAME`.
 | …and some may act through curvature | Definitive screening | `definitive-screening` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
-| Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken | `central-composite`, `box-behnken` |
+| Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken, Doehlert | `central-composite`, `box-behnken`, `doehlert` |
 | Nothing yet — I want coverage before I commit to a model | Latin hypercube | `latin-hypercube` |
 | How precisely can I pin down *this* model's coefficients? | Model-based optimal | `linear`, `polynomial-1d`, `response-surface-2d`, `response-surface-3d` |
 | Same, but my factors are proportions of a blend | Scheffé mixture | `scheffe-linear`, `scheffe-quadratic`, `scheffe-special-cubic` |
@@ -146,6 +146,22 @@ edge midpoint, so no single run combines the extreme level of *every* factor
 {cite:p}`BoxBehnken1960`. Choose it when the corners are dangerous, infeasible,
 or simply outside what the equipment will do. It needs 3–5 factors (a central
 composite handles 2–6).
+
+**`doehlert`** spreads its runs evenly over a sphere: every run is the same
+distance from its nearest neighbours {cite:p}`Doehlert1970`. With two factors it
+is a hexagon around the centre. It needs `k² + k` runs plus centre points, which
+for 2–4 factors is as few as a central composite or Box-Behnken design, or
+fewer. Two properties set it apart:
+
+- **The factors get different numbers of levels.** The first factor gets 5, the
+  last gets 3, and any factor between them gets 7. List the factor that is
+  hardest or costliest to change last.
+- **The design is a regular lattice.** A follow-up design shifted toward the
+  optimum, or with a factor added, can reuse runs you have already done.
+
+What you give up is orthogonality. Beyond two factors the design is not
+rotatable either. Each factor is scaled to its own bounds, so every run stays
+inside the ranges you typed.
 
 After the fit, `canonical_analysis` locates the stationary point and says
 whether it is a maximum, minimum, saddle or ridge. `stationary_point_ci` puts a

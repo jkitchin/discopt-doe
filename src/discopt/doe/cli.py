@@ -206,7 +206,13 @@ class DoEError(Exception):
 # the hot paths that only need the membership test don't import the templates
 # module (which reaches discopt.modeling) just to branch on a name.
 _CLASSICAL_TEMPLATE_NAMES = frozenset(
-    {"latin-hypercube", "central-composite", "box-behnken", "definitive-screening"}
+    {
+        "latin-hypercube",
+        "central-composite",
+        "box-behnken",
+        "doehlert",
+        "definitive-screening",
+    }
 )
 # Mirrors discopt.doe.templates.TWO_LEVEL_TEMPLATES, for the same reason.
 _TWO_LEVEL_TEMPLATE_NAMES = frozenset(
@@ -606,7 +612,7 @@ class NewParams:
     factor_pairs: dict[str, tuple[object, object]] | None = None
     center_points: int = 0
     # Classical design template options (latin-hypercube / central-composite /
-    # box-behnken). `basis` is the regression model the design is meant to be
+    # box-behnken / doehlert). `basis` is the regression model the design is meant to be
     # analysed with, and travels in the workbook metadata for `fit`.
     basis: str = "quadratic"
     alpha: str = "rotatable"
@@ -1039,6 +1045,14 @@ _TEMPLATE_DESCRIPTIONS = {
         "midpoint, so no run combines the extreme level of every factor. "
         "Inputs: --input NAME:LB:UB (3-5 factors). Optional: "
         "--center-points N (default 3)."
+    ),
+    "doehlert": (
+        "Doehlert (uniform shell) design for a quadratic response surface: "
+        "k**2 + k runs spread evenly over a sphere plus centre replicates, in "
+        "close to the minimum number of runs. Factors get different numbers of "
+        "levels: the first --input gets 5, the last 3, any between 7, so list "
+        "the hardest-to-change factor last. Inputs: --input NAME:LB:UB (2-10 "
+        "factors). Optional: --center-points N (default 3)."
     ),
     "symbolic": (
         "Your own model, differentiated symbolically. Inputs: --expr "
@@ -2223,6 +2237,7 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
     from discopt.doe.classical import (
         box_behnken_design,
         central_composite_design,
+        doehlert_design,
         latin_hypercube_design,
     )
     from discopt.doe.linear_design import BASES, basis_parameter_names
@@ -2271,6 +2286,13 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
             template_args["center_points"] = int(params.center_points or 4)
         elif template == "box-behnken":
             design = box_behnken_design(
+                factors,
+                center_points=params.center_points if params.center_points else 3,
+                seed=params.seed,
+            )
+            template_args["center_points"] = int(params.center_points or 3)
+        elif template == "doehlert":
+            design = doehlert_design(
                 factors,
                 center_points=params.center_points if params.center_points else 3,
                 seed=params.seed,
@@ -4794,14 +4816,14 @@ def add_subparser(subparsers) -> None:
                 default=0,
                 help="Centre runs (default 1).",
             )
-        if tmpl in ("central-composite", "box-behnken"):
+        if tmpl in ("central-composite", "box-behnken", "doehlert"):
             sp.add_argument(
                 "--center-points",
                 type=int,
                 default=0,
                 help=(
                     "Replicated centre runs, for the pure-error estimate "
-                    "(default 4 for central-composite, 3 for box-behnken)."
+                    "(default 4 for central-composite, 3 for box-behnken and doehlert)."
                 ),
             )
         if tmpl == "central-composite":
@@ -4848,12 +4870,13 @@ def add_subparser(subparsers) -> None:
         _add_common_new_options(sp)
         # --n applies to parametric + optimize (initial batch) + latin-hypercube,
         # not to combinatorial designs (run count = levels/factors x replicates)
-        # nor to central-composite / box-behnken, whose run count follows from
+        # nor to central-composite / box-behnken / doehlert, whose run count follows from
         # the factor count and centre points. The optimize template needs >= 2
         # seed points to fit a surrogate.
         if tmpl not in COMBINATORIAL_TEMPLATES and tmpl not in (
             "central-composite",
             "box-behnken",
+            "doehlert",
             "definitive-screening",
         ):
             _add_run_count_option(

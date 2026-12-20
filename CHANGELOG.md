@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Doehlert (uniform shell) designs.** `doehlert_design(factors, center_points=3)`
+  and the `doehlert` template (`discopt doe new doehlert`, the GUI and the browser
+  app) build a Doehlert design (Doehlert 1970) for 2–10 factors. It has
+  `k² + k` runs spread evenly over a sphere, plus the centre replicates. The
+  factors get different numbers of levels: 5 for the first, 3 for the last and 7
+  for any between them, so the hardest-to-change factor should be listed last.
+  Like the other classical designs, the workbook records a regression basis, so
+  `fit` and `extend` work on it directly. `doehlert_coded(k)` returns the coded
+  points.
+
 ## [0.8.0] - 2026-12-19
 
 ### Added
