@@ -59,6 +59,11 @@ TEMPLATE_GROUPS = [
         ],
     },
     {
+        "label": "Mixed-level & robust design",
+        "hint": "Factors with any number of levels, and settings robust to noise.",
+        "templates": ["generalized-subset", "orthogonal-array", "taguchi"],
+    },
+    {
         "label": "Model-based optimal",
         "hint": "Maximize information about a specific model's parameters.",
         "templates": [
@@ -139,6 +144,26 @@ TEMPLATE_UI: dict[str, dict[str, Any]] = {
     "latin-square": {"factors": "levels", "options": ["replicates"], "min": 3, "max": 3},
     "graeco-latin": {"factors": "levels", "options": ["replicates"], "min": 4, "max": 4},
     "hyper-graeco-latin": {"factors": "levels", "options": ["replicates"], "min": 5, "max": 5},
+    "generalized-subset": {
+        "factors": "levels",
+        "options": ["reduction", "subsets", "replicates"],
+        "min": 2,
+        "max": 8,
+    },
+    "orthogonal-array": {
+        "factors": "levels",
+        "options": ["array", "replicates"],
+        "min": 2,
+        "max": 12,
+    },
+    # The factor table holds the control factors; the noise factors (the
+    # outer array) go in a text option, as on the command line.
+    "taguchi": {
+        "factors": "levels",
+        "options": ["noise", "sn_kind", "array", "outer_array", "replicates"],
+        "min": 1,
+        "max": 8,
+    },
     "linear": {
         "factors": "bounds",
         "options": ["n", "criterion", *TARGET_OPTIONS],
@@ -264,6 +289,7 @@ def create_design(spec_json: str) -> str:
     """
     from discopt.doe.cli import NewParams, do_new, target_spec_from_text
     from discopt.doe.linear_design import LINEAR_TEMPLATES
+    from discopt.doe.templates import MIXED_LEVEL_TEMPLATES
 
     spec = json.loads(spec_json)
     template = spec["template"]
@@ -287,11 +313,15 @@ def create_design(spec_json: str) -> str:
             row["name"]: (_maybe_number(row["low"]), _maybe_number(row["high"]))
             for row in spec["factors"]
         }
-    else:  # "levels" — the Latin-square family
+    else:  # "levels" — the Latin-square family and the mixed-level designs
         levels = {
             row["name"]: [v.strip() for v in str(row["levels"]).split(",") if v.strip()]
             for row in spec["factors"]
         }
+        if template in MIXED_LEVEL_TEMPLATES:
+            # As on the command line: a factor whose levels are all numbers
+            # is numeric, so its level means come out in numeric order.
+            levels = {n: _numeric_levels(v) for n, v in levels.items()}
 
     # A user-defined model: the parameter table carries both the names (whose
     # order fixes the FIM layout) and the nominal values the design is centred on.
@@ -341,6 +371,13 @@ def create_design(spec_json: str) -> str:
         target=target_spec_from_text(
             spec.get("targets"), spec.get("tolerances"), bool(spec.get("relative_precision"))
         ),
+        # Mixed-level design options.
+        reduction=int(spec.get("reduction") or 2),
+        subsets=[int(v) for v in str(spec.get("subsets") or "").replace(",", " ").split()] or None,
+        array=str(spec.get("array") or "").strip() or None,
+        noise_levels=_parse_noise(spec.get("noise")),
+        outer_array=str(spec.get("outer_array") or "").strip() or None,
+        sn_kind=str(spec.get("sn_kind") or "larger"),
     )
 
     out = do_new(params)
@@ -353,6 +390,38 @@ def create_design(spec_json: str) -> str:
 
     out["model"] = _model_summary(Workbook.open(DESIGN_PATH))
     return _ok(out)
+
+
+def _numeric_levels(values: list[str]) -> list[object]:
+    """Levels as floats when every one parses as a number, else as given."""
+    try:
+        return [float(v) for v in values]
+    except ValueError:
+        return list(values)
+
+
+def _parse_noise(text: object) -> dict[str, list[object]] | None:
+    """``"N: lo, hi; M: 1, 2"`` -> ``{"N": ["lo", "hi"], "M": [1.0, 2.0]}``.
+
+    The Taguchi noise factors, in the CLI's ``--noise NAME:L1,L2`` form, one
+    per ``;`` (or line).
+    """
+    out: dict[str, list[object]] = {}
+    for part in str(text or "").replace("\n", ";").split(";"):
+        if not part.strip():
+            continue
+        name, sep, rest = part.partition(":")
+        name = name.strip()
+        vals = [v.strip() for v in rest.split(",") if v.strip()]
+        if not sep or not name or len(vals) < 2:
+            raise ValueError(
+                f"noise factor {part.strip()!r}: write NAME: L1, L2, ... with at least two "
+                "levels, and separate factors with ';'"
+            )
+        if name in out:
+            raise ValueError(f"noise factor {name!r} is listed twice")
+        out[name] = _numeric_levels(vals)
+    return out or None
 
 
 @_guard
@@ -473,9 +542,13 @@ def design_spec_from_workbook(path: str = str(UPLOAD_PATH)) -> str:
     style = ui.get("factors", "bounds")
 
     if style == "levels":
+        # The level lists, not the input specs: a Taguchi campaign's specs
+        # also hold its noise factors, which the form keeps in an option.
+        # Taken in the specs' order, which is the order they were declared in.
+        names = [s.name for s in specs if s.name in levels] or [s.name for s in specs]
         factors = [
-            {"name": s.name, "levels": ", ".join(str(v) for v in levels.get(s.name, []))}
-            for s in specs
+            {"name": n, "levels": ", ".join(_level_text(v) for v in levels.get(n, []))}
+            for n in names
         ]
     elif style == "levels2":
         # Stored as a two-entry level list per factor; the editor wants the
@@ -502,6 +575,19 @@ def design_spec_from_workbook(path: str = str(UPLOAD_PATH)) -> str:
                 options["criterion"] = criterion
         elif key == "outside_bounds":
             options["outside_bounds"] = not args.get("within_bounds", True)
+        elif key == "subsets":
+            options["subsets"] = ", ".join(str(v) for v in args.get("subsets") or [0])
+        elif key == "noise":
+            noise = args.get("noise_levels") or {}
+            options["noise"] = "; ".join(
+                f"{s.name}: {', '.join(_level_text(v) for v in noise[s.name])}"
+                for s in specs
+                if s.name in noise
+            )
+        elif key == "array" and template == "taguchi":
+            options["array"] = args.get("inner_array") or ""
+        elif key == "outer_array":
+            options["outer_array"] = args.get("outer_array") or ""
         elif key in args and args[key] is not None:
             options[key] = args[key]
 
@@ -520,6 +606,13 @@ def design_spec_from_workbook(path: str = str(UPLOAD_PATH)) -> str:
             {"name": name, "value": guess.get(name, 0.0)} for name in args.get("parameters") or []
         ]
     return _ok(out)
+
+
+def _level_text(v: object) -> str:
+    """A level as the form shows it: ``2.0`` -> ``"2"``, so it reads as typed."""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
 
 
 def _model_summary(wb: Any, estimates: dict[str, float] | None = None) -> dict[str, Any] | None:

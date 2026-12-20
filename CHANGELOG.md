@@ -57,8 +57,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than the full factorial, as with a 6-level factor, which needs L49.
 - New notebook *Mixed-Level Fractions, Orthogonal Arrays and Taguchi Designs*,
   and a matching section in *Choosing a design*.
+- **CLI, browser-app and GUI support for the mixed-level designs.** There are
+  three new templates:
+  - `discopt doe new generalized-subset` (`--levels`, `--reduction`, `--subset`)
+  - `discopt doe new orthogonal-array` (`--levels`, `--array`)
+  - `discopt doe new taguchi` (`--levels` for the control factors, `--noise`,
+    `--array`, `--outer-array`, `--sn`)
+
+  All three are analysed with `discopt doe anova`. For a Taguchi workbook it
+  reports the S/N response table, ranks, best levels and the predicted S/N.
+  `anova --sn KIND` switches the ratio. For the other two it adds a table of the
+  mean response at each level, which is still reported when an orthogonal array
+  is saturated and leaves no residual for an F-test. The browser app offers all
+  three in a new *Mixed-level & robust design* group, with the noise factors
+  typed as `lot: A, B; humidity: 30, 70`. The Streamlit GUI opens these
+  workbooks on its ANOVA panel.
 
 ### Changed
+- The ruff version is pinned in the dev dependency group to the `rev` in
+  `.pre-commit-config.yaml`, so `make lint` and the CI `lint` job run the same
+  ruff. `tests/test_tooling.py` checks that the pin, the pre-commit `rev` and
+  `uv.lock` agree.
 - `anova_report` no longer warns "unbalanced" when the level counts are unequal
   but every pair of factors has proportional frequencies, as in an orthogonal
   array with dummy levels. The main-effect sums of squares are then exact and do
@@ -66,6 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   case, and `summary()` drops the factor-order note for it.
 
 ### Fixed
+- The Streamlit GUI opened fractional-factorial and Plackett-Burman workbooks on
+  the model-fit panel, which rejects them. It now routes every combinatorial
+  design to the ANOVA panel.
 - A code fence in the README's CLI section was closed on the same line as the
   following sentence, which broke the rendering of the rest of the section.
 

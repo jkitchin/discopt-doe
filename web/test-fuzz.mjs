@@ -92,6 +92,8 @@ app.loadTemplates(); // the real catalogue, straight out of bootstrap.py
 const TEMPLATES = [...app.state.templates.values()];
 say(`${TEMPLATES.length} templates offered\n`);
 
+const MIXED_LEVEL = ["generalized-subset", "orthogonal-array", "taguchi"];
+
 /** Fill step 1's form the way a user would, with valid random choices. */
 function fillForm(t, random) {
   nodes["template"].value = t.name;
@@ -101,12 +103,24 @@ function fillForm(t, random) {
   // Capped: a mixture design at 8 factors has 92 parameters, and searching for
   // one is minutes of WebAssembly for no extra coverage of the *page*.
   const max = Math.min(t.max ?? 4, 4);
-  const n_factors = min >= max ? min : min + Math.floor(random() * (max - min + 1));
+  // A mixed-level design gets at least three factors, so its main effects
+  // leave residual degrees of freedom for the ANOVA to test against.
+  const floor = MIXED_LEVEL.includes(t.name) ? Math.max(min, 3) : min;
+  const n_factors = floor >= max ? floor : floor + Math.floor(random() * (max - floor + 1));
   const style = t.factors ?? "bounds";
   const NAMES = ["T", "P", "F", "c", "d", "e", "g", "h", "j", "k", "m", "q"];
 
   app.state.factorRows = Array.from({ length: n_factors }, (_, i) => {
     const name = NAMES[i];
+    if (style === "levels" && MIXED_LEVEL.includes(t.name)) {
+      // Any level counts go: two or three levels, numeric or named.
+      const k = 2 + Math.floor(random() * 2);
+      const numeric = random() < 0.5;
+      return {
+        name,
+        levels: Array.from({ length: k }, (_, j) => (numeric ? 10 * (j + 1) : `${name}${j + 1}`)).join(","),
+      };
+    }
     if (style === "levels") {
       // A Latin-square design of order k needs k levels per factor, and the
       // family needs enough mutually orthogonal squares to exist at that
@@ -165,6 +179,10 @@ function fillForm(t, random) {
     } else if (key === "optimize") {
       el.value = ["discrepancy", "maximin", "none"][Math.floor(random() * 3)];
     } else if (key === "fake_factors") el.value = Math.floor(random() * 2);
+    else if (key === "reduction") el.value = 2;
+    else if (key === "subsets") el.value = random() < 0.5 ? "0" : "0, 1";
+    else if (key === "noise") el.value = random() < 0.5 ? "lot: A, B" : "lot: A, B; hum: 30, 70";
+    else if (key === "sn_kind") el.value = ["larger", "smaller", "nominal"][Math.floor(random() * 3)];
   }
 }
 
@@ -235,6 +253,9 @@ const report = (label, problems, detail = "") => {
 };
 
 const COMBINATORIAL = [
+  "generalized-subset",
+  "orthogonal-array",
+  "taguchi",
   "latin-square",
   "graeco-latin",
   "hyper-graeco-latin",
@@ -286,6 +307,11 @@ for (const t of TEMPLATES) {
     // Whichever analysis applies to this design has to be the one shown.
     if (COMBINATORIAL.includes(t.name)) {
       if (!shown.includes("ANOVA over factor levels")) problems.push("no factor-level ANOVA");
+      if (t.name === "taguchi" && !shown.includes("Signal-to-noise")) {
+        problems.push("no S/N response table");
+      } else if (MIXED_LEVEL.includes(t.name) && t.name !== "taguchi") {
+        if (!shown.includes("Mean response at each level")) problems.push("no level-means table");
+      }
     } else {
       if (!shown.includes("Fitted coefficients")) problems.push("no fitted coefficients");
       if (!shown.includes("Regression ANOVA")) problems.push("no regression ANOVA");

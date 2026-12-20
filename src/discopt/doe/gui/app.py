@@ -34,6 +34,7 @@ from discopt.doe.cli import (
     do_optimize,
     do_status,
 )
+from discopt.doe.templates import COMBINATORIAL_TEMPLATES
 from discopt.doe.workbook import SHEET_ANOVA, SHEET_HISTORY, SHEET_RUNS, Workbook
 
 _WORKBOOK_ENV = "DISCOPT_DOE_WORKBOOK"
@@ -1497,7 +1498,9 @@ def _main_pane() -> None:
     _rename_panel(path, status)
     _runs_editor(path, status)
     template = status.get("template") or ""
-    if template in {"latin-square", "graeco-latin", "hyper-graeco-latin", "factorial-2level"}:
+    # Every combinatorial design (Latin family, two-level screening, the
+    # mixed-level designs) is analysed by ANOVA; `fit` rejects them.
+    if template in COMBINATORIAL_TEMPLATES:
         _anova_panel(path, status)
     elif template == "optimize":
         _optimize_panel(path, status)
@@ -1641,13 +1644,11 @@ def _status_banner(status: dict[str, Any]) -> None:
 
     template = status.get("template") or ""
     template_args = status.get("template_args") or {}
-    if template in {
-        "latin-square",
-        "graeco-latin",
-        "hyper-graeco-latin",
-        "factorial-2level",
-    }:
-        levels_map = template_args.get("levels", {})
+    if template in COMBINATORIAL_TEMPLATES and template_args.get("levels"):
+        levels_map = {
+            **template_args.get("levels", {}),
+            **(template_args.get("noise_levels") or {}),
+        }
         inputs_str = ", ".join(
             f"{name} ∈ {{{', '.join(str(v) for v in vals)}}}" for name, vals in levels_map.items()
         )
@@ -1839,8 +1840,12 @@ def _anova_panel(path: str, status: dict[str, Any]) -> None:
             "runs (or at least enough for residual df > 0)."
         )
 
-    levels_map = (status.get("template_args") or {}).get("levels") or {}
-    factor_names = list(levels_map.keys())
+    t_args = status.get("template_args") or {}
+    levels_map = {**(t_args.get("levels") or {}), **(t_args.get("noise_levels") or {})}
+    # Declared order (the input specs), not the key-sorted metadata.
+    factor_names = [s["name"] for s in status["input_specs"] if s["name"] in levels_map] or list(
+        levels_map
+    )
     interactions: list[tuple[str, ...]] = []
     if len(factor_names) >= 2:
         choices = [":".join(p) for p in _two_way_pairs(factor_names)]
@@ -1865,6 +1870,21 @@ def _anova_panel(path: str, status: dict[str, Any]) -> None:
             help="Adds the replicate index as an additional ANOVA factor.",
         )
 
+    sn_kind: str | None = None
+    if status.get("template") == "taguchi":
+        kinds = ["larger", "smaller", "nominal", "nominal_variance"]
+        stored = t_args.get("sn_kind") or "larger"
+        sn_kind = st.selectbox(
+            "Signal-to-noise ratio",
+            kinds,
+            index=kinds.index(stored) if stored in kinds else 0,
+            help=(
+                "larger: bigger response is better; smaller: smaller is better; "
+                "nominal: hit a target with least variation (mean²/variance); "
+                "nominal_variance: variance alone."
+            ),
+        )
+
     if st.button(
         f"Run ANOVA ({n_done} observation(s))",
         type="primary",
@@ -1877,6 +1897,7 @@ def _anova_panel(path: str, status: dict[str, Any]) -> None:
                     "workbook": path,
                     "interactions": interactions or None,
                     "include_replicate": include_replicate,
+                    "sn_kind": sn_kind,
                 }
             )
         except (DoEError, ValueError) as e:
@@ -1897,9 +1918,54 @@ def _anova_panel(path: str, status: dict[str, Any]) -> None:
     cols[2].metric("Balanced", "yes" if out["balanced"] else "no")
     rows_df = pd.DataFrame(out["rows"])
     rows_df = rows_df.rename(columns={"ss": "SS", "df": "df", "ms": "MS", "f": "F", "p": "p-value"})
-    st.dataframe(rows_df, width="stretch")
-    if not out["balanced"]:
+    if out["rows"]:
+        st.dataframe(rows_df, width="stretch")
+    else:
+        st.info(
+            "No ANOVA: the design is saturated (no residual degrees of freedom). "
+            "Replicate it, or leave a column of the array empty, to test the effects."
+        )
+    if out["rows"] and not out["balanced"]:
         st.caption("Design is unbalanced; Type-I SS depend on factor order in the workbook.")
+    tg = out.get("taguchi")
+    if tg:
+        st.markdown(f"#### Signal-to-noise ({tg['kind']}) — larger is better")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "factor": f,
+                        **{f"S/N @ {lvl}": v for lvl, v in tg["level_sn"][f]},
+                        "delta": tg["delta_sn"][f],
+                        "rank": tg["rank"][f],
+                        "best": tg["best_levels"][f],
+                    }
+                    for f in tg["control_factors"]
+                ]
+            ),
+            width="stretch",
+        )
+        st.caption(
+            f"Predicted S/N at the best setting {tg['predicted_sn']:.4g} dB "
+            f"(average {tg['grand_sn']:.4g} dB), predicted mean {tg['predicted_mean']:.4g}. "
+            "Run that setting to confirm the additive prediction."
+        )
+    if out.get("level_means"):
+        st.markdown("#### Mean response at each level")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "factor": e["factor"],
+                        **{f"@ {m['level']}": m["mean"] for m in e["levels"]},
+                        "delta": e["delta"],
+                        "rank": e["rank"],
+                    }
+                    for e in out["level_means"]
+                ]
+            ),
+            width="stretch",
+        )
 
 
 def _two_way_pairs(names: list[str]) -> list[tuple[str, str]]:
