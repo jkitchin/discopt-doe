@@ -269,9 +269,7 @@ def identification_report(
     if not 0.0 < alpha < 1.0:
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
     if not 0.0 < correlation_threshold < 1.0:
-        raise ValueError(
-            f"correlation_threshold must be in (0, 1), got {correlation_threshold!r}"
-        )
+        raise ValueError(f"correlation_threshold must be in (0, 1), got {correlation_threshold!r}")
 
     names = list(result.parameter_names)
     n_p = len(names)
@@ -296,7 +294,9 @@ def identification_report(
     for i, n in enumerate(names):
         est = float(result.parameters[n])
         if n in bounds:
-            stats.append(ParameterStatistics(n, est, nan, nan, nan, nan, nan, nan, False, bounds[n]))
+            stats.append(
+                ParameterStatistics(n, est, nan, nan, nan, nan, nan, nan, False, bounds[n])
+            )
             continue
         var = cov[i, i]
         se = math.sqrt(var) if np.isfinite(var) and var >= 0 else nan
