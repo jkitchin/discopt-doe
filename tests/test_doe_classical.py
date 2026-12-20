@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import math
 import sys
 
 import numpy as np
@@ -11,9 +12,13 @@ import pytest
 
 from discopt.doe.classical import (
     ClassicalDesign,
+    add_doehlert_factor,
     box_behnken_design,
     central_composite_design,
+    doehlert_coded,
+    doehlert_design,
     latin_hypercube_design,
+    shift_doehlert,
 )
 
 BOX_3 = {"x": (0.0, 10.0), "y": (0.0, 10.0), "z": (0.0, 10.0)}
@@ -38,6 +43,7 @@ def _all_designs():
         latin_hypercube_design(BOX_3, 12, seed=0),
         central_composite_design(BOX_3, seed=0),
         box_behnken_design(BOX_3, seed=0),
+        doehlert_design(BOX_3, seed=0),
     ]
 
 
@@ -62,7 +68,7 @@ def test_to_matrix_shape(design: ClassicalDesign) -> None:
 
 @pytest.mark.parametrize(
     "generator",
-    [latin_hypercube_design, central_composite_design, box_behnken_design],
+    [latin_hypercube_design, central_composite_design, box_behnken_design, doehlert_design],
 )
 def test_rejects_empty_factors(generator) -> None:
     with pytest.raises(ValueError, match="at least one factor"):
@@ -281,6 +287,375 @@ def test_bbd_rejects_zero_center_points() -> None:
         box_behnken_design(BOX_3, center_points=0)
 
 
+# ─────────────────────────────── Doehlert ───────────────────────────────
+
+
+@pytest.mark.parametrize("k", range(2, 11))
+def test_doehlert_run_count(k: int) -> None:
+    factors = {f"x{i}": (0.0, 1.0) for i in range(k)}
+    d = doehlert_design(factors, center_points=2, seed=0)
+    assert len(d) == k * k + k + 2
+    assert int(center_mask(d).sum()) == 2
+
+
+def test_doehlert_two_factors_is_the_published_hexagon() -> None:
+    """Doehlert (1970), k=2: a regular hexagon of unit radius."""
+    h = math.sqrt(3) / 2
+    expected = {(1.0, 0.0), (-1.0, 0.0), (0.5, h), (-0.5, h), (0.5, -h), (-0.5, -h)}
+    got = {tuple(round(v, 12) for v in row) for row in doehlert_coded(2)}
+    assert got == {tuple(round(v, 12) for v in row) for row in expected}
+
+
+def test_doehlert_three_factors_matches_the_published_table() -> None:
+    """The standard 3-factor table's level sets (Doehlert 1970; Ferreira et al. 2004)."""
+    c = doehlert_coded(3)
+    levels = [sorted({round(v, 3) for v in c[:, j]} | {0.0}) for j in range(3)]
+    assert levels[0] == [-1.0, -0.5, 0.0, 0.5, 1.0]
+    assert levels[1] == [-0.866, -0.577, -0.289, 0.0, 0.289, 0.577, 0.866]
+    assert levels[2] == [-0.816, 0.0, 0.816]
+
+
+@pytest.mark.parametrize("k", range(2, 8))
+def test_doehlert_level_counts(k: int) -> None:
+    """Counting the centre: 5 levels, then 7 for each middle factor, then 3."""
+    c = np.vstack([doehlert_coded(k), np.zeros(k)])
+    counts = [len(np.unique(np.round(c[:, j], 10))) for j in range(k)]
+    assert counts == [5] + [7] * (k - 2) + [3]
+
+
+@pytest.mark.parametrize("k", range(2, 8))
+def test_doehlert_points_form_a_uniform_shell(k: int) -> None:
+    """All on the unit sphere, and every point's nearest neighbour is at distance 1."""
+    c = doehlert_coded(k)
+    assert np.allclose(np.linalg.norm(c, axis=1), 1.0)
+    dist = np.linalg.norm(c[:, None, :] - c[None, :, :], axis=2)
+    np.fill_diagonal(dist, np.inf)
+    assert np.allclose(dist.min(axis=1), 1.0)
+    # No duplicate points, and the shell is symmetric through the centre.
+    assert len({tuple(np.round(r, 10)) for r in c}) == k * k + k
+    assert np.allclose(np.sort(-c, axis=0), np.sort(c, axis=0))
+
+
+def test_doehlert_each_factor_spans_its_bounds() -> None:
+    factors = {"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.1, 2.0)}
+    m = doehlert_design(factors, seed=0).to_matrix()
+    assert np.allclose(m.min(axis=0), [300.0, 1.0, 0.1])
+    assert np.allclose(m.max(axis=0), [400.0, 5.0, 2.0])
+    assert np.allclose(m[center_mask(doehlert_design(factors, seed=0))], [350.0, 3.0, 1.05])
+
+
+@pytest.mark.parametrize("k", range(2, 7))
+def test_doehlert_supports_a_full_quadratic(k: int) -> None:
+    """The quadratic model matrix has full column rank."""
+    from discopt.doe.linear_design import basis_parameter_names
+
+    x = doehlert_coded(k)
+    x = np.vstack([x, np.zeros(k)])
+    cols = [np.ones(len(x))] + [x[:, i] for i in range(k)] + [x[:, i] ** 2 for i in range(k)]
+    cols += [x[:, i] * x[:, j] for i in range(k) for j in range(i + 1, k)]
+    model = np.column_stack(cols)
+    assert model.shape[1] == len(basis_parameter_names("quadratic", k))
+    assert np.linalg.matrix_rank(model) == model.shape[1]
+
+
+@pytest.mark.parametrize("k, why", [(1, "One factor needs no"), (11, "Beyond 10")])
+def test_doehlert_rejects_unsupported_factor_counts(k: int, why: str) -> None:
+    factors = {f"x{i}": (0.0, 1.0) for i in range(k)}
+    with pytest.raises(ValueError, match=f"2 to 10 factors, got {k}. {why}"):
+        doehlert_design(factors)
+
+
+def test_doehlert_rejects_zero_center_points() -> None:
+    with pytest.raises(ValueError, match="center_points must be >= 1"):
+        doehlert_design(BOX_3, center_points=0)
+
+
+def test_doehlert_is_reproducible() -> None:
+    a = doehlert_design(BOX_3, seed=3)
+    b = doehlert_design(BOX_3, seed=3)
+    assert a.rows == b.rows
+    assert a.kind == "doehlert"
+
+
+# ──────────────────────────── shift_doehlert ────────────────────────────
+
+HEX = {"T": (300.0, 400.0), "P": (1.0, 5.0)}
+
+
+def _shell_rows(design: ClassicalDesign) -> list[dict]:
+    return [r for r in design.rows if not r["is_center"]]
+
+
+def test_shift_hexagon_needs_three_new_runs() -> None:
+    """The textbook case: one step of a 2-factor design reuses 4 points."""
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    s = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=1, seed=0)
+    assert len(s.new_runs) == 3
+    assert {tuple(r.values()) for r in s.reused_runs} == {
+        (350.0, 3.0),
+        (375.0, 1.0),
+        (375.0, 5.0),
+        (400.0, 3.0),
+    }
+    assert {tuple(r.values()) for r in s.new_runs} == {(450.0, 3.0), (425.0, 1.0), (425.0, 5.0)}
+    assert s.offset == {"T": pytest.approx(50.0), "P": pytest.approx(0.0)}
+    assert s.design.bounds == ((350.0, 450.0), (1.0, 5.0))
+
+
+@pytest.mark.parametrize("k", range(2, 7))
+def test_shift_one_step_reuses_two_k_points_in_any_direction(k: int) -> None:
+    factors = {f"x{i}": (0.0, 1.0) for i in range(k)}
+    d = doehlert_design(factors, center_points=1, seed=0)
+    old = {tuple(np.round(r, 9)) for r in d.to_matrix()}
+    for row in _shell_rows(d):
+        s = shift_doehlert(d, row, center_points=1)
+        assert len(s.reused_runs) == 2 * k
+        assert len(s.new_runs) == k * k + k + 1 - 2 * k
+        # Reused runs really were run; new runs really were not.
+        assert all(tuple(np.round(list(r.values()), 9)) in old for r in s.reused_runs)
+        assert not any(tuple(np.round(list(r.values()), 9)) in old for r in s.new_runs)
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+def test_shifted_design_is_the_same_doehlert_translated(k: int) -> None:
+    factors = {f"x{i}": (0.0, 10.0) for i in range(k)}
+    d = doehlert_design(factors, center_points=1, seed=0)
+    s = shift_doehlert(d, _shell_rows(d)[-1], center_points=1)
+    fresh = doehlert_design(dict(zip(d.factors, s.design.bounds)), center_points=1)
+    as_set = lambda m: sorted(tuple(np.round(r, 9)) for r in m)  # noqa: E731
+    assert as_set(s.design.to_matrix()) == as_set(fresh.to_matrix())
+
+
+def test_shift_counts_a_reused_centre_as_one_replicate() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    s = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=3, seed=0)
+    centres = [r for r in s.design.rows if r["is_center"]]
+    assert [r["reused"] for r in centres].count(True) == 1
+    assert len(s.new_runs) == 3 + 2
+
+
+def test_shift_run_order_covers_only_new_runs() -> None:
+    d = doehlert_design(BOX_3, seed=0)
+    s = shift_doehlert(d, _shell_rows(d)[0], seed=5)
+    orders = [r["run_order"] for r in s.design.rows]
+    n_new = len(s.new_runs)
+    assert orders[:n_new] == list(range(n_new))
+    assert all(o is None for o in orders[n_new:])
+    assert s.new_runs == [{n: r[n] for n in d.factors} for r in s.design.rows[:n_new]]
+
+
+def test_shift_can_be_chained() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    s1 = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=1)
+    s2 = shift_doehlert(s1.design, {"T": 450.0, "P": 3.0}, center_points=1)
+    assert len(s2.new_runs) == 3
+    assert s2.design.bounds == ((400.0, 500.0), (1.0, 5.0))
+
+
+def test_shift_two_steps_is_allowed_but_shares_less() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    s = shift_doehlert(d, {"T": 450.0, "P": 3.0}, center_points=1)
+    assert len(s.reused_runs) == 1  # only the old (T=400) run lands on the new shell
+
+
+def test_shift_rejects_points_off_the_lattice() -> None:
+    d = doehlert_design(HEX, seed=0)
+    with pytest.raises(ValueError, match="not a point of the design's lattice"):
+        shift_doehlert(d, {"T": 390.0, "P": 3.0})
+
+
+def test_shift_rejects_the_current_centre_and_bad_input() -> None:
+    d = doehlert_design(HEX, seed=0)
+    with pytest.raises(ValueError, match="nothing to shift"):
+        shift_doehlert(d, {"T": 350.0, "P": 3.0})
+    with pytest.raises(ValueError, match="missing factor"):
+        shift_doehlert(d, {"T": 400.0})
+    with pytest.raises(ValueError, match="center_points must be >= 1"):
+        shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=0)
+    with pytest.raises(ValueError, match="needs a Doehlert design"):
+        shift_doehlert(box_behnken_design(BOX_3), {"x": 5.0, "y": 5.0, "z": 5.0})
+
+
+def test_shift_enforces_limits_on_new_runs_only() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    with pytest.raises(ValueError, match="T=450"):
+        shift_doehlert(d, {"T": 400.0, "P": 3.0}, limits={"T": (300.0, 420.0)})
+    # A limit that only the reused runs touch is fine.
+    shift_doehlert(d, {"T": 400.0, "P": 3.0}, limits={"T": (350.0, 450.0)})
+
+
+def test_shift_reports_the_source_row_of_each_reused_run() -> None:
+    d = doehlert_design(BOX_3, seed=0)
+    s = shift_doehlert(d, _shell_rows(d)[0], seed=0)
+    for row in s.design.rows:
+        if row["reused"]:
+            src = d.rows[row["source"]]
+            assert all(src[n] == pytest.approx(row[n]) for n in d.factors)
+        else:
+            assert row["source"] is None
+
+
+def test_shift_carries_every_replicate_of_a_shared_point() -> None:
+    """Replicates of a point the new design keeps are all carried, once each.
+
+    s1 has three centre runs at T=400. Shifting back makes T=400 a shell
+    point; all three measured runs stay (review of #75: replicates were
+    dropped), and no previous row is used twice.
+    """
+    d = doehlert_design(HEX, center_points=3, seed=0)
+    s1 = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=3)
+    back = shift_doehlert(s1.design, {"T": 350.0, "P": 3.0}, center_points=3)
+    at_400 = [r for r in back.design.rows if r["T"] == 400.0 and r["P"] == 3.0]
+    assert len(at_400) == 3 and all(r["reused"] for r in at_400)
+    sources = [r["source"] for r in back.design.rows if r["source"] is not None]
+    assert len(sources) == len(set(sources))
+    # Runs of s1 that are not points of the shifted-back design are reported.
+    kept = set(sources)
+    assert back.left_out == [i for i in range(len(s1.design)) if i not in kept]
+
+
+def test_shift_keeps_all_old_centre_replicates_when_fewer_are_requested() -> None:
+    d = doehlert_design(HEX, center_points=3, seed=0)
+    s = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=1)
+    at_old_centre = [r for r in s.design.rows if (r["T"], r["P"]) == (350.0, 3.0)]
+    assert len(at_old_centre) == 3 and all(r["reused"] for r in at_old_centre)
+
+
+def test_add_factor_keeps_every_centre_replicate() -> None:
+    """Review of #75: center_points=1 dropped two measured centre runs."""
+    d = doehlert_design(HEX, center_points=3, seed=0)
+    a = add_doehlert_factor(d, "F", (0.0, 2.0), center_points=1)
+    assert len(a.reused_runs) == len(d) == 9
+    assert sum(r["is_center"] for r in a.design.rows) == 3
+    assert a.left_out == []
+
+
+def test_shift_rejects_a_non_finite_centre() -> None:
+    d = doehlert_design(HEX, seed=0)
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="must be finite"):
+            shift_doehlert(d, {"T": bad, "P": 3.0})
+    with pytest.raises(ValueError, match="must be numbers"):
+        shift_doehlert(d, {"T": "hot", "P": 3.0})
+
+
+def _rounded(design: ClassicalDesign, places: int) -> ClassicalDesign:
+    rows = [
+        {**{n: round(float(r[n]), places) for n in design.factors}, "is_center": r["is_center"]}
+        for r in design.rows
+    ]
+    return ClassicalDesign(design.kind, design.factors, design.bounds, rows)
+
+
+def test_shift_matches_values_rounded_in_a_spreadsheet() -> None:
+    """Review of #75: P = 1.67 for 1.6667 lost its reuse."""
+    d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.0, 2.0)}, seed=0)
+    exact = [shift_doehlert(d, r, center_points=1) for r in _shell_rows(d)]
+    rounded = _rounded(d, 2)
+    for row, want in zip(_shell_rows(rounded), exact):
+        got = shift_doehlert(rounded, row, center_points=1)
+        assert len(got.reused_runs) == len(want.reused_runs)
+        assert got.center == pytest.approx(want.center)
+
+
+def test_shift_snaps_a_typed_centre_but_not_a_different_point() -> None:
+    d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.0, 2.0)}, seed=0)
+    # (350, 4.3333, 0) is a run of this design, typed as it shows in Excel.
+    s = shift_doehlert(d, {"T": 350.0, "P": 4.33, "F": 0.0}, center_points=1)
+    assert s.center["P"] == pytest.approx(4.0 + 1.0 / 3.0)
+    # 2k = 6 shared points, plus the two extra replicates of the old centre.
+    assert len(s.reused_runs) == 8
+    with pytest.raises(ValueError, match="not a point of the design's lattice"):
+        shift_doehlert(d, {"T": 380.0, "P": 3.0, "F": 1.0})
+
+
+def test_add_factor_matches_rounded_values() -> None:
+    d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.0, 2.0)}, seed=0)
+    a = add_doehlert_factor(_rounded(d, 2), "S", (10.0, 30.0), center_points=3)
+    assert len(a.reused_runs) == len(d)
+    assert len(a.new_runs) == 8
+
+
+def test_limits_must_be_ordered() -> None:
+    d = doehlert_design(HEX, seed=0)
+    with pytest.raises(ValueError, match="finite lo < hi"):
+        shift_doehlert(d, {"T": 400.0, "P": 3.0}, limits={"T": (420.0, 300.0)})
+
+
+def test_shift_rejects_limits_on_unknown_factors() -> None:
+    d = doehlert_design(HEX, seed=0)
+    with pytest.raises(ValueError, match="unknown factor"):
+        shift_doehlert(d, {"T": 400.0, "P": 3.0}, limits={"Q": (0.0, 1.0)})
+
+
+# ────────────────────────── add_doehlert_factor ──────────────────────────
+
+
+@pytest.mark.parametrize("k", range(2, 10))
+def test_add_factor_reuses_every_run_and_adds_two_k_plus_two(k: int) -> None:
+    factors = {f"x{i}": (0.0, 1.0) for i in range(k)}
+    d = doehlert_design(factors, center_points=3, seed=0)
+    a = add_doehlert_factor(d, "new", (10.0, 20.0), center_points=3, seed=0)
+    assert len(a.reused_runs) == len(d)
+    assert len(a.new_runs) == 2 * (k + 1)
+    assert a.design.factors == (*d.factors, "new")
+    assert all(r["new"] == 15.0 for r in a.reused_runs)
+    assert sorted({r["source"] for r in a.design.rows if r["reused"]}) == list(range(len(d)))
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+def test_add_factor_gives_the_same_design_as_building_it_fresh(k: int) -> None:
+    factors = {f"x{i}": (0.0, 10.0) for i in range(k)}
+    d = doehlert_design(factors, center_points=1, seed=0)
+    a = add_doehlert_factor(d, "z", (-1.0, 1.0), center_points=1)
+    fresh = doehlert_design({**factors, "z": (-1.0, 1.0)}, center_points=1)
+    as_set = lambda m: sorted(tuple(np.round(r, 9)) for r in m)  # noqa: E731
+    assert as_set(a.design.to_matrix()) == as_set(fresh.to_matrix())
+    assert a.design.bounds == fresh.bounds
+    assert a.offset == {n: 0.0 for n in a.design.factors}
+
+
+def test_add_factor_new_factor_has_three_levels_on_its_bounds() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    a = add_doehlert_factor(d, "F", (0.1, 2.0), center_points=1, seed=0)
+    assert sorted({r["F"] for r in a.design.rows}) == [0.1, 1.05, 2.0]
+
+
+def test_add_factor_after_a_shift() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    s = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=1)
+    a = add_doehlert_factor(s.design, "F", (0.0, 1.0), center_points=1)
+    assert len(a.reused_runs) == len(s.design)
+    assert a.design.bounds[0] == (350.0, 450.0)
+
+
+def test_add_factor_extra_centre_replicates_are_new_runs() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    a = add_doehlert_factor(d, "F", (0.0, 1.0), center_points=3)
+    centres = [r for r in a.design.rows if r["is_center"]]
+    assert [r["reused"] for r in centres].count(True) == 1
+    assert len(a.new_runs) == 6 + 2
+
+
+def test_add_factor_rejects_bad_input() -> None:
+    d = doehlert_design(HEX, seed=0)
+    with pytest.raises(ValueError, match="already in the design"):
+        add_doehlert_factor(d, "T", (0.0, 1.0))
+    with pytest.raises(ValueError, match="upper bound must exceed"):
+        add_doehlert_factor(d, "F", (1.0, 1.0))
+    with pytest.raises(ValueError, match="needs a Doehlert design"):
+        add_doehlert_factor(box_behnken_design(BOX_3), "F", (0.0, 1.0))
+    ten = doehlert_design({f"x{i}": (0.0, 1.0) for i in range(10)}, seed=0)
+    with pytest.raises(ValueError, match="would make 11"):
+        add_doehlert_factor(ten, "F", (0.0, 1.0))
+
+
+def test_add_factor_enforces_limits() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    with pytest.raises(ValueError, match="F=2"):
+        add_doehlert_factor(d, "F", (0.0, 2.0), limits={"F": (0.0, 1.5)})
+
+
 # ─────────────────────── CLI / workbook integration ───────────────────────
 
 
@@ -328,6 +703,17 @@ class TestClassicalWorkbooks:
             "b23",
         ]
 
+    def test_doehlert_workbook_has_k_squared_plus_k_plus_centre_runs(self, tmp_path) -> None:
+        out = self._new(
+            tmp_path,
+            "doehlert",
+            [("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+            basis="quadratic",
+        )
+        assert len(out["new_run_ids"]) == 2 * 2 + 2 + 3
+        assert out["criterion"] == "classical"
+        assert out["n_parameters"] == 6
+
     def test_central_composite_supports_more_factors_than_the_rsm_templates(self, tmp_path) -> None:
         """k=4 has no response-surface-Nd template, but the quadratic basis covers it."""
         out = self._new(
@@ -339,8 +725,9 @@ class TestClassicalWorkbooks:
         assert len(out["new_run_ids"]) == 2**4 + 2 * 4 + 4
         assert out["n_parameters"] == 15  # 1 + 4 main + 4 square + 6 cross
 
-    def test_fit_recovers_a_known_quadratic(self, tmp_path) -> None:
-        """Box-Behnken is saturated for a 3-factor quadratic: a noise-free fit is exact."""
+    @pytest.mark.parametrize("template", ["box-behnken", "doehlert"])
+    def test_fit_recovers_a_known_quadratic(self, tmp_path, template) -> None:
+        """Both designs support a full 3-factor quadratic: a noise-free fit is exact."""
         import openpyxl
 
         from discopt.doe.cli import do_fit
@@ -374,7 +761,7 @@ class TestClassicalWorkbooks:
 
         out = self._new(
             tmp_path,
-            "box-behnken",
+            template,
             [("T", 300.0, 400.0), ("P", 1.0, 5.0), ("F", 0.1, 2.0)],
             basis="quadratic",
         )
