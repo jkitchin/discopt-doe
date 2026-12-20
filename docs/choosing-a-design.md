@@ -29,10 +29,11 @@ the CLI takes as `discopt doe new --template NAME`.
 | What is the best operating point? (not: what is the model?) | Active learning | CLI: `discopt doe optimize` |
 | Which of two rival models is right? | Discrimination design | Python: `discriminate_design` |
 
-Two rows are deliberately not in the browser app. Active learning needs a
+Rows marked CLI or Python are not in the browser app. Active learning needs a
 surrogate refit between rounds, and discrimination needs the base `discopt`
-solver; both are one command or one function call away at the keyboard. See
-{doc}`the CLI workflow <notebooks/doe_cli>`.
+solver; both are one command or one function call away at the keyboard (see
+{doc}`the CLI workflow <notebooks/doe_cli>`). The split-plot, blocked,
+mixed-level and Taguchi designs are one function call each in Python.
 
 ## Which factors matter? — screening
 

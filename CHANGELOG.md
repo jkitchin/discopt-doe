@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New notebook *Mixed-Level Fractions, Orthogonal Arrays and Taguchi Designs*,
   and a matching section in *Choosing a design*.
 
+### Fixed
+- A code fence in the README's CLI section was closed on the same line as the
+  following sentence, which broke the rendering of the rest of the section.
+
 ## [0.8.0] - 2026-12-19
 
 ### Added
