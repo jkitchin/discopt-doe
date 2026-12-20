@@ -531,13 +531,6 @@ def campaign_experiment(
 # --------------------------------------------------------------------------
 
 
-def _safe_inverse(m: np.ndarray) -> np.ndarray:
-    try:
-        return np.linalg.inv(m)
-    except np.linalg.LinAlgError:
-        return np.linalg.pinv(m)
-
-
 def _weighted_fit(
     camp: CampaignExperiment,
     data: Mapping[str, Any],
@@ -728,7 +721,7 @@ def fit_campaign(
         raise ValueError("sigma='residual' needs more observations than free parameters")
     scale2 = fit["deviance"] / dof if source == "residual" else 1.0
     check_jacobian_rank(Jf, free, stacklevel=3)
-    cov = _safe_inverse(fim_free) * scale2
+    cov = free_covariance(fim_free) * scale2
     se = np.sqrt(np.clip(np.diag(cov), 0.0, None))
     crit = (
         float(stats.t.ppf(0.5 + level / 2, dof))

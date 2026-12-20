@@ -14,10 +14,13 @@ experiment is needed:
    ``1 - α`` quantile means the model, or the declared errors, are wrong. The
    reduced chi-square ``χ²/(N - p)`` should be near 1.
 3. **Can the parameters be told apart?** The Fisher information of the free
-   parameters is checked for rank: parameters in a direction it cannot see are
-   reported as unidentifiable, whatever the covariance (a pseudo-inverse or a
-   round-off-dominated inverse) says about them. Pairs whose correlation
-   exceeds a threshold (0.95 by default) are flagged.
+   parameters is checked for rank, in Jacobi-scaled form (unit diagonal), so
+   the verdict depends neither on parameter units nor on the estimates' values:
+   parameters on a direction it cannot see are reported unidentifiable. When
+   the fit carries its FIM, the covariance is recomputed from it with the same
+   scaled rank test (inverse, or pseudo-inverse on the identifiable subspace),
+   so the standard errors and the verdict cannot disagree. Pairs whose
+   correlation exceeds a threshold (0.95 by default) are flagged.
 
 :func:`identification_report` answers all three from any
 :class:`~discopt.estimate.EstimationResult`: the base estimator,
@@ -58,6 +61,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+from discopt.doe._estimation import SINGULAR_RTOL, fim_inverse
 
 __all__ = ["IdentificationReport", "ParameterStatistics", "identification_report"]
 
@@ -124,9 +129,10 @@ class IdentificationReport:
     alpha : float
         Significance level of every test and interval.
     n_observations, n_parameters, dof : int
-        Data points, parameters, residual degrees of freedom
-        (``n_observations`` minus the parameters actually estimated, i.e.
-        not on a bound; may be <= 0).
+        Data points, parameters, residual degrees of freedom: the *effective*
+        ``n_observations - fim_rank`` (the number of independent parameter
+        directions the data determine), or ``n_observations`` minus the free
+        parameters when there is no FIM. May be <= 0.
     t_ref : float
         Two-sided reference t-value ``t(1 - α/2, max(dof, 1))``.
     chi2 : float
@@ -150,11 +156,15 @@ class IdentificationReport:
         Parameters loading on the FIM's null directions.
     correlation : numpy.ndarray
         Parameter correlation matrix, clipped to [-1, 1] (``nan`` rows for
-        parameters on bounds).
+        parameters on bounds or not identifiable, whose correlations are
+        artifacts of the pseudo-inverse).
     high_correlations : tuple of (str, str, float)
         Pairs with ``|ρ| >`` the threshold, most correlated first.
     covariance_scaled : bool
         Whether the covariance was rescaled by ``reduced_chi2``.
+    covariance_from_fim : bool
+        Whether the covariance was recomputed from the fit's FIM (else the
+        fit's own ``covariance`` was used).
     warnings : tuple of str
         Plain-language notes on what limits the conclusions.
     """
@@ -176,6 +186,7 @@ class IdentificationReport:
     correlation: np.ndarray
     high_correlations: tuple[tuple[str, str, float], ...]
     covariance_scaled: bool
+    covariance_from_fim: bool = False
     warnings: tuple[str, ...] = ()
 
     @property
@@ -243,6 +254,7 @@ class IdentificationReport:
             "correlation": np.asarray(self.correlation, dtype=float).tolist(),
             "high_correlations": [list(c) for c in self.high_correlations],
             "covariance_scaled": self.covariance_scaled,
+            "covariance_from_fim": self.covariance_from_fim,
             "warnings": list(self.warnings),
         }
 
@@ -301,44 +313,13 @@ class IdentificationReport:
         return self.summary()
 
 
-def _fim_rank(
-    fim: Any, est: np.ndarray, free: np.ndarray, rtol: float
-) -> tuple[int | None, np.ndarray]:
-    """``(rank, loading)`` of the free parameters' FIM, scaled to relative units.
-
-    Scaling by ``|θ|`` makes the test independent of parameter units (a rate
-    constant of 3e7 next to one of 0.04 is not "nearly singular" for that
-    reason alone). ``loading[i]`` is parameter i's weight on the null
-    directions (``0`` when the block has full rank).
-    """
-    n = int(free.sum())
-    loading = np.zeros(len(free))
-    if fim is None or n == 0:
-        return None, loading
-    F = np.asarray(fim, dtype=float)
-    if F.shape != (len(free), len(free)) or not np.all(np.isfinite(F[np.ix_(free, free)])):
-        return None, loading
-    idx = np.flatnonzero(free)
-    d = np.abs(est[idx])
-    d = np.where(d > 0, d, 1.0)
-    S = F[np.ix_(idx, idx)] * np.outer(d, d)
-    lam, vec = np.linalg.eigh(0.5 * (S + S.T))
-    top = lam[-1]
-    keep = lam > rtol * top if top > 0 else np.zeros_like(lam, dtype=bool)
-    rank = int(keep.sum())
-    if rank < n:
-        null = vec[:, ~keep]
-        loading[idx] = np.sqrt(np.sum(null**2, axis=1))
-    return rank, loading
-
-
 def identification_report(
     result: Any,
     *,
     alpha: float = 0.05,
     correlation_threshold: float = 0.95,
     scale_by_chi2: bool = False,
-    singular_rtol: float = 1e-12,
+    singular_rtol: float = SINGULAR_RTOL,
 ) -> IdentificationReport:
     """t-tests, chi-square adequacy, rank and correlations for a fitted model.
 
@@ -347,10 +328,12 @@ def identification_report(
     result : EstimationResult
         Any fit with ``parameters``, ``parameter_names``, ``covariance``,
         ``objective`` (the weighted residual sum of squares
-        ``Σ ((y - ŷ)/σ)²``) and ``n_observations``. ``fim`` (for the rank
-        check) and ``active_bounds`` (parameters fixed or on a bound) are used
-        when present; the base estimator, :meth:`ODEExperiment.estimate
+        ``Σ ((y - ŷ)/σ)²``) and ``n_observations``. ``fim`` and
+        ``active_bounds`` (parameters fixed or on a bound) are used when
+        present; the base estimator, :meth:`ODEExperiment.estimate
         <discopt.doe.ODEExperiment.estimate>` and campaign fits fill both.
+        With a finite ``fim`` the covariance is recomputed from it (see the
+        module notes); ``covariance`` is used only without one.
     alpha : float, default 0.05
         Significance level: ``1 - α`` confidence intervals, two-sided t-tests
         at ``α``, and the chi-square test at ``α``.
@@ -361,9 +344,11 @@ def identification_report(
         standard errors (errors known only up to a common factor; see the
         module notes). Ignored without residual degrees of freedom.
     singular_rtol : float, default 1e-12
-        The free parameters' FIM, in relative units (scaled by ``|θ|``), is
-        rank-deficient when an eigenvalue is at most ``singular_rtol`` times
-        the largest.
+        The free parameters' FIM, scaled to unit diagonal, is rank-deficient
+        when an eigenvalue is at most ``singular_rtol`` times the largest.
+        The FIM is ``JᵀJ``, which squares the condition number, so 1e-12
+        corresponds to a condition number of 1e6 for the column-scaled
+        sensitivity matrix ``J``.
 
     Returns
     -------
@@ -400,18 +385,33 @@ def identification_report(
     bounds = dict(getattr(result, "active_bounds", None) or {})
     free = np.array([n not in bounds for n in names])
     n_free = int(free.sum())
-    dof = n_obs - n_free
-    chi2 = float(result.objective)
+
+    fim = getattr(result, "fim", None)
+    inv = None
+    if fim is not None:
+        F = np.asarray(fim, dtype=float)
+        if F.shape != (n_p, n_p):
+            raise ValueError(f"fim has shape {F.shape}, expected ({n_p}, {n_p})")
+        inv = fim_inverse(F, free, rtol=singular_rtol)
+    fim_rank = None if inv is None else inv.rank
+    from_fim = fim_rank is not None
+    if from_fim:
+        # One scaled rank test for both the verdict and the standard errors.
+        cov = np.array(inv.covariance, copy=True)
+    identifiable = None if fim_rank is None else fim_rank == n_free
+    loading = np.zeros(n_p) if inv is None else inv.null_loading
+    null_params = {n for n, w in zip(names, loading) if w > _NULL_LOADING}
+
+    n_determined = fim_rank if fim_rank is not None else n_free
+    dof = n_obs - n_determined
+    objective = getattr(result, "objective", None)
+    chi2 = float("nan") if objective is None else float(objective)
     finite_chi2 = math.isfinite(chi2)
     reduced = chi2 / dof if dof > 0 and finite_chi2 else float("nan")
 
     scaled = bool(scale_by_chi2 and dof > 0 and math.isfinite(reduced))
     if scaled:
         cov = cov * reduced
-
-    fim_rank, loading = _fim_rank(getattr(result, "fim", None), est, free, singular_rtol)
-    identifiable = None if fim_rank is None else fim_rank == n_free
-    null_params = {n for n, w in zip(names, loading) if w > _NULL_LOADING}
 
     t_ref = float(t_dist.ppf(1.0 - alpha / 2.0, df=max(dof, 1)))
     warnings_out: list[str] = []
@@ -464,7 +464,7 @@ def identification_report(
     corr[~np.isfinite(corr)] = nan
     corr = np.clip(corr, -1.0, 1.0)  # round-off can give |rho| = 1.0000001
     for i, n in enumerate(names):
-        if n in bounds:
+        if n in bounds or n in null_params:
             corr[i, :] = nan
             corr[:, i] = nan
         elif math.isfinite(corr[i, i]):
@@ -490,12 +490,14 @@ def identification_report(
 
     if not finite_chi2:
         warnings_out.append(
-            f"the objective (chi-square) is {chi2}, not finite: the fit's residuals "
-            "overflowed or the solve failed, so adequacy cannot be tested."
+            f"the objective (chi-square) is {objective!r}, not a finite number: the "
+            "fit's residuals overflowed, the solve failed, or the fit did not record "
+            "it, so adequacy cannot be tested."
         )
     if dof <= 0:
         warnings_out.append(
-            f"{n_obs} observation(s) for {n_free} estimated parameter(s): no residual "
+            f"{n_obs} observation(s) for {n_determined} determined parameter "
+            "direction(s): no residual "
             "degrees of freedom, so neither the t-tests nor the adequacy test can be "
             "carried out; no parameter is reported significant, and the intervals rest "
             "entirely on the declared errors."
@@ -505,7 +507,9 @@ def identification_report(
             f"the Fisher information of the {n_free} free parameter(s) has rank "
             f"{fim_rank}: {sorted(null_params)} lie in a direction these data cannot "
             "determine, so they are reported not identifiable whatever the covariance "
-            "says. See diagnose_identifiability for the unidentifiable combination."
+            "says (their correlations are not reported). The residual dof count the "
+            f"{fim_rank} determined directions. See diagnose_identifiability for the "
+            "unidentifiable combination."
         )
     if adequate is False:
         warnings_out.append(
@@ -569,5 +573,6 @@ def identification_report(
         correlation=corr,
         high_correlations=tuple(high),
         covariance_scaled=scaled,
+        covariance_from_fim=from_fim,
         warnings=tuple(warnings_out),
     )

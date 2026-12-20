@@ -10,15 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`identification_report(fit)`**: the standard post-fit checks of model-based
   design (Franceschini & Macchietto 2008). Per parameter it gives a t-test of
-  `θ/se` against `t(1-α/2, N-p)`, the `1-α` confidence interval, its relative
+  `θ/se` against `t(1-α/2, N-r)`, the `1-α` confidence interval, its relative
   half-width and the p-value. For the fit it runs a chi-square adequacy
   (lack-of-fit) test of the weighted residual sum of squares against
-  `χ²(1-α, N-p)` and gives the reduced chi-square. It also checks the **rank** of
-  the free parameters' Fisher information (in units relative to `|θ|`), so
-  parameters in a direction the data cannot see are reported *not identifiable*,
-  whatever a pseudo-inverse or a round-off-dominated inverse says about their
-  standard errors. It flags pairs correlated above 0.95, and parameters fixed or
-  on a bound. Works on any `EstimationResult` (the base estimator,
+  `χ²(1-α, N-r)` and gives the reduced chi-square, where `r` is the rank of the
+  free parameters' Fisher information (the effective residual dof counts only the
+  directions the data determine). The rank is taken from the Jacobi-scaled FIM
+  `D F D`, `D = diag(F)^-1/2`, so the verdict does not depend on parameter units
+  or on the estimate's value. Parameters that load on a null direction are
+  reported *not identifiable*, and the covariance is recomputed from the FIM, so
+  their standard errors are NaN, whatever a pseudo-inverse or a round-off
+  dominated inverse says. Their correlations are blanked (pseudo-inverse
+  artifacts), and pairs of the other parameters correlated above 0.95 are
+  flagged, as are parameters fixed or on a bound. Works on any `EstimationResult` (the base estimator,
   `ODEExperiment.estimate`, campaign fits). Options: `alpha`,
   `correlation_threshold`, `singular_rtol`, and `scale_by_chi2` for errors known
   only up to a common factor. The default Student-t quantile is conservative when
@@ -86,24 +90,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not depend on factor order. The new `AnovaTable.proportional` field flags this
   case, and `summary()` drops the factor-order note for it.
 
-### Fixed
-- A code fence in the README's CLI section was closed on the same line as the
-  following sentence, which broke the rendering of the rest of the section.
-
-### Changed
 - `ODEExperiment.estimate` and campaign fits (`campaign_experiment(...).estimate`,
   used by `discopt doe fit`) now fill in `active_bounds` (`"fixed"`, `"lower"`,
   `"upper"`, from `least_squares`' active set) and invert only the free
   parameters' FIM block, with NaN rows for the others, as
-  `discopt.estimate.estimate_parameters` does. A rank-deficient block gets the
-  pseudo-inverse. Before this, `inv` of a numerically singular FIM returned
-  round-off variances (negative on some BLAS builds), and a fixed parameter got a
-  standard error as if it had been estimated. `fim` is unchanged (all parameters).
+  `discopt.estimate.estimate_parameters` does. Before this, `inv` of a
+  numerically singular FIM returned round-off variances (negative on some BLAS
+  builds), and a fixed parameter got a standard error as if it had been
+  estimated. `fim` is unchanged (all parameters). The inverse (and its rank) come
+  from one shared helper that works on the Jacobi-scaled FIM, so a model whose
+  parameters span 1e8 in magnitude is not mistaken for a singular one, which an
+  unscaled `matrix_rank` does. `fit_campaign` uses the same helper in place of its
+  own `_safe_inverse`.
 - `compute_fim`'s warning about a non-finite FIM gives diffrax-specific advice
   (raise `max_steps`, loosen `rtol`/`atol`, use an implicit solver) for
   `method="diffrax"`, instead of the RK4 advice.
 - `ruff==0.15.13` is pinned in the `dev` group, matching the pre-commit hook.
   Before this, `make lint` used any ruff on `PATH` and could disagree with CI.
+
+### Fixed
+- A code fence in the README's CLI section was closed on the same line as the
+  following sentence, which broke the rendering of the rest of the section.
 
 ### Tests
 - The diffrax A→B→C FIM test uses forward mode (`ODEExperiment.fim`): about 6 s
@@ -111,6 +118,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DirectAdjoint` (about 40 s), not the tight tolerance. Reverse mode stays covered
   by the decay test. Its tight-tolerance check is now `rtol=1e-8` (was 1e-7); the
   measured error is about 1e-10.
+- Regression tests for the rank test: a model rewritten with a 1e8 spread in
+  parameter magnitude gives the same relative precisions; an estimate near zero is
+  identifiable (just not significant); and `(a + b) x` flags both `a` and `b`
+  whatever their sizes.
 
 ## [0.8.0] - 2026-12-19
 

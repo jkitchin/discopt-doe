@@ -301,7 +301,7 @@ def test_campaign_fit_marks_fixed_parameters() -> None:
 
 def test_degenerate_inputs() -> None:
     nan_obj = identification_report(_result(objective=float("nan")))
-    assert nan_obj.adequate is None and any("not finite" in w for w in nan_obj.warnings)
+    assert nan_obj.adequate is None and any("not a finite number" in w for w in nan_obj.warnings)
     assert not any("lack of fit" in w for w in nan_obj.warnings)
 
     no_dof = identification_report(_result(n_observations=1, objective=0.0))
@@ -325,3 +325,109 @@ def test_correlation_clipped_and_report_immutable() -> None:
     assert isinstance(rep.warnings, tuple) and isinstance(rep.parameters, tuple)
     with pytest.raises(ValueError):
         rep.correlation[0, 1] = 0.0
+
+
+# --- second review: one Jacobi-scaled rank test for the verdict and the inverse ---
+
+
+def _linear_fit(X, theta, sigma=SIGMA, seed=0, active_bounds=None):
+    """A weighted linear least-squares fit, as an EstimationResult-like object."""
+    rng = np.random.default_rng(seed)
+    X = np.asarray(X, dtype=float)
+    y = X @ np.asarray(theta, dtype=float) + sigma * rng.standard_normal(X.shape[0])
+    names = [f"p{i}" for i in range(X.shape[1])]
+    J = X / sigma
+    F = J.T @ J
+    th, *_ = np.linalg.lstsq(X, y, rcond=None)
+    r = (y - X @ th) / sigma
+    return SimpleNamespace(
+        parameters=dict(zip(names, th)),
+        parameter_names=names,
+        covariance=np.linalg.pinv(F),
+        fim=F,
+        objective=float(r @ r),
+        n_observations=X.shape[0],
+        active_bounds=active_bounds or {},
+    )
+
+
+def test_unit_spread_of_1e8_is_not_singular() -> None:
+    """Review item A: the same model with k2 written as 3e7 * 1e-8 (cond(F) ~ 3e16).
+
+    The old free_covariance used np.linalg.matrix_rank (absolute tolerance),
+    called it rank 1 and gave k2 a pseudo-inverse standard error of ~1e-12
+    (t ~ 1e19). Both parameterizations must give the same relative precision.
+    """
+
+    def make(scale, k2):
+        return ode_experiment(
+            lambda t, x, p, u: {
+                "A": -p["k1"] * x["A"],
+                "B": p["k1"] * x["A"] - scale * p["k2"] * x["B"],
+            },
+            states={"A": 1.0, "B": 0.0},
+            parameters={"k1": 0.3, "k2": k2},
+            measured=["A", "B"],
+            sample_times=[0.5, 1.0, 2.0, 4.0, 6.0, 8.0],
+            measurement_error=SIGMA,
+            n_steps=80,
+        )
+
+    plain, scaled = make(1.0, 0.3), make(1e-8, 3e7)
+    data = _noisy(plain, {"k1": 0.3, "k2": 0.3}, seed=6)
+    r_plain = identification_report(plain.estimate(data))
+    fit_scaled = scaled.estimate(data)
+    assert np.linalg.cond(fit_scaled.fim) > 1e15
+    r_scaled = identification_report(fit_scaled)
+    assert r_scaled.identifiable and r_scaled.fim_rank == 2
+    for name in ("k1", "k2"):
+        assert r_scaled[name].relative_precision == pytest.approx(
+            r_plain[name].relative_precision, rel=1e-3
+        )
+        assert r_scaled[name].t_value == pytest.approx(r_plain[name].t_value, rel=1e-3)
+    # The fit's own covariance agrees (it is built by the same helper).
+    se_fit = np.sqrt(fit_scaled.covariance[1, 1])
+    assert se_fit == pytest.approx(r_scaled["k2"].std_error, rel=1e-6)
+    assert se_fit / 3e7 == pytest.approx(r_plain["k2"].std_error / 0.3, rel=1e-3)
+
+
+def test_estimate_near_zero_is_not_significant_not_unidentifiable() -> None:
+    """Review item B: the verdict must not depend on the estimate's value."""
+    x = np.linspace(0.1, 1.0, 12)
+    X = np.column_stack([x, x**2])
+    for b in (0.0, 1e-9, 1e-5):
+        rep = identification_report(_linear_fit(X, [1.0, b], seed=1))
+        assert rep.identifiable and rep.fim_rank == 2 and rep.unidentifiable == ()
+        assert np.isfinite(rep["p1"].std_error)
+
+
+def test_whole_null_combination_flagged_at_different_magnitudes() -> None:
+    """Review item B: y = (a + b) x + c x^2 with a = 1, b = 1e-3: a and b both."""
+    x = np.linspace(0.1, 1.0, 12)
+    X = np.column_stack([x, x, x**2])
+    for b in (1e-3, 5e-3, 1.0):
+        rep = identification_report(_linear_fit(X, [1.0, b, 0.5], seed=2))
+        assert rep.fim_rank == 2 and rep.unidentifiable == ("p0", "p1")
+        assert rep["p2"].identifiable and rep["p2"].significant
+        assert rep.dof == 12 - 2  # effective dof: n - rank
+        # Correlations of unidentifiable parameters are pseudo-inverse artifacts.
+        assert all("p0" not in c and "p1" not in c for c in rep.high_correlations)
+        assert np.isnan(rep.correlation[0, 2]) and np.isnan(rep.correlation[0, 1])
+
+
+def test_fim_inverse_matches_inv_when_well_posed() -> None:
+    from discopt.doe._estimation import fim_inverse
+
+    rng = np.random.default_rng(0)
+    J = rng.standard_normal((20, 4)) * np.array([1e-4, 1.0, 1e4, 1e8])
+    F = J.T @ J
+    out = fim_inverse(F)
+    assert out.rank == 4
+    np.testing.assert_allclose(out.covariance, np.linalg.inv(F), rtol=1e-6)
+    sub = fim_inverse(F, [True, False, True, True])
+    assert np.isnan(sub.covariance[1]).all() and sub.rank == 3
+
+
+def test_objective_none() -> None:
+    rep = identification_report(_result(objective=None))
+    assert rep.adequate is None and any("not a finite number" in w for w in rep.warnings)

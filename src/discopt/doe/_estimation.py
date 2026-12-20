@@ -26,6 +26,7 @@ parameters without a solve, for the profile of a parameter combination.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -321,32 +322,78 @@ def _result_at(
     )
 
 
-def free_covariance(fim: np.ndarray, free: Sequence[bool] | None = None) -> np.ndarray:
-    """Covariance from a FIM the way :func:`discopt.estimate.estimate_parameters` builds it.
+# Relative eigenvalue cutoff on the Jacobi-scaled FIM. The FIM is J^T J, which
+# squares the condition number, so 1e-12 here is a condition number of 1e6 for
+# the (column-scaled) sensitivity matrix J: beyond that the data determine the
+# direction to fewer than ~6 digits relative to the best-determined one.
+SINGULAR_RTOL = 1e-12
+
+
+@dataclass(frozen=True)
+class FIMInverse:
+    """Result of :func:`fim_inverse` (all arrays full-size, parameter order)."""
+
+    covariance: np.ndarray  # NaN rows/columns for parameters that are not free
+    rank: int | None  # rank of the free block (None when it is not finite)
+    n_free: int
+    null_loading: np.ndarray  # each parameter's weight on the null directions
+
+
+def fim_inverse(
+    fim: np.ndarray, free: Sequence[bool] | None = None, *, rtol: float = SINGULAR_RTOL
+) -> FIMInverse:
+    """Rank and (pseudo-)inverse of the free parameters' FIM, in Jacobi-scaled form.
 
     Only the *free* parameters (not fixed, not on a bound) are estimated, so
-    only their block of the FIM is inverted; the other rows and columns are
-    NaN. A rank-deficient block gets the pseudo-inverse. ``np.linalg.inv`` of a
-    numerically singular matrix rarely raises: it returns huge variances whose
-    sign depends on round-off (negative on some BLAS builds), which is why a
-    ``try: inv / except: pinv`` is not enough.
+    only their block is inverted; the other rows and columns are NaN, as in
+    :func:`discopt.estimate.estimate_parameters`.
+
+    The block is scaled to unit diagonal, ``S = D F D`` with ``D = 1/sqrt(diag F)``,
+    before the rank test and the inversion, and ``cov = D S⁺ D``. That makes
+    both independent of parameter units (a FIM whose parameters differ by 1e8
+    in magnitude has cond 1e16 from the units alone, which an absolute test such
+    as ``np.linalg.matrix_rank`` takes for singular, dropping a well-determined
+    direction) and of the estimate's value. An eigenvalue of ``S`` at most
+    ``rtol`` times the largest is a null direction; ``null_loading`` is each
+    parameter's weight on those directions (a parameter with no information at
+    all loads 1). ``np.linalg.inv`` of a numerically singular matrix rarely
+    raises -- it returns round-off variances, negative on some BLAS builds --
+    which is why the rank must be decided before inverting.
     """
     fim = np.asarray(fim, dtype=float)
     p = fim.shape[0]
     mask = np.ones(p, dtype=bool) if free is None else np.asarray(free, dtype=bool)
-    cov = np.full((p, p), np.nan)
     idx = np.flatnonzero(mask)
-    if idx.size:
-        block = fim[np.ix_(idx, idx)]
-        if not np.all(np.isfinite(block)):
-            return cov
-        rank = int(np.linalg.matrix_rank(block, hermitian=True))
-        if rank < idx.size:
-            cov_ff = np.linalg.pinv(block, hermitian=True)
-        else:
-            cov_ff = np.linalg.inv(block)
-        cov[np.ix_(idx, idx)] = cov_ff
-    return cov
+    cov = np.full((p, p), np.nan)
+    loading = np.zeros(p)
+    if idx.size == 0:
+        return FIMInverse(cov, 0, 0, loading)
+    block = fim[np.ix_(idx, idx)]
+    if not np.all(np.isfinite(block)):
+        return FIMInverse(cov, None, int(idx.size), loading)
+    block = 0.5 * (block + block.T)
+    diag = np.diag(block)
+    informed = diag > 0
+    d = np.where(informed, 1.0 / np.sqrt(np.where(informed, diag, 1.0)), 1.0)
+    S = block * np.outer(d, d)
+    S[~informed, :] = 0.0
+    S[:, ~informed] = 0.0
+    lam, vec = np.linalg.eigh(S)
+    top = lam[-1]
+    keep = lam > rtol * top if top > 0 else np.zeros(lam.shape, dtype=bool)
+    rank = int(keep.sum())
+    v = vec[:, keep]
+    S_pinv = (v / lam[keep]) @ v.T
+    cov[np.ix_(idx, idx)] = S_pinv * np.outer(d, d)
+    if rank < idx.size:
+        null = vec[:, ~keep]
+        loading[idx] = np.sqrt(np.sum(null**2, axis=1))
+    return FIMInverse(cov, rank, int(idx.size), loading)
+
+
+def free_covariance(fim: np.ndarray, free: Sequence[bool] | None = None) -> np.ndarray:
+    """Covariance of the free parameters from a FIM (see :func:`fim_inverse`)."""
+    return fim_inverse(fim, free).covariance
 
 
 def least_squares_active_bounds(
