@@ -206,7 +206,14 @@ class DoEError(Exception):
 # the hot paths that only need the membership test don't import the templates
 # module (which reaches discopt.modeling) just to branch on a name.
 _CLASSICAL_TEMPLATE_NAMES = frozenset(
-    {"latin-hypercube", "central-composite", "box-behnken", "definitive-screening"}
+    {
+        "latin-hypercube",
+        "maxpro",
+        "uniform",
+        "central-composite",
+        "box-behnken",
+        "definitive-screening",
+    }
 )
 # Mirrors discopt.doe.templates.TWO_LEVEL_TEMPLATES, for the same reason.
 _TWO_LEVEL_TEMPLATE_NAMES = frozenset(
@@ -618,6 +625,12 @@ class NewParams:
     resolution: int = 3
     fake_factors: int = 0
     lhs_optimize: str = "discrepancy"
+    # MaxPro: keep the Latin structure instead of polishing continuously.
+    maxpro_latin: bool = False
+    # Uniform design: levels per factor (None = one per run) and the
+    # discrepancy it minimizes.
+    ud_levels: int | None = None
+    ud_discrepancy: str = "centered"
     within_bounds: bool = True
     # Build parametric designs from the closed-form linear FIM instead of jax
     # autodiff. Identical results for every built-in template; exists for
@@ -1021,9 +1034,26 @@ _TEMPLATE_DESCRIPTIONS = {
         "box, with the run count set by you rather than by the factor count. "
         "Inputs: --input NAME:LB:UB (repeatable), --n RUNS. Optional: "
         "--basis {linear,quadratic} (default linear here; the model `fit` "
-        "will estimate), --optimize {discrepancy,maximin,none} (default "
-        "discrepancy). Use this for surrogate fitting or when you want "
-        "coverage without assuming a model form."
+        "will estimate), --optimize {discrepancy,maximin,maxpro,none} "
+        "(default discrepancy). Use this for surrogate fitting or when you "
+        "want coverage without assuming a model form."
+    ),
+    "maxpro": (
+        "Maximum projection (MaxPro) design: space-filling in every subset "
+        "of the factors, not just the full box, so it stays good when only a "
+        "few factors turn out to matter. Inputs: --input NAME:LB:UB "
+        "(repeatable), --n RUNS. Optional: --latin (keep one run per "
+        "stratum per factor), --basis {linear,quadratic} (default linear). "
+        "Suits Gaussian-process surrogates."
+    ),
+    "uniform": (
+        "Uniform design (Fang-Wang): --n runs on a grid of --n-levels "
+        "equally spaced values per factor, each used equally often, with the "
+        "smallest discrepancy (most even spread). Inputs: --input NAME:LB:UB "
+        "(repeatable), --n RUNS. Optional: --n-levels Q (a divisor of --n; "
+        "default --n), --discrepancy {centered,wrap-around,mixture} (default "
+        "centered), --basis {linear,quadratic} (default linear). Use it when "
+        "each factor can only be set to a few values."
     ),
     "central-composite": (
         "Central composite design for a full quadratic response surface: "
@@ -2226,6 +2256,7 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
         latin_hypercube_design,
     )
     from discopt.doe.linear_design import BASES, basis_parameter_names
+    from discopt.doe.spacefilling import maxpro_design, uniform_design
 
     template = params.template or ""
     if not params.inputs:
@@ -2250,6 +2281,26 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
             )
             if params.lhs_optimize != "discrepancy":
                 template_args["optimize"] = params.lhs_optimize
+        elif template == "maxpro":
+            if int(params.n) < 2:
+                raise DoEError("maxpro requires --n >= 2")
+            design = maxpro_design(
+                factors, int(params.n), latin=bool(params.maxpro_latin), seed=params.seed
+            )
+            if params.maxpro_latin:
+                template_args["latin"] = True
+        elif template == "uniform":
+            if int(params.n) < 2:
+                raise DoEError("uniform requires --n >= 2")
+            design = uniform_design(
+                factors,
+                int(params.n),
+                levels=params.ud_levels,
+                discrepancy=params.ud_discrepancy,
+                seed=params.seed,
+            )
+            template_args["levels"] = int(params.ud_levels or params.n)
+            template_args["discrepancy"] = params.ud_discrepancy
         elif template == "central-composite":
             alpha: float | str = params.alpha
             if params.alpha not in ("rotatable", "face"):
@@ -2728,6 +2779,9 @@ def _cmd_new(args) -> int:
         resolution=int(getattr(args, "resolution", 3) or 3),
         fake_factors=int(getattr(args, "fake_factors", 0) or 0),
         lhs_optimize=getattr(args, "lhs_optimize", "discrepancy") or "discrepancy",
+        maxpro_latin=bool(getattr(args, "maxpro_latin", False)),
+        ud_levels=getattr(args, "ud_levels", None),
+        ud_discrepancy=getattr(args, "ud_discrepancy", "centered") or "centered",
         extra_columns=list(getattr(args, "extra_column", None) or []),
         optimize_criterion=getattr(args, "optimize_criterion", "maximize") or "maximize",
         optimize_surrogate=getattr(args, "optimize_surrogate", "gp") or "gp",
@@ -4761,13 +4815,16 @@ def add_subparser(subparsers) -> None:
             sp.add_argument(
                 "--basis",
                 default=(
-                    "linear" if tmpl in ("latin-hypercube", "definitive-screening") else "quadratic"
+                    "linear"
+                    if tmpl in ("latin-hypercube", "maxpro", "uniform", "definitive-screening")
+                    else "quadratic"
                 ),
                 choices=("linear", "quadratic"),
                 help=(
                     "Regression model `discopt doe fit` will estimate from the "
                     "completed runs. Defaults to 'quadratic' for the response-surface "
-                    "designs and 'linear' for a Latin hypercube or definitive screening."
+                    "designs and 'linear' for the space-filling designs and definitive "
+                    "screening."
                 ),
             )
         if tmpl == "latin-hypercube":
@@ -4775,11 +4832,41 @@ def add_subparser(subparsers) -> None:
                 "--optimize",
                 dest="lhs_optimize",
                 default="discrepancy",
-                choices=("discrepancy", "maximin", "none"),
+                choices=("discrepancy", "maximin", "maxpro", "none"),
                 help=(
                     "Space-filling criterion: centered discrepancy (default), maximin "
-                    "distance, or none (a plain random Latin hypercube)."
+                    "distance, maxpro (maximum projection), or none (a plain random "
+                    "Latin hypercube)."
                 ),
+            )
+        if tmpl == "maxpro":
+            sp.add_argument(
+                "--latin",
+                dest="maxpro_latin",
+                action="store_true",
+                help=(
+                    "Keep the design a Latin hypercube (one run per stratum per "
+                    "factor, at the stratum midpoints). By default the best Latin "
+                    "hypercube is polished continuously, which spreads it further."
+                ),
+            )
+        if tmpl == "uniform":
+            sp.add_argument(
+                "--n-levels",
+                dest="ud_levels",
+                type=int,
+                default=None,
+                help=(
+                    "Levels per factor; must divide --n so every level is used "
+                    "equally often (default: --n, one level per run)."
+                ),
+            )
+            sp.add_argument(
+                "--discrepancy",
+                dest="ud_discrepancy",
+                default="centered",
+                choices=("centered", "wrap-around", "mixture"),
+                help="Uniformity measure to minimize (default centered).",
             )
         if tmpl == "definitive-screening":
             sp.add_argument(
@@ -4857,7 +4944,12 @@ def add_subparser(subparsers) -> None:
             "definitive-screening",
         ):
             _add_run_count_option(
-                sp, default=4 if tmpl == "optimize" else (8 if tmpl == "latin-hypercube" else 1)
+                sp,
+                default=(
+                    4
+                    if tmpl == "optimize"
+                    else (8 if tmpl in ("latin-hypercube", "maxpro", "uniform") else 1)
+                ),
             )
         # --criterion / --n-starts govern the parametric D-optimal search only.
         if (

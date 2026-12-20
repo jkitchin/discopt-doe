@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **MaxPro (maximum projection) designs** (Joseph, Gul & Ba 2015,
+  doi:10.1093/biomet/asv002). `maxpro_design(factors, n)` keeps runs apart in
+  every projection onto a subset of the factors, not only in the full space, so
+  the design stays useful when only a few factors turn out to matter. It anneals
+  a midpoint Latin hypercube by column swaps (`O(n)` per step) and then polishes
+  it continuously; `latin=True` stops at the MaxPro Latin hypercube, also
+  available as `latin_hypercube_design(..., optimize="maxpro")`.
+  `maxpro_criterion` scores any design, and `space_filling_metrics` now reports
+  it as `"maxpro"`. CLI: `discopt doe new maxpro [--latin]` and
+  `latin-hypercube --optimize maxpro`.
+- **Uniform designs** (Fang & Wang; Fang, Lin, Winker & Zhang 2000,
+  doi:10.1080/00401706.2000.10486045). `uniform_design(factors, n, levels=q,
+  discrepancy=...)` builds a U-type design, each factor on `q` equally spaced
+  levels used equally often, with minimum centred, wrap-around or mixture
+  discrepancy. It scores good-lattice-point designs (power generators, with
+  the leave-one-out variant) and random balanced starts, then improves the best
+  by threshold accepting over within-column swaps with an `O(n)` discrepancy
+  update. `design_discrepancy` scores any design. CLI:
+  `discopt doe new uniform --n-levels Q --discrepancy {centered,wrap-around,mixture}`.
+- Both are classical templates: the workbook records a regression basis, so
+  `fit` and `extend` work on them, and they are in the browser app and the GUI.
+- New notebooks *Maximum Projection (MaxPro) Designs* and *Uniform Designs*.
+
 ## [0.8.0] - 2026-12-19
 
 ### Added

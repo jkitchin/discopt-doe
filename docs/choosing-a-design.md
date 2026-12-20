@@ -21,6 +21,8 @@ the CLI takes as `discopt doe new --template NAME`.
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
 | Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken | `central-composite`, `box-behnken` |
 | Nothing yet — I want coverage before I commit to a model | Latin hypercube | `latin-hypercube` |
+| …and probably only a few of the factors will matter | MaxPro | `maxpro` |
+| …and each factor can only be set to a few values | Uniform design | `uniform` |
 | How precisely can I pin down *this* model's coefficients? | Model-based optimal | `linear`, `polynomial-1d`, `response-surface-2d`, `response-surface-3d` |
 | Same, but my factors are proportions of a blend | Scheffé mixture | `scheffe-linear`, `scheffe-quadratic`, `scheffe-special-cubic` |
 | Same, but my model is not in that list | Symbolic | `symbolic` |
@@ -175,9 +177,36 @@ sample.
 The **space-filling criterion** chooses among the many Latin hypercubes of the
 same size. `discrepancy` (the default) makes the points uniform. `maximin`
 pushes the closest pair of points as far apart as possible, which suits fitting
-a Gaussian-process surrogate {cite:p}`morris1995`. `space_filling_metrics` scores
-any design on both criteria, and `quasi_random_design` gives Sobol and Halton
-sequences for comparison.
+a Gaussian-process surrogate {cite:p}`morris1995`. `maxpro` keeps the points
+apart in every projection onto a subset of the factors (next paragraph).
+`space_filling_metrics` scores any design on all of these criteria, and
+`quasi_random_design` gives Sobol and Halton sequences for comparison; a Sobol
+sequence is the one to use if you will add runs later, because it can be
+extended without losing its balance.
+
+**`maxpro`.** A maximin design spreads runs out in the full space, but two runs
+can be far apart there and still share nearly the same value of one factor. If
+only a few factors turn out to matter, which is common, the design that counts
+is the projection onto those factors, and a maximin design can have
+near-duplicate runs in it. The maximum projection criterion
+{cite:p}`joseph2015` penalizes any pair of runs that nearly agree in *any*
+factor, so a MaxPro design stays space-filling in every subset of the factors.
+By default the design is polished continuously and runs may leave the Latin
+strata; **Keep it a Latin hypercube** (`--latin`) keeps one run per stratum.
+Choose it over `latin-hypercube` when you expect effect sparsity, for example
+before a Gaussian-process surrogate with a length scale per factor. See
+{doc}`notebooks/maxpro-designs`.
+
+**`uniform`.** A uniform design {cite:p}`fang2000` puts each factor on
+**Levels per factor** equally spaced values, each used equally often, and
+chooses how to combine them so that the runs cover the box as evenly as
+possible, measured by a **discrepancy**: `centered` {cite:p}`hickernell1998`,
+`wrap-around`, or `mixture` {cite:p}`zhou2013`, the current recommendation. Use
+it when a factor can only be set to a few values (oven set points, fixed dosing
+steps) and you still want even coverage rather than a factorial grid, or when
+you want a design that does not bet on a model form. The level count must divide
+the run count; leaving it blank gives one level per run. See
+{doc}`notebooks/uniform-designs`.
 
 ## Estimate a known model precisely — optimal design
 
@@ -321,8 +350,9 @@ templates, because there the factor box is mostly blends that cannot be made.
   count.
 - **Response surface**: set by the template ($2^k + 2k +$ centres for a central
   composite).
-- **Latin hypercube**: your call. A common starting point for surrogate work is
-  10 runs per factor.
+- **Latin hypercube, MaxPro, uniform**: your call. A common starting point for
+  surrogate work is 10 runs per factor. A uniform design's run count must be a
+  multiple of its level count.
 - **Optimal designs**: at least the coefficient count from the tables above, and
   more if you want to test lack of fit rather than only estimate coefficients.
 

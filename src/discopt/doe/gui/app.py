@@ -115,7 +115,14 @@ def _runs_df(path: str) -> pd.DataFrame:
 _RESERVED_COLUMN_NAMES = frozenset({"run_id", "batch", "measured_at"})
 # Templates whose `extend` augments a regression basis greedily (no strategy).
 _CLASSICAL_FOR_EXTEND = frozenset(
-    {"latin-hypercube", "central-composite", "box-behnken", "definitive-screening"}
+    {
+        "latin-hypercube",
+        "maxpro",
+        "uniform",
+        "central-composite",
+        "box-behnken",
+        "definitive-screening",
+    }
 )
 
 
