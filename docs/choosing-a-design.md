@@ -156,17 +156,45 @@ fewer. Two properties set it apart:
 - **The factors get different numbers of levels.** The first factor gets 5, the
   last gets 3, and any factor between them gets 7. List the factor that is
   hardest or costliest to change last.
-- **The design is a regular lattice.** A follow-up design shifted toward the
-  optimum can reuse runs you have already done. In Python,
-  `shift_doehlert(design, best_run)` moves the centre to a run (usually the
-  best one) and splits the new design into `new_runs` and `reused_runs`. With
-  two factors a one-step move needs only 3 new runs; with three factors, 7.
-  The step sizes stay the same, so the new region is the old one translated.
-  Pass `limits=` if a factor cannot go past some value.
+- **The design is a regular lattice.** A follow-up design can reuse runs you
+  have already done, in two ways (below).
 
 What you give up is orthogonality. Beyond two factors the design is not
 rotatable either. Each factor is scaled to its own bounds, so every run stays
 inside the ranges you typed.
+
+**Moving the design.** When the best run is on the edge of the region, the
+optimum is probably outside it. Move the centre onto that run and the new
+design shares `2k` runs with the old one: the old centre, the new centre, and
+the runs next to both. With two factors only 3 runs are new; with three
+factors, 7. The step sizes stay the same, so the new region is the old one
+translated, and some new runs fall outside the bounds you first typed. Give a
+hard limit for any factor that cannot go further. If the best run is the
+centre, the optimum is inside the region: fit the quadratic and locate it with
+canonical analysis instead.
+
+**Adding a factor.** A `k`-factor Doehlert design is the slice of the
+`(k + 1)`-factor design where the new factor sits at its centre. So a factor you
+held fixed can be brought in later, and every run already made is reused: only
+`2(k + 1)` runs are new (6 going from two factors to three). The old runs count
+as made at the midpoint of the range you give the new factor, so centre that
+range on the value it was held at. The new factor gets 3 levels.
+
+Both write a **new** campaign workbook. The shared runs are copied into batch 1
+with their measurements; the new runs are batch 2. The source workbook is not
+changed.
+
+```bash
+discopt doe shift dhl.xlsx -o dhl2.xlsx --to-best max          # or --center T=400 --center P=3
+discopt doe shift dhl.xlsx -o dhl2.xlsx --to-best max --limit T:300:430
+discopt doe add-factor dhl.xlsx -o dhl3.xlsx --input S:10:30     # old runs were at S = 20
+```
+
+The browser app offers both under **Next Doehlert design** once a Doehlert
+workbook is analyzed, and so does the GUI (`discopt doe gui`). In Python,
+`shift_doehlert(design, new_center)` and `add_doehlert_factor(design, name,
+bounds)` return a `DoehlertUpdate` with `new_runs`, `reused_runs` and the full
+`.design`, which can be moved or enlarged again.
 
 After the fit, `canonical_analysis` locates the stationary point and says
 whether it is a maximum, minimum, saddle or ridge. `stationary_point_ci` puts a

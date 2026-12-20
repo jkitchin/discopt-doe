@@ -43,6 +43,7 @@ const state = {
   factorRows: [],
   paramRows: [],
   analyzePath: "/work/upload.xlsx",
+  analyzeName: "campaign.xlsx",
   analyzing: false,
 };
 
@@ -1000,6 +1001,7 @@ async function analyzeFile(file) {
     return;
   }
 
+  state.analyzeName = file.name;
   $("upload-name").textContent = `Loaded ${file.name} (${(file.size / 1024).toFixed(0)} kB)`;
   $("upload-name").hidden = false;
   setStatus(`Reading ${file.name}…`);
@@ -1205,6 +1207,10 @@ async function runAnalyses(out, pending, diag) {
     );
   }
 
+  // A Doehlert design's lattice lets the next design reuse runs: offer the
+  // two moves here, where the fit that motivates them has just been read.
+  if (s.template === "doehlert") box.appendChild(doehlertNextBlock(out));
+
   // The factor-level ANOVA compares the mean response across each factor's
   // levels. That is the analysis for a design built out of levels; on a
   // continuous design every distinct value becomes its own "level", so it
@@ -1289,6 +1295,142 @@ async function runAnalyses(out, pending, diag) {
   }
 
   setStatus("");
+}
+
+// ───────────────────────── Doehlert next design ─────────────────────────
+
+/** A labelled control for the inline Doehlert forms. */
+function labelled(text, control) {
+  const label = document.createElement("label");
+  label.className = "inline-field";
+  const span = document.createElement("span");
+  span.textContent = text;
+  label.append(span, control);
+  return label;
+}
+
+function inputEl(type, value, placeholder = "") {
+  const el = document.createElement("input");
+  el.type = type;
+  el.value = value;
+  if (placeholder) el.placeholder = placeholder;
+  if (type === "number") el.step = "any";
+  return el;
+}
+
+/**
+ * Offer the two Doehlert follow-ups on an analyzed campaign: move the design
+ * onto its best run, or add a factor. Either writes a new workbook in which
+ * the runs both designs share are already filled in, so only the new runs are
+ * left to do.
+ */
+function doehlertNextBlock(out) {
+  return block(
+    "Next Doehlert design",
+    "Move the region toward the best run, or bring in another factor. The new workbook " +
+      "carries over every run the two designs share, measurements included, so only the " +
+      "new runs are left to do. The workbook you dropped is not changed.",
+    (el) => {
+      const result = document.createElement("div");
+      const error = document.createElement("div");
+      error.className = "alert";
+      error.setAttribute("role", "alert");
+      error.hidden = true;
+
+      const direction = document.createElement("select");
+      for (const [value, text] of [
+        ["max", `highest ${out.response}`],
+        ["min", `lowest ${out.response}`],
+      ]) {
+        const o = document.createElement("option");
+        o.value = value;
+        o.textContent = text;
+        direction.appendChild(o);
+      }
+      const shiftBtn = document.createElement("button");
+      shiftBtn.type = "button";
+      shiftBtn.textContent = "Move the design";
+      const shiftRow = document.createElement("div");
+      shiftRow.className = "inline-form";
+      shiftRow.append(labelled("Centre on the run with the", direction), shiftBtn);
+
+      const fname = inputEl("text", "", "name");
+      const flow = inputEl("number", "", "low");
+      const fhigh = inputEl("number", "", "high");
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.textContent = "Add the factor";
+      const addRow = document.createElement("div");
+      addRow.className = "inline-form";
+      addRow.append(
+        labelled("New factor", fname),
+        labelled("low", flow),
+        labelled("high", fhigh),
+        addBtn,
+      );
+      const addHint = document.createElement("p");
+      addHint.className = "hint";
+      addHint.textContent =
+        "The runs you have already made count as made at the midpoint of low and high, so " +
+        "choose the range around the value the new factor was held at.";
+
+      const run = (spec) => {
+        error.hidden = true;
+        result.innerHTML = "";
+        try {
+          const next = call(
+            "doehlert_next",
+            state.analyzePath,
+            JSON.stringify({ ...spec, source_name: state.analyzeName }),
+          );
+          showDoehlertNext(result, next);
+          download(next.file_path, next.download_name);
+          track("doehlert_next", spec.operation);
+        } catch (err) {
+          showError(error, err);
+          track("doehlert_next_failed", spec.operation);
+        }
+      };
+      shiftBtn.addEventListener("click", () =>
+        run({ operation: "shift", to_best: direction.value }),
+      );
+      addBtn.addEventListener("click", () =>
+        run({
+          operation: "add-factor",
+          factor: { name: fname.value, low: flow.value, high: fhigh.value },
+        }),
+      );
+
+      el.append(shiftRow, addRow, addHint, error, result);
+    },
+  );
+}
+
+/** Summarize a follow-up workbook: where it went, what was reused, what to run. */
+function showDoehlertNext(el, next) {
+  const p = document.createElement("p");
+  const what =
+    next.operation === "shift"
+      ? `Moved to ${Object.entries(next.new_center)
+          .map(([k, v]) => `${k} = ${num(v)}`)
+          .join(", ")}` + (next.best_run_id ? ` (run ${next.best_run_id})` : "")
+      : `Added ${next.added_factor.name} from ${num(next.added_factor.low)} to ` +
+        `${num(next.added_factor.high)}`;
+  p.textContent =
+    `${what}. ${next.reused_run_ids.length} runs carried over ` +
+    `(${next.reused_measured} already measured); ${next.new_run_ids.length} new runs to do.`;
+  el.appendChild(p);
+  if (next.designs.length) {
+    const names = Object.keys(next.designs[0]).filter((k) => k !== "run_id");
+    dataTable(el, ["run_id", ...names], next.designs);
+  }
+  for (const w of next.warnings ?? []) el.appendChild(note("Check before you run", [w]));
+  const again = document.createElement("button");
+  again.type = "button";
+  again.className = "secondary";
+  again.textContent = `Download ${next.download_name}`;
+  again.addEventListener("click", () => download(next.file_path, next.download_name));
+  el.appendChild(again);
 }
 
 // ─────────────────────────── wiring ───────────────────────────

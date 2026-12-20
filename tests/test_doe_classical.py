@@ -12,6 +12,7 @@ import pytest
 
 from discopt.doe.classical import (
     ClassicalDesign,
+    add_doehlert_factor,
     box_behnken_design,
     central_composite_design,
     doehlert_coded,
@@ -481,6 +482,106 @@ def test_shift_enforces_limits_on_new_runs_only() -> None:
         shift_doehlert(d, {"T": 400.0, "P": 3.0}, limits={"T": (300.0, 420.0)})
     # A limit that only the reused runs touch is fine.
     shift_doehlert(d, {"T": 400.0, "P": 3.0}, limits={"T": (350.0, 450.0)})
+
+
+def test_shift_reports_the_source_row_of_each_reused_run() -> None:
+    d = doehlert_design(BOX_3, seed=0)
+    s = shift_doehlert(d, _shell_rows(d)[0], seed=0)
+    for row in s.design.rows:
+        if row["reused"]:
+            src = d.rows[row["source"]]
+            assert all(src[n] == pytest.approx(row[n]) for n in d.factors)
+        else:
+            assert row["source"] is None
+
+
+def test_shift_reuses_each_previous_run_once() -> None:
+    """No previous row stands in for two points of the new design.
+
+    s1 has three centre runs at T=400. Shifting back makes T=400 a single
+    shell point, so only one of them may be matched to it.
+    """
+    d = doehlert_design(HEX, center_points=3, seed=0)
+    s1 = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=3)
+    back = shift_doehlert(s1.design, {"T": 350.0, "P": 3.0}, center_points=3)
+    at_400 = [r for r in back.design.rows if r["T"] == 400.0 and r["P"] == 3.0]
+    assert len(at_400) == 1 and at_400[0]["reused"]
+    sources = [r["source"] for r in back.design.rows if r["source"] is not None]
+    assert len(sources) == len(set(sources))
+
+
+def test_shift_rejects_limits_on_unknown_factors() -> None:
+    d = doehlert_design(HEX, seed=0)
+    with pytest.raises(ValueError, match="unknown factor"):
+        shift_doehlert(d, {"T": 400.0, "P": 3.0}, limits={"Q": (0.0, 1.0)})
+
+
+# ────────────────────────── add_doehlert_factor ──────────────────────────
+
+
+@pytest.mark.parametrize("k", range(2, 10))
+def test_add_factor_reuses_every_run_and_adds_two_k_plus_two(k: int) -> None:
+    factors = {f"x{i}": (0.0, 1.0) for i in range(k)}
+    d = doehlert_design(factors, center_points=3, seed=0)
+    a = add_doehlert_factor(d, "new", (10.0, 20.0), center_points=3, seed=0)
+    assert len(a.reused_runs) == len(d)
+    assert len(a.new_runs) == 2 * (k + 1)
+    assert a.design.factors == (*d.factors, "new")
+    assert all(r["new"] == 15.0 for r in a.reused_runs)
+    assert sorted({r["source"] for r in a.design.rows if r["reused"]}) == list(range(len(d)))
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+def test_add_factor_gives_the_same_design_as_building_it_fresh(k: int) -> None:
+    factors = {f"x{i}": (0.0, 10.0) for i in range(k)}
+    d = doehlert_design(factors, center_points=1, seed=0)
+    a = add_doehlert_factor(d, "z", (-1.0, 1.0), center_points=1)
+    fresh = doehlert_design({**factors, "z": (-1.0, 1.0)}, center_points=1)
+    as_set = lambda m: sorted(tuple(np.round(r, 9)) for r in m)  # noqa: E731
+    assert as_set(a.design.to_matrix()) == as_set(fresh.to_matrix())
+    assert a.design.bounds == fresh.bounds
+    assert a.offset == {n: 0.0 for n in a.design.factors}
+
+
+def test_add_factor_new_factor_has_three_levels_on_its_bounds() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    a = add_doehlert_factor(d, "F", (0.1, 2.0), center_points=1, seed=0)
+    assert sorted({r["F"] for r in a.design.rows}) == [0.1, 1.05, 2.0]
+
+
+def test_add_factor_after_a_shift() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    s = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=1)
+    a = add_doehlert_factor(s.design, "F", (0.0, 1.0), center_points=1)
+    assert len(a.reused_runs) == len(s.design)
+    assert a.design.bounds[0] == (350.0, 450.0)
+
+
+def test_add_factor_extra_centre_replicates_are_new_runs() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    a = add_doehlert_factor(d, "F", (0.0, 1.0), center_points=3)
+    centres = [r for r in a.design.rows if r["is_center"]]
+    assert [r["reused"] for r in centres].count(True) == 1
+    assert len(a.new_runs) == 6 + 2
+
+
+def test_add_factor_rejects_bad_input() -> None:
+    d = doehlert_design(HEX, seed=0)
+    with pytest.raises(ValueError, match="already in the design"):
+        add_doehlert_factor(d, "T", (0.0, 1.0))
+    with pytest.raises(ValueError, match="upper bound must exceed"):
+        add_doehlert_factor(d, "F", (1.0, 1.0))
+    with pytest.raises(ValueError, match="needs a Doehlert design"):
+        add_doehlert_factor(box_behnken_design(BOX_3), "F", (0.0, 1.0))
+    ten = doehlert_design({f"x{i}": (0.0, 1.0) for i in range(10)}, seed=0)
+    with pytest.raises(ValueError, match="would make 11"):
+        add_doehlert_factor(ten, "F", (0.0, 1.0))
+
+
+def test_add_factor_enforces_limits() -> None:
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    with pytest.raises(ValueError, match="F=2"):
+        add_doehlert_factor(d, "F", (0.0, 2.0), limits={"F": (0.0, 1.5)})
 
 
 # ─────────────────────── CLI / workbook integration ───────────────────────

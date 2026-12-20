@@ -702,6 +702,44 @@ class FoldoverParams:
     factor: str | None = None
 
 
+@dataclass
+class DoehlertShiftParams:
+    """Inputs to :func:`do_shift`.
+
+    Give exactly one of ``center`` (the new centre, natural units) and
+    ``to_best`` (``"max"`` or ``"min"``: centre on the best measured run of
+    ``response``, default the first response).
+    """
+
+    workbook: Path
+    output: Path
+    center: dict[str, float] | None = None
+    to_best: str | None = None
+    response: str | None = None
+    # None: keep the source workbook's centre-point count.
+    center_points: int | None = None
+    limits: dict[str, tuple[float, float]] | None = None
+    seed: int | None = None
+    force: bool = False
+
+
+@dataclass
+class DoehlertAddFactorParams:
+    """Inputs to :func:`do_add_factor`.
+
+    ``factor`` is ``(name, lb, ub)``; the runs already made held it at the
+    midpoint of ``(lb, ub)``.
+    """
+
+    workbook: Path
+    output: Path
+    factor: tuple[str, float, float]
+    center_points: int | None = None
+    limits: dict[str, tuple[float, float]] | None = None
+    seed: int | None = None
+    force: bool = False
+
+
 # ──────────────────────────────────────────────────────────────────
 # Internal: build Experiment + parameter-name list from spec
 # ──────────────────────────────────────────────────────────────────
@@ -4484,6 +4522,388 @@ def _cmd_foldover(args) -> int:
     return 0
 
 
+# ──────────────────────────────────────────────────────────────────
+# Doehlert follow-ups: shift / add-factor
+# ──────────────────────────────────────────────────────────────────
+
+
+def _doehlert_source(path: Path) -> tuple[Workbook, Any, list[dict[str, Any]]]:
+    """Open a Doehlert campaign and rebuild its design from the runs sheet.
+
+    Returns ``(workbook, design, runs)`` where ``design.rows[i]`` is
+    ``runs[i]``'s operating point. Every run counts, measured or not: a
+    pending run is still planned, and the new design should not plan it twice.
+    """
+    from discopt.doe.classical import ClassicalDesign
+
+    wb = Workbook.open(path)
+    template = wb.template_name() or ""
+    if template != "doehlert":
+        raise DoEError(
+            f"shift and add-factor apply to Doehlert designs (`discopt doe new "
+            f"doehlert`); this workbook uses {template!r}"
+        )
+    specs = wb.input_specs()
+    names = tuple(sp.name for sp in specs)
+    runs = wb.all_runs()
+    rows: list[dict[str, object]] = []
+    for r in runs:
+        try:
+            rows.append({n: float(r[n]) for n in names})
+        except (TypeError, ValueError) as e:
+            raise DoEError(f"run {r.get('run_id')}: factor values must be numbers ({e})") from e
+    design = ClassicalDesign(
+        kind="doehlert",
+        factors=names,
+        bounds=tuple((float(sp.lb), float(sp.ub)) for sp in specs),
+        rows=rows,
+    )
+    return wb, design, runs
+
+
+def _doehlert_center_points(wb: Workbook, requested: int | None) -> int:
+    if requested is not None:
+        return int(requested)
+    return int(wb.template_args().get("center_points") or 3)
+
+
+def _write_doehlert_followup(
+    source: Workbook,
+    source_runs: list[dict[str, Any]],
+    update: Any,
+    *,
+    output: Path,
+    force: bool,
+    seed: int,
+    operation: str,
+    details: dict[str, Any],
+) -> dict[str, Any]:
+    """Write ``update`` as a new campaign workbook.
+
+    Batch 1 holds the reused runs, copied from ``source`` with their measured
+    responses, ``measured_at`` and bookkeeping columns; batch 2 holds the runs
+    still to do. ``source`` itself is not modified.
+    """
+    from discopt.doe.linear_design import basis_parameter_names
+
+    output = Path(output)
+    if output.resolve() == Path(source.path).resolve():
+        raise DoEError("write the new design to a new workbook (-o), not over its source")
+    if output.exists() and not force:
+        raise DoEError(f"{output} already exists. Pass --force to overwrite.")
+
+    design = update.design
+    names = list(design.factors)
+    response_names = source.response_names()
+    headers = source._runs_headers()
+    automatic = {"run_id", "batch", *response_names, "measured_at", "run_order"}
+    inputs = set(source._input_column_names())
+    extra_columns = [h for h in headers if h not in automatic and h not in inputs]
+
+    old_args = source.template_args()
+    basis = str(old_args.get("basis") or "quadratic")
+    center_points = sum(1 for r in design.rows if r["is_center"])
+    template_args: dict[str, Any] = {
+        "basis": basis,
+        "family": "doehlert",
+        "center_points": center_points,
+        "previous_workbook": str(source.path),
+        "operation": operation,
+        **details,
+    }
+    wb = Workbook.create(
+        output,
+        template="doehlert",
+        template_args=template_args,
+        input_specs=[InputSpec(n, lo, hi) for n, (lo, hi) in zip(names, design.bounds)],
+        criterion="classical",
+        measurement_error=source.measurement_error(),
+        seed=seed,
+        response_name=source.response_name(),
+        responses=source.response_specs(),
+        extra_columns=extra_columns,
+    )
+
+    reused_rows = [r for r in design.rows if r["reused"]]
+    new_rows = [r for r in design.rows if not r["reused"]]
+    copied: list[dict[str, Any]] = []
+    for r in reused_rows:
+        old = source_runs[int(r["source"])]
+        point: dict[str, Any] = {}
+        for n in names:
+            # Keep the value exactly as it was run; only an added factor,
+            # absent from the old sheet, comes from the design.
+            point[n] = old[n] if n in old and old[n] is not None else float(r[n])
+        for c in extra_columns:
+            point[c] = old.get(c)
+        copied.append(point)
+    reused_ids = wb.append_runs(1, copied) if copied else []
+
+    measured = {}
+    stamps = {}
+    pending_reused: list[int] = []
+    for rid, r in zip(reused_ids, reused_rows):
+        old = source_runs[int(r["source"])]
+        values = {n: old.get(n) for n in response_names if old.get(n) is not None}
+        if values:
+            measured[rid] = values
+            if old.get("measured_at") is not None:
+                stamps[rid] = old["measured_at"]
+        else:
+            pending_reused.append(int(old["run_id"]))
+    if measured:
+        wb.record_responses(measured, timestamp=False, measured_at=stamps)
+
+    batch = 2 if copied else 1
+    new_points = [{n: float(r[n]) for n in names} for r in new_rows]
+    new_ids = wb.append_runs(batch, new_points)
+    wb.log(
+        operation,
+        {
+            "previous_workbook": str(source.path),
+            "reused": len(reused_ids),
+            "new": len(new_ids),
+            **details,
+        },
+    )
+    wb.save()
+
+    warnings: list[str] = []
+    if pending_reused:
+        warnings.append(
+            f"run(s) {sorted(pending_reused)} of {source.path} are reused here but not measured "
+            "yet; measure each once, in either workbook, and copy the value across."
+        )
+    outside = [
+        n
+        for n, (lo, hi), sp in zip(names, design.bounds, source.input_specs())
+        if lo < sp.lb or hi > sp.ub
+    ]
+    if outside:
+        warnings.append(
+            f"the new region goes beyond the old bounds of {outside}; check that "
+            "those settings are reachable (pass --limit NAME:LO:HI to enforce one)."
+        )
+    parameter_names = basis_parameter_names(basis, len(names))
+    return {
+        "workbook_path": str(wb.path),
+        "previous_workbook": str(source.path),
+        "template": "doehlert",
+        "operation": operation,
+        **details,
+        "bounds": {n: [lo, hi] for n, (lo, hi) in zip(names, design.bounds)},
+        "reused": [
+            {"run_id": rid, "previous_run_id": int(source_runs[int(r["source"])]["run_id"])}
+            for rid, r in zip(reused_ids, reused_rows)
+        ],
+        "reused_run_ids": reused_ids,
+        "reused_measured": len(measured),
+        "new_run_ids": new_ids,
+        "batch": batch,
+        "designs": [{"run_id": rid, **pt} for rid, pt in zip(new_ids, new_points)],
+        "parameter_names": parameter_names,
+        "n_parameters": len(parameter_names),
+        "warnings": warnings,
+        "next_command": f"discopt doe status {wb.path}",
+    }
+
+
+def _best_run(
+    wb: Workbook, runs: list[dict[str, Any]], direction: str, response: str | None
+) -> dict[str, Any]:
+    names = wb.response_names()
+    resp = response or names[0]
+    if resp not in names:
+        raise DoEError(f"unknown response {resp!r}; responses are {names}")
+    if direction not in ("max", "min"):
+        raise DoEError(f"--to-best must be 'max' or 'min', got {direction!r}")
+    scored = [r for r in runs if r.get(resp) is not None]
+    if not scored:
+        raise DoEError(f"no run has a measured {resp!r} yet; measure the design first")
+    pick = max if direction == "max" else min
+    return pick(scored, key=lambda r: float(r[resp]))
+
+
+def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
+    """Move a Doehlert campaign to a new centre, as a new workbook.
+
+    The workbook counterpart of :func:`discopt.doe.shift_doehlert`. The runs
+    the new design shares with the old one are copied, measurements and all,
+    so only the new runs are left to do.
+    """
+    if (params.center is None) == (params.to_best is None):
+        raise DoEError("give exactly one of --center NAME=VALUE ... or --to-best {max,min}")
+    from discopt.doe.classical import shift_doehlert
+
+    wb, design, runs = _doehlert_source(Path(params.workbook))
+    details: dict[str, Any] = {}
+    if params.to_best is not None:
+        best = _best_run(wb, runs, params.to_best, params.response)
+        center = {n: float(best[n]) for n in design.factors}
+        resp = params.response or wb.response_names()[0]
+        details["best_run_id"] = int(best["run_id"])
+        details["best_value"] = float(best[resp])
+        if all(
+            math.isclose(center[n], (lo + hi) / 2.0, rel_tol=0, abs_tol=1e-9 * (hi - lo))
+            for n, (lo, hi) in zip(design.factors, design.bounds)
+        ):
+            raise DoEError(
+                f"the best run (#{best['run_id']}) is the centre: the optimum looks to be "
+                f"inside this region. Fit the quadratic (`discopt doe fit {wb.path}`) "
+                "and locate it with canonical analysis instead of moving."
+            )
+    else:
+        center = dict(params.center or {})
+        unknown = sorted(set(center) - set(design.factors))
+        if unknown:
+            raise DoEError(
+                f"--center names unknown factor(s) {unknown}; known: {list(design.factors)}"
+            )
+
+    seed = wb.seed() + 1 if params.seed is None else int(params.seed)
+    try:
+        update = shift_doehlert(
+            design,
+            center,
+            center_points=_doehlert_center_points(wb, params.center_points),
+            limits=params.limits,
+            seed=seed,
+        )
+    except ValueError as e:
+        raise DoEError(str(e)) from e
+    details["new_center"] = center
+    details["offset"] = update.offset
+    return _write_doehlert_followup(
+        wb,
+        runs,
+        update,
+        output=Path(params.output),
+        force=params.force,
+        seed=seed,
+        operation="shift",
+        details=details,
+    )
+
+
+def do_add_factor(params: DoehlertAddFactorParams) -> dict[str, Any]:
+    """Add a factor to a Doehlert campaign, as a new workbook.
+
+    The workbook counterpart of :func:`discopt.doe.add_doehlert_factor`.
+    Every old run is reused, at the new factor's midpoint.
+    """
+    from discopt.doe.classical import add_doehlert_factor
+
+    wb, design, runs = _doehlert_source(Path(params.workbook))
+    name, lb, ub = params.factor
+    if name in wb.response_names() or name in ("run_id", "batch", "measured_at", "run_order"):
+        raise DoEError(f"{name!r} is already a column of this workbook; pick another name")
+    seed = wb.seed() + 1 if params.seed is None else int(params.seed)
+    try:
+        update = add_doehlert_factor(
+            design,
+            name,
+            (float(lb), float(ub)),
+            center_points=_doehlert_center_points(wb, params.center_points),
+            limits=params.limits,
+            seed=seed,
+        )
+    except ValueError as e:
+        raise DoEError(str(e)) from e
+    return _write_doehlert_followup(
+        wb,
+        runs,
+        update,
+        output=Path(params.output),
+        force=params.force,
+        seed=seed,
+        operation="add-factor",
+        details={"added_factor": {"name": name, "lb": float(lb), "ub": float(ub)}},
+    )
+
+
+def _print_doehlert_followup(out: dict[str, Any]) -> None:
+    print(f"created workbook: {out['workbook_path']}  (from {out['previous_workbook']})")
+    if out["operation"] == "shift":
+        centre = ", ".join(f"{k}={v:g}" for k, v in out["new_center"].items())
+        how = f"best run #{out['best_run_id']}" if "best_run_id" in out else "as given"
+        print(f"  moved to:      {centre}  ({how})")
+    else:
+        f = out["added_factor"]
+        print(f"  added factor:  {f['name']} {f['lb']:g}..{f['ub']:g} (old runs at its midpoint)")
+    bounds = ", ".join(f"{k} {lo:g}..{hi:g}" for k, (lo, hi) in out["bounds"].items())
+    print(f"  region:        {bounds}")
+    print(f"  parameters:    {out['n_parameters']} ({', '.join(out['parameter_names'])})")
+    n_reused = len(out["reused_run_ids"])
+    print(
+        f"  reused:        {n_reused} run(s) copied from the old workbook "
+        f"({out['reused_measured']} already measured)"
+    )
+    if out["designs"]:
+        new_ids = out["new_run_ids"]
+        print(f"  new runs:      batch {out['batch']} (run_ids {min(new_ids)}-{max(new_ids)})")
+        keys = [k for k in out["designs"][0].keys() if k != "run_id"]
+        print("    run_id  " + "  ".join(f"{k:>10s}" for k in keys))
+        for row in out["designs"]:
+            cells = "  ".join(f"{float(row[k]):>10.4f}" for k in keys)
+            print(f"    {row['run_id']:>6d}  {cells}")
+    print(f"  next:          {out['next_command']}")
+
+
+def _limits_from_args(args) -> dict[str, tuple[float, float]] | None:
+    pairs = getattr(args, "limit", None) or []
+    return {name: (lo, hi) for name, lo, hi in pairs} or None
+
+
+def _cmd_shift(args) -> int:
+    try:
+        out = do_shift(
+            DoehlertShiftParams(
+                workbook=Path(args.workbook),
+                output=Path(args.output),
+                center=dict(args.center) if args.center else None,
+                to_best=args.to_best,
+                response=args.response,
+                center_points=args.center_points,
+                limits=_limits_from_args(args),
+                seed=args.seed,
+                force=bool(args.force),
+            )
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError) as e:
+        return _fail(args, str(e), workbook_path=args.workbook)
+    for _w in out.get("warnings", []):
+        print(f"warning: {_w}", file=sys.stderr)
+    if args.json:
+        print(_dump_json(out, indent=2))
+    else:
+        _print_doehlert_followup(out)
+    return 0
+
+
+def _cmd_add_factor(args) -> int:
+    try:
+        out = do_add_factor(
+            DoehlertAddFactorParams(
+                workbook=Path(args.workbook),
+                output=Path(args.output),
+                factor=args.input,
+                center_points=args.center_points,
+                limits=_limits_from_args(args),
+                seed=args.seed,
+                force=bool(args.force),
+            )
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError) as e:
+        return _fail(args, str(e), workbook_path=args.workbook)
+    for _w in out.get("warnings", []):
+        print(f"warning: {_w}", file=sys.stderr)
+    if args.json:
+        print(_dump_json(out, indent=2))
+    else:
+        _print_doehlert_followup(out)
+    return 0
+
+
 def _cmd_extend(args) -> int:
     try:
         out = do_extend(
@@ -5098,6 +5518,77 @@ def add_subparser(subparsers) -> None:
     )
     _add_json(p_fold)
     p_fold.set_defaults(doe_func=_cmd_foldover)
+
+    # --- shift / add-factor (Doehlert follow-ups) ---
+    def _doehlert_followup_options(sp) -> None:
+        sp.add_argument("workbook", help="Path to the Doehlert campaign workbook.")
+        sp.add_argument("-o", "--output", required=True, help="Path of the new workbook to write.")
+        sp.add_argument(
+            "--center-points",
+            type=int,
+            default=None,
+            help="Centre runs in the new design (default: as in the source workbook).",
+        )
+        sp.add_argument(
+            "--limit",
+            action="append",
+            type=_parse_input_spec,
+            metavar="NAME:LO:HI",
+            help="Hard limit on a factor; new runs outside it are refused (repeatable).",
+        )
+        sp.add_argument(
+            "--seed",
+            type=int,
+            default=None,
+            help="Run-order seed for the new runs (default: the source's seed + 1).",
+        )
+        sp.add_argument("--force", action="store_true", help="Overwrite the output file.")
+        _add_json(sp)
+
+    p_shift = doe_sub.add_parser(
+        "shift",
+        help=(
+            "Move a Doehlert design to a new centre (e.g. its best run), reusing the "
+            "runs the two designs share. Writes a new workbook."
+        ),
+    )
+    _doehlert_followup_options(p_shift)
+    where = p_shift.add_mutually_exclusive_group(required=True)
+    where.add_argument(
+        "--center",
+        action="append",
+        type=_parse_kv_float,
+        metavar="NAME=VALUE",
+        help="The new centre, one factor at a time (repeatable). Must be a design point.",
+    )
+    where.add_argument(
+        "--to-best",
+        choices=("max", "min"),
+        help="Centre on the measured run with the largest (max) or smallest (min) response.",
+    )
+    p_shift.add_argument(
+        "--response",
+        default=None,
+        help="Response that --to-best ranks by (default: the first response).",
+    )
+    p_shift.set_defaults(doe_func=_cmd_shift)
+
+    p_addf = doe_sub.add_parser(
+        "add-factor",
+        help=(
+            "Add a factor to a Doehlert design, reusing every run already made "
+            "(they held the new factor at its midpoint). Writes a new workbook."
+        ),
+    )
+    _doehlert_followup_options(p_addf)
+    p_addf.add_argument(
+        "--input",
+        required=True,
+        type=_parse_input_spec,
+        metavar="NAME:LB:UB",
+        help="The new factor and its range; the old runs were made at (LB+UB)/2.",
+    )
+    p_addf.set_defaults(doe_func=_cmd_add_factor)
 
     # --- gui ---
     p_gui = doe_sub.add_parser(
