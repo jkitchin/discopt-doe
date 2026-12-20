@@ -147,6 +147,14 @@ const CASES = [
     12,
   ],
   ["latin-hypercube", { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 12, basis: "linear" }, 12],
+  ["latin-hypercube", { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 9, optimize: "maxpro" }, 9],
+  ["maxpro", { factors: bounds(["x", 0, 10], ["z", 0, 10], ["w", 1, 2]), n: 10 }, 10],
+  ["maxpro", { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 8, latin: true }, 8],
+  [
+    "uniform",
+    { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 12, n_levels: 4, discrepancy: "mixture" },
+    12,
+  ],
   [
     "response-surface-2d",
     { factors: bounds(["a", 0, 1], ["b", 0, 1]), n: 8, criterion: "determinant" },

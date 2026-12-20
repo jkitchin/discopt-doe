@@ -43,7 +43,13 @@ TEMPLATE_GROUPS = [
     {
         "label": "Space-filling & response surface",
         "hint": "Closed-form classical designs. No model assumed up front.",
-        "templates": ["latin-hypercube", "central-composite", "box-behnken"],
+        "templates": [
+            "latin-hypercube",
+            "maxpro",
+            "uniform",
+            "central-composite",
+            "box-behnken",
+        ],
     },
     {
         "label": "Screening & blocking",
@@ -102,6 +108,18 @@ TEMPLATE_UI: dict[str, dict[str, Any]] = {
     "latin-hypercube": {
         "factors": "bounds",
         "options": ["n", "optimize", "basis"],
+        "min": 1,
+        "max": 12,
+    },
+    "maxpro": {
+        "factors": "bounds",
+        "options": ["n", "latin", "basis"],
+        "min": 1,
+        "max": 12,
+    },
+    "uniform": {
+        "factors": "bounds",
+        "options": ["n", "n_levels", "discrepancy", "basis"],
         "min": 1,
         "max": 12,
     },
@@ -330,6 +348,9 @@ def create_design(spec_json: str) -> str:
         runs=int(spec["runs"]) if spec.get("runs") not in (None, "") else None,
         fake_factors=int(spec.get("fake_factors") or 0),
         lhs_optimize=str(spec.get("optimize") or "discrepancy"),
+        maxpro_latin=bool(spec.get("latin")),
+        ud_levels=int(spec["n_levels"]) if spec.get("n_levels") not in (None, "") else None,
+        ud_discrepancy=str(spec.get("discrepancy") or "centered"),
         # The autodiff path cannot run here; the closed form is exact for every
         # one of these templates, so route the parametric family through it.
         use_linear_design=template in LINEAR_TEMPLATES,

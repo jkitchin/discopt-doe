@@ -8,6 +8,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **MaxPro (maximum projection) designs** (Joseph, Gul & Ba 2015,
+  doi:10.1093/biomet/asv002). `maxpro_design(factors, n)` keeps runs apart in
+  every projection onto a subset of the factors, not only in the full space, so
+  the design stays useful when only a few factors turn out to matter. It anneals
+  a midpoint Latin hypercube by column swaps (`O(n)` per step) and then polishes
+  it continuously; `latin=True` stops at the MaxPro Latin hypercube, also
+  available as `latin_hypercube_design(..., optimize="maxpro")`.
+  `maxpro_criterion` scores any design, and `space_filling_metrics` now reports
+  it as `"maxpro"`. The polish costs `O(n^2 k)` per iteration, so above 200
+  runs it is skipped with a warning unless `polish_iter=` is given. CLI:
+  `discopt doe new maxpro [--latin] [--polish-iter K]` and
+  `latin-hypercube --optimize maxpro`.
+- **Uniform designs** (Fang & Wang; Fang, Lin, Winker & Zhang 2000,
+  doi:10.1080/00401706.2000.10486045). `uniform_design(factors, n, levels=q,
+  discrepancy=...)` builds a U-type design, each factor on `q` equally spaced
+  levels used equally often, with minimum centred, wrap-around or mixture
+  discrepancy. It scores good-lattice-point designs (power generators, with
+  the leave-one-out variant) and random balanced starts, then improves the best
+  by threshold accepting over within-column swaps with an `O(n)` discrepancy
+  update. `design_discrepancy` scores any design. CLI:
+  `discopt doe new uniform --n-levels Q --discrepancy {centered,wrap-around,mixture}`.
+- Both are classical templates: the workbook records a regression basis, so
+  `fit` and `extend` work on them, and they are in the browser app and the GUI.
+  `discopt doe new` refuses a `latin-hypercube`, `maxpro` or `uniform` design
+  whose runs cannot estimate the chosen basis (too few runs, or a quadratic
+  basis on a 2-level uniform design), instead of leaving `fit` to report no
+  standard errors.
+- New notebooks *Maximum Projection (MaxPro) Designs* and *Uniform Designs*.
 - **Adaptive ODE integration through diffrax** (prototype):
   `ode_experiment(..., method="diffrax")`, new optional extra
   `pip install 'discopt-doe[diffrax]'`. It uses an error-controlled adaptive
