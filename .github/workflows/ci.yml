@@ -30,12 +30,18 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
+    # UV_PYTHON pins every uv command in the job, not only `uv sync`. Without
+    # it, `uv run` falls back to .python-version (3.12), rebuilds .venv on 3.12
+    # without the extras, and the "3.13" job silently tests the core install.
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       # --all-extras pulls streamlit/pandas/scikit-learn/matplotlib so the gui
       # and ml tests run instead of skipping.
-      - run: uv sync --python ${{ matrix.python-version }} --all-extras
+      - run: uv sync --all-extras
+      - run: uv run python -c "import sys; assert sys.version.startswith('${{ matrix.python-version }}'), sys.version"
       - run: uv run pytest tests/ -q
 
   # Core install (no optional extras): the ml/gui-dependent tests must skip,
