@@ -17,7 +17,7 @@ the CLI takes as `discopt doe new --template NAME`.
 | Which of these factors actually matter? | 2-level factorial | `factorial-2level` |
 | …and there are too many of them for every combination | Fractional factorial, Plackett-Burman | `fractional-factorial`, `plackett-burman` |
 | …and some may act through curvature | Definitive screening | `definitive-screening` |
-| …and there are more of them than runs I can afford | Supersaturated | Python: `supersaturated_design`, `lasso_screening` |
+| …and there are more of them than runs I can afford | Supersaturated | CLI and Python: `supersaturated` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
 | Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken | `central-composite`, `box-behnken` |
@@ -93,7 +93,10 @@ contrasts assume orthogonal columns. It selects factors with the Lasso and
 AICc {cite:p}`Tibshirani1996,HurvichTsai1989`, prunes weak ones, and refits
 the rest. Size the design so that you expect at most about $n/4$ active
 factors {cite:p}`MarleyWoods2010`, and confirm the survivors with a follow-up
-factorial. This is in Python only; the app and CLI do not offer it yet.
+factorial. At the command line, `discopt doe new supersaturated` creates the
+workbook and `discopt doe screen` analyses it, printing the follow-up
+factorial command for the factors it selects. The browser app does not offer
+it yet.
 Worked through in {doc}`notebooks/supersaturated-designs`.
 
 A design with as many effects as runs leaves no residual degrees of freedom and

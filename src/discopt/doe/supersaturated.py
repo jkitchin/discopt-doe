@@ -93,6 +93,8 @@ def supersaturated_design(
     factors: Mapping[str, tuple[object, object]],
     n_runs: int,
     *,
+    center_points: int = 0,
+    replicates: int = 1,
     restarts: int = 20,
     max_sweeps: int = 100,
     seed: int | None = None,
@@ -104,7 +106,14 @@ def supersaturated_design(
     factors : mapping name -> (low, high)
         Two levels per factor, numeric or categorical.
     n_runs : int
-        Number of runs: even, at least 4, and at most ``len(factors)``.
+        Number of runs per replicate (before centre points): even, at least 4,
+        and at most ``len(factors)``.
+    center_points : int, default 0
+        Centre runs added per replicate (needs a numeric factor), as for
+        :func:`~discopt.doe.plackett_burman_design`. They give a pure-error
+        estimate and a curvature check without changing the main-effect columns.
+    replicates : int, default 1
+        Number of replications of the whole design.
     restarts : int, default 20
         Random restarts of the exchange (the Lin warm start, when available,
         is always tried in addition).
@@ -119,11 +128,11 @@ def supersaturated_design(
         Works with :func:`~discopt.doe.effects_estimates`, but see the module
         notes: use a sparsity-assuming analysis, not full least squares.
     """
-    names, lows, highs, _ = _two_level_factors(factors, 0)
+    names, lows, highs, _ = _two_level_factors(factors, center_points)
     X = supersaturated_matrix(
         n_runs, len(names), restarts=restarts, max_sweeps=max_sweeps, seed=seed
     )
-    return _two_level_from_matrix(names, lows, highs, X, 0, 1, seed)
+    return _two_level_from_matrix(names, lows, highs, X, center_points, replicates, seed)
 
 
 def supersaturated_matrix(
@@ -174,13 +183,17 @@ def supersaturated_matrix(
 
 
 def supersaturated_metrics(design: Any) -> SupersaturatedMetrics:
-    """E(s^2), max |s_ij| and efficiency of a design or a coded +/-1 matrix."""
+    """E(s^2), max |s_ij| and efficiency of a design or a coded +/-1 matrix.
+
+    For a design object, centre runs and replicates after the first are left
+    out: the metrics describe one copy of the two-level design.
+    """
     if isinstance(design, FactorialDesign):
         X = np.array(
             [
                 [1 if r[f] == hi else -1 for f, hi in zip(design.factors, design.high)]
                 for r in design.rows
-                if not r.get("is_center", False)
+                if not r.get("is_center", False) and not r.get("replicate", 0)
             ]
         )
     else:

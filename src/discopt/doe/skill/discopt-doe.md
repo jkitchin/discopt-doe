@@ -31,6 +31,7 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   discopt doe extend c.xlsx --n 4              # append optimal runs (cumulative FIM; classical designs via their basis)
   discopt doe foldover c.xlsx                  # mirror a 2-level screening design to de-alias it
   discopt doe anova c.xlsx                     # ANOVA for Latin-family designs
+  discopt doe screen c.xlsx                    # Lasso factor selection (supersaturated designs)
   discopt doe optimize c.xlsx --batch-size 4  # one active-learning round (surrogate + acquisition)
   discopt doe gui c.xlsx                       # Streamlit GUI (needs discopt-doe[gui])
   ```
@@ -299,8 +300,23 @@ for r in history:
 ## Supersaturated screening mode
 
 Use this when the user has **more candidate factors than runs they can
-afford** (e.g. 20 factors, 12 runs) and expects only a few to matter. Python
-API only; there is no workbook template for it yet.
+afford** (e.g. 20 factors, 12 runs) and expects only a few to matter.
+
+Workbook CLI (recommend when the user records results in a spreadsheet):
+
+```bash
+discopt doe new supersaturated -o ss.xlsx --factor temp:60:100 \
+    --factor solvent:toluene:dioxane ...       # --runs N (default: smallest N with 2N-2 >= k)
+discopt doe screen ss.xlsx                     # [--selection aicc|bic|ebic] [--prune P | --no-prune]
+```
+
+`new` reports the design's E(s²) efficiency and `max |s_ij|`. `screen` prints
+the selected factors with their effects and a ready-to-run `discopt doe new
+factorial-2level ...` command for the confirmation experiment. `anova`, `fit`
+and `extend` refuse a supersaturated workbook and point to `screen`. `screen`
+also runs on the other two-level templates.
+
+Python API:
 
 ```python
 from discopt.doe import supersaturated_design, supersaturated_metrics, lasso_screening

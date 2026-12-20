@@ -62,6 +62,7 @@ estimable and no selection step is needed.
 4. Select the active factors with the Lasso.
 5. Measure how often this finds the right factors, with and without pruning.
 6. Confirm the survivors with a small full factorial.
+7. Run the same campaign from the command line.
 """
 )
 
@@ -381,6 +382,63 @@ for e in effects_estimates(follow.rows, "yield", follow.factors,
                            dict(zip(follow.factors, zip(follow.low, follow.high))),
                            interactions=pairs):
     print(f"{e['factor']:12s} {e['effect']:+7.2f}  se = {e['se']:.2f}")
+"""
+)
+
+md(
+    """## 7. The same campaign from the command line
+
+When the runs are recorded in a spreadsheet, the workbook CLI does the same
+thing. In a shell:
+
+```bash
+discopt doe new supersaturated -o campaign.xlsx --response yield \\
+    --factor temp:60:100 --factor time:2:8 ... --factor workup_ph:4:8
+# run the experiments, type the yields into the 'runs' sheet, save
+discopt doe screen campaign.xlsx
+```
+
+`new` reports the design's efficiency, and `screen` reports the selected
+factors and prints the command for the follow-up factorial. `anova`, `fit` and
+`extend` refuse a supersaturated workbook and point you to `screen`. The cells
+below call the functions behind those two commands, and fill in the yields
+with the simulated response in place of the lab."""
+)
+
+code(
+    """from pathlib import Path
+
+import openpyxl
+
+from discopt.doe.cli import NewParams, do_new, do_screen
+
+path = Path("supersaturated-campaign.xlsx")
+path.unlink(missing_ok=True)
+out = do_new(NewParams(
+    output=path, n=0, inputs=[], response_name="yield", measurement_error=1.0,
+    criterion="anova", seed=0, n_starts=1,
+    template="supersaturated", factor_pairs=factors,
+))
+print(f"{len(out['new_run_ids'])} runs; design quality: {out['design_quality']}")
+print("next:", out["next_command"])
+
+# Stand-in for the lab: write the simulated yields into the workbook.
+book = openpyxl.load_workbook(path)
+sheet = book["runs"]
+header = [c.value for c in sheet[1]]
+rng = np.random.default_rng(11)
+for cells in sheet.iter_rows(min_row=2):
+    run = dict(zip(header, (c.value for c in cells)))
+    x = {f: (1 if run[f] == levels[f][1] else -1) for f in TRUE}
+    y = 70 + sum(c * x[f] for f, c in TRUE.items()) + rng.normal(0, 1.5)
+    cells[header.index("yield")].value = float(y)
+book.save(path)
+
+screen = do_screen({"workbook": str(path)})
+print()
+print(screen["summary"])
+print()
+print("follow-up:", screen["follow_up_command"])
 """
 )
 

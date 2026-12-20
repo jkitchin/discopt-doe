@@ -1,6 +1,6 @@
 """``discopt doe`` — Excel-workbook-driven optimal experimental design.
 
-Eight verbs make up the CLI:
+The main verbs of the CLI:
 
 * ``discopt doe templates`` — list the available template models.
 * ``discopt doe new TEMPLATE [args] -o file.xlsx --n N`` — start a
@@ -10,6 +10,8 @@ Eight verbs make up the CLI:
 * ``discopt doe fit file.xlsx`` — estimate parameters from completed
   runs and refresh the FIM.
 * ``discopt doe anova file.xlsx`` — ANOVA F-table for latin/factorial designs.
+* ``discopt doe screen file.xlsx`` — Lasso selection of the active factors of a
+  two-level screening design (the analysis for supersaturated designs).
 * ``discopt doe extend file.xlsx --n M`` — append M more optimal runs
   using the cumulative FIM as the prior.
 * ``discopt doe optimize file.xlsx`` — one active-learning round on an
@@ -210,7 +212,7 @@ _CLASSICAL_TEMPLATE_NAMES = frozenset(
 )
 # Mirrors discopt.doe.templates.TWO_LEVEL_TEMPLATES, for the same reason.
 _TWO_LEVEL_TEMPLATE_NAMES = frozenset(
-    {"factorial-2level", "fractional-factorial", "plackett-burman"}
+    {"factorial-2level", "fractional-factorial", "plackett-burman", "supersaturated"}
 )
 
 
@@ -1009,6 +1011,15 @@ _TEMPLATE_DESCRIPTIONS = {
         "multiple of 4 above the factor count), --center-points N, --replicates R. "
         "Main effects are partially aliased with two-factor interactions."
     ),
+    "supersaturated": (
+        "Supersaturated screening design: more two-level factors than runs, for "
+        "when only a few are expected to matter. Columns are balanced and as close "
+        "to orthogonal as possible (E(s^2)-optimal). Inputs: --factor "
+        "NAME:LOW:HIGH (repeatable, 4-100 factors). Optional: --runs N (even, at "
+        "most the factor count; default the smallest with 2N-2 >= factors), "
+        "--center-points N, --replicates R. Analyse with `discopt doe screen` "
+        "(Lasso), not `anova`; plan on at most about N/4 active factors."
+    ),
     "definitive-screening": (
         "Definitive screening design (Jones & Nachtsheim 2011): three levels per "
         "factor in 2m+1 runs; main effects are clear of every two-factor "
@@ -1331,8 +1342,9 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
     """Build a 2-level screening design and persist it as a workbook.
 
     Handles the full factorial, fractional factorials (from generators or the
-    MILP fraction search) and Plackett-Burman designs; all are analysed with
-    ``discopt doe anova``.
+    MILP fraction search), Plackett-Burman designs, all analysed with
+    ``discopt doe anova``, and supersaturated designs, analysed with
+    ``discopt doe screen``.
     """
     from discopt.doe import factorial_2level_design
 
@@ -1342,11 +1354,17 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
         raise DoEError(f"{template} requires --factor NAME:LOW:HIGH (repeatable)")
     if len(pairs) < 2:
         raise DoEError(f"{template} needs at least 2 factors")
-    limits = {"factorial-2level": 8, "fractional-factorial": 15, "plackett-burman": 23}
+    limits = {
+        "factorial-2level": 8,
+        "fractional-factorial": 15,
+        "plackett-burman": 23,
+        "supersaturated": 100,
+    }
     if len(pairs) > limits[template]:
         raise DoEError(f"{template} supports up to {limits[template]} factors")
 
     extra_args: dict[str, Any] = {}
+    quality: dict[str, Any] | None = None
     try:
         if template == "factorial-2level":
             design = factorial_2level_design(
@@ -1368,6 +1386,33 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
             extra_args["runs"] = len([r for r in design.rows if not r.get("is_center")]) // max(
                 1, int(params.replicates)
             )
+        elif template == "supersaturated":
+            from discopt.doe.supersaturated import supersaturated_design, supersaturated_metrics
+
+            k = len(pairs)
+            n_runs = params.runs if params.runs is not None else _supersaturated_default_runs(k)
+            if n_runs > k:
+                raise DoEError(
+                    f"supersaturated needs no more runs than factors ({k}); with {n_runs} "
+                    "runs every main effect is estimable, so use the plackett-burman "
+                    "or fractional-factorial template instead"
+                )
+            design = supersaturated_design(
+                pairs,
+                n_runs,
+                center_points=params.center_points,
+                replicates=params.replicates,
+                seed=params.seed,
+            )
+            m = supersaturated_metrics(design)
+            quality = {
+                "e_s2": m.e_s2,
+                "lower_bound": m.lower_bound,
+                "efficiency": m.efficiency,
+                "max_abs_s": m.max_abs_s,
+            }
+            extra_args["runs"] = int(n_runs)
+            extra_args["quality"] = quality
         else:  # fractional-factorial
             from discopt.doe.fractional import fractional_factorial_design
 
@@ -1457,12 +1502,24 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
             {"run_id": rid, **{n: design.rows[i][n] for n in factor_names}}
             for i, rid in enumerate(new_ids)
         ],
-        "criterion": "anova",
+        "criterion": _two_level_analysis_verb(template),
         "criterion_value": float("nan"),
         "parameter_names": [],
         "n_parameters": 0,
-        "next_command": f"discopt doe anova {wb.path}",
+        "next_command": f"discopt doe {_two_level_analysis_verb(template)} {wb.path}",
+        **({"design_quality": quality} if quality is not None else {}),
     }
+
+
+def _supersaturated_default_runs(k: int) -> int:
+    """Smallest even run count with ``2n - 2 >= k``: Lin's half-Plackett-Burman size."""
+    n = max(4, -(-(k + 2) // 2))
+    return n + (n % 2)
+
+
+def _two_level_analysis_verb(template: str | None) -> str:
+    """`screen` for a supersaturated design (no ANOVA is possible), else `anova`."""
+    return "screen" if template == "supersaturated" else "anova"
 
 
 def _symbolic_start_values(wb: Workbook, model) -> dict[str, float]:
@@ -2757,6 +2814,12 @@ def _print_new_human(out: dict[str, Any]) -> None:
     print(f"  model:         {label}")
     print(f"  parameters:    {out['n_parameters']} ({', '.join(out['parameter_names'])})")
     print(f"  criterion:     {out['criterion']}")
+    if out.get("design_quality"):
+        q = out["design_quality"]
+        print(
+            f"  design:        E(s^2) = {q['e_s2']:.4g} (lower bound {q['lower_bound']:.4g}, "
+            f"efficiency {q['efficiency']:.3f}), max |s_ij| = {q['max_abs_s']}"
+        )
     if out.get("target"):
         print(f"  target:        {_describe_target(out['target'])}")
         _print_target_precision(out, "predicted target precision (at the nominal parameters):")
@@ -2804,7 +2867,7 @@ def do_status(params: dict[str, Any]) -> dict[str, Any]:
     if template == "optimize":
         analyze_verb = "optimize"
     elif template in COMBINATORIAL_TEMPLATES:
-        analyze_verb = "anova"
+        analyze_verb = _two_level_analysis_verb(template)
     else:
         analyze_verb = "fit"
 
@@ -3674,6 +3737,12 @@ def do_anova(params: dict[str, Any]) -> dict[str, Any]:
 
     template = wb.template_name()
     template_args = wb.template_args()
+    if template == "supersaturated":
+        raise DoEError(
+            "a supersaturated design has more factors than runs, so its main effects "
+            "cannot all be estimated and there is no ANOVA. Select the active factors "
+            f"with `discopt doe screen {wb.path}`."
+        )
     if _uses_regression_anova(wb, template):
         return _regression_anova(wb, completed, template or "", params)
     if template and template in {"latin-square", "graeco-latin", "hyper-graeco-latin"}:
@@ -4034,6 +4103,148 @@ def _cmd_anova(args) -> int:
 
 
 # ──────────────────────────────────────────────────────────────────
+# do_screen
+# ──────────────────────────────────────────────────────────────────
+
+
+def do_screen(params: dict[str, Any]) -> dict[str, Any]:
+    """Select the active factors of a two-level screening workbook with the Lasso.
+
+    The analysis for a supersaturated design, where ANOVA is impossible; it
+    also runs on the other two-level templates. See
+    :func:`discopt.doe.lasso_screening`. The result suggests a replicated
+    two-level factorial on the selected factors as the confirmation experiment.
+    """
+    import shlex
+
+    from discopt.doe.supersaturated import lasso_screening
+
+    wb = Workbook.open(Path(params["workbook"]))
+    template = wb.template_name() or ""
+    if template not in _TWO_LEVEL_TEMPLATE_NAMES:
+        raise DoEError(
+            "screen analyses two-level screening workbooks "
+            f"({', '.join(sorted(_TWO_LEVEL_TEMPLATE_NAMES))}); this workbook uses "
+            f"{template!r}"
+        )
+    response = wb.response_name()
+    completed = wb.completed_runs()
+    if not completed:
+        raise DoEError(f"no completed runs in {wb.path}; fill in '{response}' first")
+    lv = wb.template_args().get("levels") or {}
+    factors = [s.name for s in wb.input_specs()]
+    levels = {f: (lv[f][0], lv[f][1]) for f in factors if f in lv}
+    rows = [{**{f: r[f] for f in factors}, response: r[response]} for r in completed]
+    n_total = len(wb.all_runs())
+    prune = None if params.get("no_prune") else params.get("prune", 0.01)
+    try:
+        res = lasso_screening(
+            rows,
+            response,
+            factors,
+            levels,
+            selection=params.get("selection", "aicc"),
+            prune=prune,
+            max_active=params.get("max_active"),
+        )
+    except ValueError as e:
+        raise DoEError(str(e)) from e
+
+    def _num(v: Any) -> Any:
+        return (
+            float(v) if isinstance(v, (int, float, np.floating)) and not isinstance(v, bool) else v
+        )
+
+    effects = [{k: _num(v) for k, v in e.items()} for e in res.effects]
+    follow_up = None
+    if res.active:
+
+        def _lvl(v: Any) -> str:
+            return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+
+        pairs = " ".join(
+            "--factor " + shlex.quote(f"{f}:{_lvl(levels[f][0])}:{_lvl(levels[f][1])}")
+            for f in res.active
+        )
+        stem = Path(wb.path).with_suffix("")
+        if response != "y":
+            pairs += f" --response {shlex.quote(response)}"
+        follow_up = (
+            f"discopt doe new factorial-2level {pairs} --replicates 2 "
+            f"-o {shlex.quote(str(stem) + '-confirm.xlsx')}"
+        )
+
+    lines = [
+        f"Lasso screening ({res.selection}"
+        + (f", pruned at p > {prune:g}" if prune is not None else ", no pruning")
+        + f") on {len(rows)} completed runs, {len(factors)} factors",
+    ]
+    if effects:
+        lines.append(f"  {'factor':16s} {'effect':>10s} {'se':>9s} {'p':>9s} {'lasso':>10s}")
+        for e in effects:
+            lines.append(
+                f"  {str(e['factor']):16s} {e['effect']:>+10.4g} {e['se']:>9.3g} "
+                f"{e['p']:>9.2g} {e['lasso_effect']:>+10.4g}"
+            )
+    else:
+        lines.append("  no factor stands out from the noise")
+    if res.dropped:
+        lines.append(f"  pruned: {', '.join(res.dropped)}")
+    lines.append(
+        "  effect = mean(HIGH) - mean(LOW) from a least-squares refit; p ignores the "
+        "selection step, so read it as a ranking. Confirm before acting on it."
+    )
+    if len(rows) < n_total:
+        lines.append(f"  note: {n_total - len(rows)} run(s) still pending")
+
+    return {
+        "workbook_path": str(wb.path),
+        "template": template,
+        "response": response,
+        "n_observations": len(rows),
+        "n_factors": len(factors),
+        "selection": res.selection,
+        "prune": prune,
+        "alpha": res.alpha,
+        "active": list(res.active),
+        "dropped": list(res.dropped),
+        "effects": effects,
+        "intercept": res.intercept,
+        "sigma": res.sigma,
+        "follow_up_command": follow_up,
+        "next_command": follow_up,
+        "summary": "\n".join(lines),
+    }
+
+
+def _cmd_screen(args) -> int:
+    try:
+        out = do_screen(
+            {
+                "workbook": args.workbook,
+                "selection": args.selection,
+                "prune": args.prune,
+                "no_prune": args.no_prune,
+                "max_active": args.max_active,
+            }
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, RuntimeError) as e:
+        return _fail(args, str(e), workbook_path=args.workbook)
+    if args.json:
+        print(_dump_json({k: v for k, v in out.items() if k != "summary"}, indent=2))
+    else:
+        print(f"Screening {out['workbook_path']}")
+        print(f"  response:   {out['response']}")
+        print()
+        print(out["summary"])
+        if out["follow_up_command"]:
+            print()
+            print("  confirm the selected factors with a follow-up design:")
+            print(f"    {out['follow_up_command']}")
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────────
 # do_extend
 # ──────────────────────────────────────────────────────────────────
 
@@ -4069,6 +4280,12 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
         return _do_extend_symbolic(wb, params)
     if wb.template_name() in CLASSICAL_TEMPLATES:
         return _do_extend_classical(wb, params)
+    if wb.template_name() == "supersaturated":
+        raise DoEError(
+            "workbook uses the supersaturated template; adding 'optimal' runs to it "
+            "is not supported. Run `discopt doe screen` to select the active factors; "
+            "it prints a follow-up factorial on them to start as a new workbook."
+        )
     if wb.template_name() in FOLDOVER_TEMPLATES:
         raise DoEError(
             f"workbook uses screening template {wb.template_name()!r}; adding 'optimal' "
@@ -4640,7 +4857,7 @@ def add_subparser(subparsers) -> None:
         help="Design of experiments with Excel-workbook campaigns",
         description=(
             "Optimal experimental design. Verbs: templates, new, status, "
-            "fit, anova, extend, foldover, optimize, gui. Each accepts --json for "
+            "fit, anova, screen, extend, foldover, optimize, gui. Each accepts --json for "
             "machine-readable output."
         ),
     )
@@ -4682,7 +4899,7 @@ def add_subparser(subparsers) -> None:
                 default=1,
                 help="Whole-design replications (default 1).",
             )
-            if tmpl in ("fractional-factorial", "plackett-burman"):
+            if tmpl in ("fractional-factorial", "plackett-burman", "supersaturated"):
                 sp.add_argument(
                     "--runs",
                     type=int,
@@ -4690,7 +4907,9 @@ def add_subparser(subparsers) -> None:
                     help=(
                         "Runs per replicate (before centre points). Plackett-Burman: a "
                         "multiple of 4 (default: smallest above the factor count). "
-                        "Fractional factorial: a power of 2, searched by MILP."
+                        "Fractional factorial: a power of 2, searched by MILP. "
+                        "Supersaturated: even, at most the factor count (default: the "
+                        "smallest N with 2N-2 >= factors)."
                     ),
                 )
             if tmpl == "fractional-factorial":
@@ -4953,6 +5172,45 @@ def add_subparser(subparsers) -> None:
     )
     _add_json(p_anova)
     p_anova.set_defaults(doe_func=_cmd_anova)
+
+    # --- screen ---
+    p_screen = doe_sub.add_parser(
+        "screen",
+        help=(
+            "Select the active factors of a two-level screening workbook with the "
+            "Lasso (the analysis for supersaturated designs)."
+        ),
+    )
+    p_screen.add_argument("workbook", help="Path to the .xlsx workbook.")
+    p_screen.add_argument(
+        "--selection",
+        choices=("aicc", "bic", "ebic"),
+        default="aicc",
+        help="Criterion for choosing the Lasso penalty (default aicc).",
+    )
+    prune_group = p_screen.add_mutually_exclusive_group()
+    prune_group.add_argument(
+        "--prune",
+        type=float,
+        default=0.01,
+        help=(
+            "Drop selected factors whose refit p-value exceeds this, one at a time "
+            "(default 0.01). Lower means fewer false positives and more misses."
+        ),
+    )
+    prune_group.add_argument(
+        "--no-prune",
+        action="store_true",
+        help="Keep every factor the Lasso chose (more power, more false positives).",
+    )
+    p_screen.add_argument(
+        "--max-active",
+        type=int,
+        default=None,
+        help="Largest set of active factors considered (default: runs // 3).",
+    )
+    _add_json(p_screen)
+    p_screen.set_defaults(doe_func=_cmd_screen)
 
     # --- optimize ---
     p_opt = doe_sub.add_parser(
@@ -5248,6 +5506,7 @@ __all__ = [
     "do_fit",
     "do_new",
     "do_optimize",
+    "do_screen",
     "do_status",
     "do_templates",
     "run",

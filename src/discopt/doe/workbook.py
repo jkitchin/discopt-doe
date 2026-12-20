@@ -1042,6 +1042,11 @@ class Workbook:
         """Raise when ``template`` is one the fit/extend verbs cannot handle."""
         from discopt.doe.templates import COMBINATORIAL_TEMPLATES
 
+        if template == "supersaturated":
+            raise ValueError(
+                "workbook uses the supersaturated template; use `discopt doe screen` "
+                "instead of fit/extend"
+            )
         if template in COMBINATORIAL_TEMPLATES:
             raise ValueError(
                 f"workbook uses combinatorial template {template!r}; use `discopt doe anova` "

@@ -21,6 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (default 0.01), and refits the survivors by least squares for unshrunken
   effects. The result carries the path, the criterion, the pruned factors and
   `predict()`. No scikit-learn needed.
+- **`supersaturated` workbook template and `discopt doe screen`.**
+  `discopt doe new supersaturated --factor NAME:LOW:HIGH ...` (4-100 factors;
+  `--runs N`, default the smallest even N with 2N-2 >= factors;
+  `--center-points`, `--replicates`) creates the campaign and reports the
+  design's E(s²) efficiency. The new `screen` verb runs `lasso_screening` on any
+  two-level workbook (`--selection`, `--prune`/`--no-prune`, `--max-active`)
+  and prints a `discopt doe new factorial-2level ...` command for the
+  confirmation experiment. `status` points supersaturated campaigns to `screen`;
+  `anova`, `fit` and `extend` refuse them with a pointer to it.
+- `supersaturated_design` takes `center_points` and `replicates`, like the
+  other two-level designs.
 - New notebook *Supersaturated Designs* (`scripts/build_supersaturated_notebook.py`),
   a section in *Choosing a design*, and supersaturated-screening guidance in the
   bundled `/discopt-doe` skill and the `doe-expert` agent.
