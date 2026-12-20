@@ -92,13 +92,16 @@ can then be estimated, so the design only works when few factors are active.
 `supersaturated_design(factors, n_runs)` builds a balanced design whose
 columns are as close to orthogonal as possible, minimizing $E(s^2)$, the mean
 squared inner product of pairs of columns. `supersaturated_metrics` reports its
-efficiency against the lower bound {cite:p}`Nguyen1996,TangWu1997`. Analyse the
+efficiency against a lower bound
+{cite:p}`Nguyen1996,TangWu1997,BulutogluCheng2004`; 1 proves the design
+optimal, but the bound is not always attainable. Analyse the
 results with `lasso_screening`, not with `effects_estimates` or ANOVA, whose
 contrasts assume orthogonal columns. It selects factors with the Lasso and
 AICc {cite:p}`Tibshirani1996,HurvichTsai1989`, prunes weak ones, and refits
-the rest. Size the design so that you expect at most about $n/4$ active
-factors {cite:p}`MarleyWoods2010`, and confirm the survivors with a follow-up
-factorial. At the command line, `discopt doe new supersaturated` creates the
+the rest. {cite:t}`MarleyWoods2010` found that this works while about $n/3$
+or fewer factors are active; the simulations in
+{doc}`notebooks/supersaturated-designs` suggest sizing the design for about
+$n/4$. Confirm the survivors with a follow-up factorial. At the command line, `discopt doe new supersaturated` creates the
 workbook and `discopt doe screen` analyses it, printing the follow-up
 factorial command for the factors it selects. In the browser app, choose
 *Supersaturated* under Screening; uploading the filled workbook runs the same

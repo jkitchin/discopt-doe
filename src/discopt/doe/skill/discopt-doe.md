@@ -395,15 +395,24 @@ res.effects                      # least-squares refit: effect, se, t, p, lasso_
 ```
 
 - `n_runs` must be even, at least 6, and at most the number of factors
-  (and `n` runs hold at most C(n, n/2)/2 factors: 10 in 6 runs, 35 in 8). With
+  (and `n` runs hold at most C(n, n/2)/2 distinct factors: 10 in 6 runs, 35
+  in 8). With
   fewer factors than runs, use `plackett_burman_design` instead.
-- Run counts of 6, 10 or 12 with up to `2n - 2` factors start from Lin's
-  half-Plackett-Burman construction and usually reach `efficiency == 1.0`
-  (the E(s²) lower bound). Report `efficiency` and `max_abs_s`; a
+- With exactly `2n - 2` factors and 6, 10, 12, 14, 16, 22 or 24 runs, Lin's
+  half-Hadamard construction gives `efficiency == 1.0`. Elsewhere, report
+  `efficiency` as "against a lower bound that is not always attainable": 1.0
+  proves optimality, but a lower value does not prove the design is poor
+  (8 factors in 8 runs cannot beat 0.75). Report `max_abs_s` too; a
   `max_abs_s` near `n_runs` means two factors are hard to tell apart.
 - Size the design so you expect **at most about `n_runs // 4` active
-  factors**. Power falls to about half at `n_runs // 3` (the default
-  `max_active`), so if more could matter, recommend more runs.
+  factors** (the package's own simulations; Marley & Woods 2010 put the limit
+  at `n_runs / 3`). In a 12-run, 22-factor simulation, about three in four
+  active factors were found at `n_runs // 3` (the default `max_active`) and
+  far fewer beyond, so if more could matter, recommend more runs.
+- Missed factors are not only small ones: correlated columns can hide a large
+  effect. Always recommend the confirmation experiment `screen` prints. With
+  one factor selected there is no factorial to run; it prints advice to
+  compare its two levels with replicates instead.
 - `prune=None` keeps every factor the Lasso + AICc chose: more power, but
   typically one or more inert factors per experiment. A lower `prune` (e.g.
   `0.05 / k`) gives fewer false positives and less power. `selection="bic"`

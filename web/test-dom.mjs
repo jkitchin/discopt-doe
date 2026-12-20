@@ -648,6 +648,31 @@ await scenario(
 );
 
 await scenario(
+  "one selected factor gets the CLI's advice, not a factorial it cannot build",
+  {
+    inspect_workbook: supersaturated([1, 2, 3, 4]),
+    run_screen: () => ({
+      ok: true,
+      screen: {
+        ...SCREEN.screen,
+        active: ["temp"],
+        dropped: [],
+        effects: [SCREEN.screen.effects[0]],
+        follow_up_command: null,
+        follow_up_note:
+          "Confirm temp by running several replicates at each of its two levels, with the " +
+          "other factors held fixed, and comparing the means.",
+      },
+      confirm: null,
+    }),
+  },
+  {
+    contains: ["Confirm before acting on it", "several replicates at each of its two levels"],
+    absent: ["Set up the confirmation factorial", "At the command line", "Build it in step 1"],
+  },
+);
+
+await scenario(
   "a screening failure is reported next to the campaign, not as a crash",
   {
     inspect_workbook: supersaturated([1, 2, 3, 4]),

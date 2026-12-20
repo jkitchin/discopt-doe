@@ -11,33 +11,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Supersaturated screening designs** (`discopt.doe.supersaturated`).
   `supersaturated_design(factors, n_runs)` builds a balanced two-level design with
   fewer runs than factors that minimizes E(s²) (Booth & Cox 1962). It starts from
-  Lin's (1993) half-fraction of a cyclic Plackett-Burman matrix where that fits, then
-  runs a balanced coordinate exchange with random restarts. Designs with fully
-  aliased columns are rejected. `supersaturated_metrics` reports E(s²),
-  `max |s_ij|` and the efficiency against the Nguyen / Tang & Wu lower bound.
+  Lin's (1993) half-fraction of a cyclic Plackett-Burman or Paley-I Hadamard
+  matrix where that fits, then runs the columnwise-pairwise exchange of Li & Wu
+  (1997) with random restarts, never accepting fully aliased columns. Runs must
+  be even and at least 6, and `n` runs take at most C(n, n/2)/2 factors (10 in
+  6 runs, 35 in 8), the number of distinct balanced columns.
+  `supersaturated_metrics` reports E(s²), `max |s_ij|` and the efficiency
+  against the Nguyen / Tang & Wu lower bound, rounded up to the values s_ij can
+  take (Bulutoglu & Cheng 2004); the bound is not always attainable.
 - **`lasso_screening`** analyses a supersaturated (or any two-level) design. It
-  fits the Lasso path, picks the active set by AICc (`selection="bic"` or
-  `"ebic"` also offered), prunes factors whose refit p-value exceeds `prune`
+  fits the Lasso path, scores every set of up to `max_active` factors among
+  those that enter the path by AICc (`selection="bic"` or `"ebic"` also
+  offered; `search="path"` scores only the path's own sets), prunes factors
+  whose refit p-value exceeds `prune`
   (default 0.01), and refits the survivors by least squares for unshrunken
   effects. The result carries the path, the criterion, the pruned factors and
-  `predict()`. No scikit-learn needed.
+  `predict()`. A noiseless response is handled (the smallest exact-fit set
+  wins). No scikit-learn needed.
 - **`supersaturated` workbook template and `discopt doe screen`.**
   `discopt doe new supersaturated --factor NAME:LOW:HIGH ...` (6-100 factors;
   `--runs N`, default the smallest even N with 2N-2 >= factors;
   `--center-points`, `--replicates`) creates the campaign and reports the
   design's E(s²) efficiency. The new `screen` verb runs `lasso_screening` on any
   two-level workbook (`--selection`, `--prune`/`--no-prune`, `--max-active`)
-  and prints a `discopt doe new factorial-2level ...` command for the
-  confirmation experiment. `status` points supersaturated campaigns to `screen`;
+  and prints a replicated `factorial-2level` (2-8 factors) or
+  `plackett-burman` (9-23) command for the confirmation experiment, or advice
+  when one factor is selected. `status` points supersaturated campaigns to `screen`;
   `anova`, `fit` and `extend` refuse them with a pointer to it.
 - **Supersaturated designs in the browser app.** *Supersaturated* is offered
   under Screening (6-100 factors, `runs`, centre points, replicates); the design
   summary shows its E(s²) efficiency. Uploading a filled supersaturated workbook
   runs the Lasso screening instead of a model fit and offers a button that sets
   up the replicated confirmation factorial on the selected factors.
-- Supersaturated designs need at least 6 runs, and no more factors than there
-  are distinct balanced columns in that many runs (C(n, n/2)/2: 10 in 6 runs,
-  35 in 8); smaller requests used to fail inside the search.
+- `discopt doe new` refuses repeated `--factor` names instead of keeping the
+  last one.
 - The browser app shows numeric two-level factor levels as `60`, not `60.0`,
   when it reads a workbook back.
 - `supersaturated_design` takes `center_points` and `replicates`, like the

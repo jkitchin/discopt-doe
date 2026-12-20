@@ -39,13 +39,14 @@ squares cannot fit every main effect. Two things make the approach work:
   each level).
 * **Analysis:** use a method that assumes sparsity. `lasso_screening` fits the
   Lasso {cite:p}`Tibshirani1996` along its path, picks the active set by AICc
-  {cite:p}`HurvichTsai1989`, and prunes factors whose refitted effect is not
-  clearly real.
+  {cite:p}`HurvichTsai1989` among the factors that enter it, and prunes
+  factors whose refitted effect is not clearly real.
 
 ## When to use this
 
 * You have **many more candidate factors than affordable runs** and expect at
-  most about $n/3$ of them to matter {cite:p}`MarleyWoods2010`.
+  only a few of them to matter: {cite:t}`MarleyWoods2010` put the limit at
+  about $n/3$, and the simulation in section 5 suggests planning for $n/4$.
 * Each factor has a sensible LOW and HIGH setting, numeric or categorical.
 * You can afford a **follow-up experiment** on the factors that survive. A
   supersaturated design narrows the list; it does not settle it.
@@ -208,8 +209,8 @@ md(
     """## 3. Why the usual contrasts mislead
 
 `effects_estimates` computes each factor's contrast as if the columns were
-orthogonal. Here every inert factor is correlated ($r = \\pm 1/3$) with each
-active one, so it picks up a share of their effects. Real and inert factors
+orthogonal. Here many inert factors are correlated ($r = \\pm 1/3$) with an
+active one, and each such factor picks up a share of its effect. Real and inert factors
 are no longer cleanly separated, and the standard errors have no residual
 degrees of freedom behind them."""
 )
@@ -233,16 +234,22 @@ $$\\frac{1}{2n}\\lVert y - \\beta_0 - X\\beta \\rVert^2 + \\alpha \\lVert \\beta
 for a decreasing sequence of penalties $\\alpha$. A large penalty sets every
 coefficient to zero; as it shrinks, factors enter one at a time. Then:
 
-1. At each penalty the active set is refitted by least squares and scored by
-   AICc. Sets larger than `max_active` (default $n/3 = 4$) are not
-   considered.
+1. Every set of up to `max_active` (default $n/3 = 4$) factors drawn from
+   those that enter the path is refitted by least squares and scored by
+   AICc; the best is kept. Scoring only the sets *on* the path would not be
+   enough: the columns are correlated, so an inert factor can enter ahead of
+   the real ones, and the true set may never appear on the path at a size
+   that can be scored, however large its effects. (`search="path"` does
+   that, for comparison.) A noiseless response, from a simulator for
+   instance, is handled too: the smallest set that fits exactly wins.
 2. The best set is **pruned**: while its least significant factor has a refit
    p-value above `prune` (default 0.01), that factor is dropped and the rest
    refitted. With few runs and many candidates, AICc alone tends to pick up an
    inert factor or two that happen to fit the noise.
 
 The reported `effect` comes from the refit, so it is not shrunk toward zero;
-`lasso_effect` is the shrunken value at the chosen penalty."""
+`lasso_effect` is the shrunken value at the first penalty on the path where
+every selected factor is in."""
 )
 
 code(
@@ -262,7 +269,9 @@ md(
 true $+12$, $+8$ and $-6$. The plot shows the whole path: each line is one
 factor's Lasso effect as the penalty is relaxed (right to left is decreasing
 $\\alpha$). Below it is the AICc of the refit at each penalty; the dashed line
-marks the choice."""
+marks the first penalty at which all three selected factors are in. `water`
+has only just entered there, so its Lasso effect is still near zero, while
+its refit effect is close to the truth."""
 )
 
 code(
@@ -349,13 +358,13 @@ for s in settings:
 md(
     """Three things to take from this:
 
-* With one or two active factors every one is found, and with three most
-  are. At $n/3$ (here 4) power falls to about half, and past that a 12-run
-  experiment cannot sort the real effects out from 22 candidates. Plan the
-  run count so that you expect at most about $n/4$ active factors.
-* AICc alone typically adds an inert factor or so to every experiment.
-  Pruning removes most of those. The price is some power once three or more
-  factors are active.
+* With one or two active factors every one is found, and with three nearly
+  all are. At $n/3$ (here 4) about three in four are found, and past that a
+  12-run experiment cannot sort the real effects out from 22 candidates.
+  Plan the run count so that you expect at most about $n/4$ active factors.
+* AICc alone typically adds one or two inert factors to every experiment.
+  Pruning removes half or more of those. The price is some power once four or
+  more factors are active.
 * If missing a factor would be costlier than carrying an extra one into the
   follow-up, use `prune=None`. For stricter control of false positives, lower
   `prune` (e.g. `0.05 / k`), at some cost in power.
@@ -446,15 +455,20 @@ md(
     """## Practical guidance
 
 * **Size the design for the sparsity you expect.** Plan on at most about
-  $n/3$ active factors. 12 runs handle up to 22 factors with a provably
-  E(s²)-optimal design; 6 and 10 runs handle 10 and 18 factors the same way.
-  Other sizes use the exchange search and report their efficiency.
+  $n/4$ active factors (section 5); {cite:t}`MarleyWoods2010` found $n/3$ to
+  be the limit. With $2n - 2$ factors, Lin's construction gives a provably
+  E(s²)-optimal design for 6, 10, 12, 14, 16, 22 or 24 runs (10, 18, 22, 26,
+  30, 42 or 46 factors). Other sizes use the exchange search and report their
+  efficiency against a lower bound that is not always attainable: below 1 the
+  design may still be optimal.
 * **Look at `max_abs_s`, not only the efficiency.** E(s²) controls the
   *average* correlation. A pair with $|s_{ij}|$ close to $n$ cannot be told
   apart, whatever the analysis.
-* **Effects must stand out from the noise.** With effects only one or two
-  noise SDs in size, expect missed factors. Replicating a few runs, or a
-  better measurement, helps more than a cleverer analysis.
+* **Missed factors are not only small ones.** With effects only one or two
+  noise SDs in size, expect misses; replicating a few runs, or a better
+  measurement, helps there. But correlated columns can also hide a large
+  effect behind an inert factor, which is one more reason to confirm the
+  result and to keep the number of active factors low.
 * **Other criteria.** `selection="bic"` or `"ebic"` (the extended BIC of
   {cite:t}`ChenChen2008`, which also charges for the number of candidate
   sets) replace AICc. With the default pruning the choice matters little.
@@ -468,12 +482,17 @@ md(
 
 * {cite:t}`BoothCox1962` introduced supersaturated designs and E(s²).
 * {cite:t}`Lin1993` gave the half-Plackett-Burman construction used here.
-* {cite:t}`Nguyen1996` and {cite:t}`TangWu1997` derived the E(s²) lower bound.
+* {cite:t}`LiWu1997` introduced the columnwise-pairwise exchange that
+  improves it.
+* {cite:t}`Nguyen1996` and {cite:t}`TangWu1997` derived the E(s²) lower bound;
+  {cite:t}`BulutogluCheng2004` sharpened it using the values $s_{ij}$ can take.
 * {cite:t}`Tibshirani1996` introduced the Lasso; {cite:t}`HurvichTsai1989`
   the AICc.
 * {cite:t}`ChenChen2008` extended the BIC to large model spaces.
 * {cite:t}`MarleyWoods2010` compare designs and analysis methods for
   supersaturated experiments, including the $n/3$ guideline.
+* Further reading: {cite:t}`WeeseSmuckerEdwards2015` choose supersaturated
+  designs for the power of the analysis rather than by E(s²).
 """
 )
 

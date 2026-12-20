@@ -655,7 +655,7 @@ async function generate() {
         : "") +
       (out.design_quality
         ? ` · E(s²) efficiency <strong>${num(out.design_quality.efficiency)}</strong>` +
-          ` (1 = best possible), largest column overlap |s| = ${out.design_quality.max_abs_s}`
+          ` (1 = provably optimal; the bound is not always attainable), largest column overlap |s| = ${out.design_quality.max_abs_s}`
         : "");
     table($("design-table"), ["run_id", ...factorNames], out.designs, num);
     // The equation the design is built to estimate — the same one the fit in
@@ -1386,12 +1386,12 @@ async function runScreen(out) {
 
   if (!screen.active.length) return;
   const confirmBox = note("Confirm before acting on it", [
-    "Screening narrows the list; a small experiment on just these factors tests it. A " +
-      "replicated two-level factorial estimates their effects and interactions cleanly.",
+    "Screening narrows the list; a small experiment on just these factors tests it.",
     confirm
-      ? "The button below sets step 1 up for it; generate, run, and drop that workbook here."
-      : `Build it in step 1 with ${screen.active.join(", ")}` +
-        (screen.active.length === 1 ? " (or simply compare its two levels)." : "."),
+      ? "A replicated two-level factorial estimates their effects and interactions " +
+        "cleanly. The button below sets step 1 up for it; generate, run, and drop that " +
+        "workbook here."
+      : screen.follow_up_note || `Build it in step 1 with ${screen.active.join(", ")}.`,
     ...(screen.follow_up_command ? [`At the command line: ${screen.follow_up_command}`] : []),
   ]);
   if (confirm) {

@@ -8,6 +8,8 @@ test.
 
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 
 import numpy as np
@@ -1102,7 +1104,31 @@ def test_supersaturated_cli_entry_points(tmp_path, capsys):
     _fill_response(out, "y", lambda r: 3 * r["F2"])
     args = parser.parse_args(["doe", "screen", str(out), "--selection", "ebic", "--json"])
     assert cli.run(args) == 0
-    assert '"active"' in capsys.readouterr().out
+    res = json.loads(capsys.readouterr().out)
+    # A noiseless response: the exact one-factor model is found, and with one
+    # factor there is no factorial to propose, only advice.
+    assert res["active"] == ["F2"]
+    assert res["follow_up_command"] is None
+    assert "replicates at each of its two levels" in res["follow_up_note"]
+    args = parser.parse_args(["doe", "screen", str(out)])
+    assert cli.run(args) == 0
+    text = capsys.readouterr().out
+    assert "F2" in text and "two levels" in text and "discopt doe new" not in text
+
+
+def test_new_rejects_repeated_factor_names(tmp_path, capsys):
+    import argparse
+
+    from discopt.doe import cli
+
+    parser = argparse.ArgumentParser()
+    cli.add_subparser(parser.add_subparsers())
+    factors = [a for i in [0, 1, 2, 3, 4, 4, 5] for a in ("--factor", f"F{i}:0:1")]
+    out = tmp_path / "dup.xlsx"
+    args = parser.parse_args(["doe", "new", "supersaturated", *factors, "-o", str(out)])
+    assert cli.run(args) != 0
+    assert "repeated: F4" in capsys.readouterr().err
+    assert not out.exists()
 
 
 def test_fractional_factorial_from_generators(tmp_path):
@@ -1430,3 +1456,49 @@ def test_scheffe_rejects_infeasible_component_bounds(tmp_path):
                 mixture_total=1.0,
             )
         )
+
+
+@pytest.mark.parametrize(
+    "m, template",
+    [(2, "factorial-2level"), (8, "factorial-2level"), (9, "plackett-burman"), (24, None)],
+)
+def test_screen_follow_up_fits_the_number_selected(tmp_path, monkeypatch, m, template):
+    import discopt.doe.supersaturated as ss
+
+    path, _ = _supersaturated_workbook(tmp_path, k=30)
+    _fill_response(path, "y", lambda r: 1.0)
+    names = [f"X{i}" for i in range(1, 29)][:m]
+    fake = ss.LassoScreeningResult(
+        factors=tuple(names),
+        alphas=np.array([1.0]),
+        path=np.zeros((1, m)),
+        criterion=np.zeros(1),
+        selection="aicc",
+        alpha=1.0,
+        active=tuple(names),
+        dropped=(),
+        effects=[
+            {
+                "factor": f,
+                "effect": 1.0,
+                "se": 0.1,
+                "t": 10.0,
+                "p": 0.001,
+                "df": 1,
+                "low": 0.0,
+                "high": 10.0,
+                "lasso_effect": 0.5,
+            }
+            for f in names
+        ],
+        intercept=0.0,
+        sigma=0.1,
+    )
+    monkeypatch.setattr(ss, "lasso_screening", lambda *a, **k: fake)
+    res = do_screen({"workbook": str(path)})
+    if template is None:
+        assert res["follow_up_command"] is None
+        assert "too many" in res["follow_up_note"]
+    else:
+        assert res["follow_up_command"].startswith(f"discopt doe new {template} ")
+        assert res["follow_up_command"].count("--factor ") == m

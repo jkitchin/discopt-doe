@@ -2871,6 +2871,14 @@ def _cmd_new(args) -> int:
     factor_arg = getattr(args, "factor", None)
     factor_pairs: dict[str, tuple[object, object]] | None = None
     if factor_arg:
+        names = [name for name, _, _ in factor_arg]
+        repeated = sorted({nm for nm in names if names.count(nm) > 1})
+        if repeated:
+            return _fail(
+                args,
+                f"--factor names must be unique; repeated: {', '.join(repeated)}",
+                workbook_path=str(output),
+            )
         factor_pairs = {name: (lo, hi) for name, lo, hi in factor_arg}
     params = NewParams(
         output=output,
@@ -2942,7 +2950,8 @@ def _print_new_human(out: dict[str, Any]) -> None:
         q = out["design_quality"]
         print(
             f"  design:        E(s^2) = {q['e_s2']:.4g} (lower bound {q['lower_bound']:.4g}, "
-            f"efficiency {q['efficiency']:.3f}), max |s_ij| = {q['max_abs_s']}"
+            f"efficiency {q['efficiency']:.3f}; 1 = provably optimal, the bound is not "
+            f"always attainable), max |s_ij| = {q['max_abs_s']}"
         )
     if out.get("target"):
         print(f"  target:        {_describe_target(out['target'])}")
@@ -4281,7 +4290,26 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
 
     effects = [{k: _num(v) for k, v in e.items()} for e in res.effects]
     follow_up = None
-    if res.active:
+    m = len(res.active)
+    if m == 1:
+        follow_up_note = (
+            f"Confirm {res.active[0]} by running several replicates at each of its two "
+            "levels, with the other factors held fixed, and comparing the means."
+        )
+    elif m > 23:
+        follow_up_note = (
+            f"{m} factors were selected, too many to confirm in one small design; "
+            "screen them again with more runs."
+        )
+    elif m:
+        follow_up_note = (
+            "Confirm them with a replicated "
+            + ("two-level factorial" if m <= 8 else "Plackett-Burman design")
+            + " on just these factors."
+        )
+    else:
+        follow_up_note = None
+    if 2 <= m <= 23:
 
         def _lvl(v: Any) -> str:
             return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
@@ -4293,8 +4321,9 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
         stem = Path(wb.path).with_suffix("")
         if response != "y":
             pairs += f" --response {shlex.quote(response)}"
+        follow_template = "factorial-2level" if m <= 8 else "plackett-burman"
         follow_up = (
-            f"discopt doe new factorial-2level {pairs} --replicates 2 "
+            f"discopt doe new {follow_template} {pairs} --replicates 2 "
             f"-o {shlex.quote(str(stem) + '-confirm.xlsx')}"
         )
 
@@ -4318,6 +4347,11 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
         "  effect = mean(HIGH) - mean(LOW) from a least-squares refit; p ignores the "
         "selection step, so read it as a ranking. Confirm before acting on it."
     )
+    if follow_up_note:
+        lines.append("")
+        lines.append(f"  {follow_up_note}")
+    if follow_up:
+        lines.append(f"    {follow_up}")
     if len(rows) < n_total:
         lines.append(f"  note: {n_total - len(rows)} run(s) still pending")
 
@@ -4336,6 +4370,7 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
         "intercept": res.intercept,
         "sigma": res.sigma,
         "follow_up_command": follow_up,
+        "follow_up_note": follow_up_note,
         "next_command": follow_up,
         "summary": "\n".join(lines),
     }
@@ -4361,10 +4396,6 @@ def _cmd_screen(args) -> int:
         print(f"  response:   {out['response']}")
         print()
         print(out["summary"])
-        if out["follow_up_command"]:
-            print()
-            print("  confirm the selected factors with a follow-up design:")
-            print(f"    {out['follow_up_command']}")
     return 0
 
 

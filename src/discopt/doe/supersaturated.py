@@ -14,24 +14,36 @@ columns are as close to orthogonal as possible on average.
 
 1. **Warm start (Lin 1993).** Take a Hadamard matrix of order ``2n``, keep
    the ``n`` rows where one "branching" column is +1, and drop that column.
-   The Hadamard matrix must be nonregular (here a cyclic Plackett-Burman
-   design of 12, 20 or 24 runs). This gives ``2n - 2`` balanced columns in
-   ``n`` runs. When ``k`` is at most that, the first ``k`` columns are the
-   starting design.
+   The Hadamard matrix must be nonregular: a cyclic Plackett-Burman design
+   of 12, 20 or 24 runs, or a Paley-I matrix of order ``2n`` (``2n - 1`` a
+   prime or 27), which covers about half the even ``n`` up to 100 (6, 10,
+   12, 14, 16, 22, 24, 30, 34, 36, ...) but not 8, 18 or 20. This gives
+   ``2n - 2`` balanced columns in ``n`` runs. When ``k`` is at most that, the
+   first ``k`` columns are the starting design.
    Otherwise the start is random and balanced.
-2. **Balanced coordinate exchange.** For each column in turn, try every swap
-   of a +1 entry with a -1 entry (which keeps the column balanced) and apply
-   the swap that lowers ``sum s_ij^2`` most. Change in ``s_cj`` from swapping
-   rows ``a`` (+1 -> -1) and ``b`` (-1 -> +1) of column ``c`` is
-   ``2 (x_bj - x_aj)``, so every swap is scored in one vectorized step.
-   Repeat until no swap helps; keep the best of several random restarts.
+2. **Balanced coordinate exchange**, the columnwise-pairwise moves of Li &
+   Wu (1997). For each column in turn, try every swap of a +1 entry with a -1
+   entry (which keeps the column balanced) and apply the swap that lowers
+   ``sum s_ij^2`` most, a fully aliased pair (``|s_ij| = n``) counting as
+   worse than any other. Change in ``s_cj`` from swapping rows ``a``
+   (+1 -> -1) and ``b`` (-1 -> +1) of column ``c`` is ``2 (x_bj - x_aj)``, so
+   every swap is scored in one vectorized step. Repeat until no swap helps;
+   keep the best of several random restarts. Near the ``C(n, n/2) / 2``
+   limit on distinct columns, where this can still leave an aliased pair, the
+   design is instead chosen column by column from all distinct balanced
+   columns.
 
-:func:`supersaturated_metrics` reports E(s^2), ``max |s_ij|``, and the
-lower bound for balanced designs (Nguyen 1996; Tang & Wu 1997),
+:func:`supersaturated_metrics` reports E(s^2), ``max |s_ij|``, and a lower
+bound for balanced designs: that of Nguyen (1996) and Tang & Wu (1997),
 
     E(s^2) >= n^2 (k - n + 1) / ((k - 1)(n - 1)),
 
-so ``efficiency = bound / E(s^2)`` (1.0 means provably E(s^2)-optimal).
+with ``sum s_ij^2`` rounded up to a value it can take (each ``s_ij`` is
+0 mod 4 when ``n`` is, and 2 mod 4 otherwise, so ``E(s^2) >= 4`` when ``n``
+is 2 mod 4; Bulutoglu & Cheng 2004). ``efficiency = bound / E(s^2)``: 1.0
+proves the design E(s^2)-optimal, but the bound is not always attainable, so
+a value below 1 does not prove a better design exists (for 8 factors in 8
+runs the best possible is 0.75).
 
 Analysis: least squares cannot fit all ``k`` main effects from ``n < k + 1``
 runs. :func:`lasso_screening` fits the Lasso (Tibshirani 1996) along its
@@ -40,13 +52,16 @@ regularization path, picks the active set that minimizes AICc (Hurvich & Tsai
 factors, prunes it by backward elimination, and refits the survivors by least
 squares to report unshrunken effects. Marley & Woods (2010) found that
 screening of this kind works only while about ``n / 3`` or fewer factors are
-active. Confirm the factors that look active with a small follow-up design.
+active; our own simulations (the *Supersaturated Designs* notebook) suggest
+sizing the design for about ``n / 4``. Confirm the factors that look active
+with a small follow-up design.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import comb, lgamma
+from itertools import combinations
+from math import ceil, comb, lgamma
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -55,6 +70,7 @@ from scipy import stats
 from discopt.doe.screening import FactorialDesign
 from discopt.doe.screening_designs import (
     _PB_GENERATORS,
+    _is_prime,
     _pb_matrix,
     _two_level_factors,
     _two_level_from_matrix,
@@ -73,9 +89,12 @@ class SupersaturatedMetrics:
     max_abs_s : int
         Largest ``|s_ij|``; ``n_runs`` means two columns are fully aliased.
     lower_bound : float
-        E(s^2) lower bound for balanced designs with this ``n`` and ``k``.
+        E(s^2) lower bound for balanced designs with this ``n`` and ``k``
+        (Nguyen / Tang & Wu, rounded up to a value ``sum s^2`` can take). Not
+        always attainable.
     efficiency : float
-        ``lower_bound / e_s2`` (1.0 if ``e_s2`` is 0).
+        ``lower_bound / e_s2`` (1.0 if ``e_s2`` is 0). 1.0 proves optimality;
+        below 1 the design may still be optimal.
     balanced : bool
         Whether every column has equal numbers of +1 and -1.
     """
@@ -183,6 +202,11 @@ def supersaturated_matrix(
         if best_key is None or key < best_key:
             best, best_key = X, key
     assert best is not None
+    if best_key is not None and best_key[0] and distinct <= _MAX_CANDIDATE_COLUMNS:
+        best = _column_exchange(n, k, rng, max_sweeps)
+        S = best.T @ best
+        np.fill_diagonal(S, 0)
+        best_key = (int(np.abs(S).max()) == n, 0.0, 0)
     if best_key is not None and best_key[0]:
         raise ValueError(
             f"could not avoid fully aliased columns with {k} factors in {n} runs; "
@@ -214,7 +238,7 @@ def supersaturated_metrics(design: Any) -> SupersaturatedMetrics:
     iu = np.triu_indices(k, 1)
     s = S[iu]
     e_s2 = float((s**2).mean())
-    bound = n**2 * (k - n + 1) / ((k - 1) * (n - 1)) if k >= n else 0.0
+    bound = _e_s2_lower_bound(n, k)
     return SupersaturatedMetrics(
         n_runs=n,
         n_factors=k,
@@ -244,16 +268,20 @@ class LassoScreeningResult:
     path : ndarray, shape (len(alphas), len(factors))
         Lasso effects (shrunken) at each penalty.
     criterion : ndarray
-        AICc, BIC or EBIC of the least-squares refit at each penalty; ``nan``
-        where the active set was too large to score.
+        AICc, BIC or EBIC of the least-squares refit of the active set at each
+        penalty; ``nan`` where the set was too large to score. The subset
+        search may choose a set that is not on the path, so its score can be
+        lower than every entry here.
     selection : str
         ``"aicc"``, ``"bic"``, ``"ebic"``, or ``"fixed"`` (a user-given ``alpha``).
     alpha : float
-        The chosen penalty.
+        The penalty at which ``lasso_effect`` is read: the first on the path
+        whose active set holds every selected factor, else the best-scoring
+        one on the path.
     active : tuple of str
         Factors kept, largest refit effect first.
     dropped : tuple of str
-        Factors the Lasso chose at ``alpha`` that pruning then removed.
+        Factors selected in step 2 that pruning then removed.
     effects : list of dict
         Least-squares refit on ``active``: ``factor``, ``effect``, ``se``,
         ``t``, ``p``, ``df``, ``low``, ``high``, ``lasso_effect``. The ``p``
@@ -296,6 +324,7 @@ def lasso_screening(
     max_active: int | None = None,
     alpha: float | None = None,
     n_alphas: int = 100,
+    search: str = "subsets",
 ) -> LassoScreeningResult:
     """Pick the active factors of a supersaturated design with the Lasso.
 
@@ -304,17 +333,28 @@ def lasso_screening(
     1. Fit the Lasso path, minimizing
        ``(1/2n)||y - b0 - X b||^2 + alpha ||b||_1`` on the coded factors for
        log-spaced penalties ``alpha``.
-    2. At each penalty, refit the active set by least squares and score it
-       with ``selection``. Sets larger than ``max_active`` are not scored. Keep
-       the best-scoring set.
+    2. Score candidate sets of at most ``max_active`` factors with
+       ``selection``, each refit by least squares, and keep the best. With
+       ``search="subsets"`` (the default) the candidates are every such subset
+       of the factors that enter the path before it holds ``2 * max_active``
+       (at most 20 000 sets; the earliest entrants are kept if there are more).
+       With ``search="path"`` they are only the active sets along the path.
     3. With ``prune``, drop the factor with the largest refit p-value while it
        exceeds ``prune``, refitting each time (backward elimination).
 
-    In simulations of 12- and 20-run designs with effects of 2-7 noise SDs,
-    the AICc step alone found nearly every active factor but added about one
-    to three inert ones per experiment. Pruning at the default 0.01 cut those
-    two- to five-fold; the cost was some power once three or more factors
-    were active. A stricter level such as
+    The subset search matters because the columns of a supersaturated design
+    are correlated, so the Lasso path is not sign-consistent: an inert factor
+    correlated with several active ones can enter first, and the true set may
+    never appear on the path at a size that can be scored. Then the path alone
+    misses real factors however large their effects. In simulations of a
+    12-run, 20-factor design with three active factors, path-only selection
+    found 80-89% of them whether the effects were 2 or 10 noise SDs; the
+    subset search found 93-97%, for about 0.01 false positives per inert
+    factor (0.002-0.007 for the path alone).
+
+    The AICc step alone adds inert factors: about one to three per experiment
+    in simulations of 12- and 20-run designs. Pruning at the default 0.01 cuts
+    those several-fold. A stricter level such as
     ``0.05 / k`` (Bonferroni) leaves almost no false positives, but once a real
     factor is missed its effect inflates the residual and real factors start
     to be pruned too. Pass ``prune=None`` when missing a factor is costlier
@@ -348,6 +388,11 @@ def lasso_screening(
     n_alphas : int, default 100
         Penalties on the path, log-spaced down to 1e-3 of the smallest penalty
         that zeroes every effect.
+    search : {"subsets", "path"}, default "subsets"
+        Which candidate sets step 2 scores (see above).
+
+    A noiseless response (a deterministic simulator) is handled: a set that
+    fits exactly scores best, and the smallest such set is chosen.
 
     Returns
     -------
@@ -366,18 +411,27 @@ def lasso_screening(
         raise ValueError(f"selection must be 'aicc', 'bic' or 'ebic', got {selection!r}")
     if prune is not None and not 0 < prune < 1:
         raise ValueError(f"prune must be in (0, 1) or None, got {prune}")
+    if search not in ("subsets", "path"):
+        raise ValueError(f"search must be 'subsets' or 'path', got {search!r}")
     if factors is None:
         skip = {response, "replicate", "run_order", "is_center", "block"}
         factors = [k for k in rows[0] if k not in skip]
     factors = tuple(factors)
     lv = _resolve_levels(rows, factors, levels)
     X = _coded_matrix(rows, factors, lv)
-    y = np.array([float(r[response]) for r in rows])  # type: ignore[arg-type]
+    y = np.array([_response_value(r, response, i) for i, r in enumerate(rows)])
     n, k = X.shape
     if max_active is None:
         max_active = max(1, n // 3)
     if max_active < 1:
         raise ValueError(f"max_active must be >= 1, got {max_active}")
+    if alpha is None and n < max_active + 4:
+        # AICc needs n - p - 2 >= 1 with p = max_active + 1 (intercept).
+        raise ValueError(
+            f"need at least {max_active + 4} runs with a response to screen up to "
+            f"{max_active} active factor(s), got {n}"
+            + ("" if max_active == 1 else "; fill in more runs or lower max_active")
+        )
 
     Xc = X - X.mean(axis=0)
     yc = y - y.mean()
@@ -400,12 +454,26 @@ def lasso_screening(
             crit[i] = _information_criterion(X[:, idx], y, selection, k)
     if alpha is not None:
         best, sel = 0, "fixed"
+        chosen = np.flatnonzero(coefs[0])
+        if len(chosen) > n - 2:
+            raise ValueError(
+                f"alpha={alpha} keeps {len(chosen)} factors, more than the {n - 2} that "
+                f"{n} runs can estimate with a residual; use a larger alpha"
+            )
     elif np.all(np.isnan(crit)):
         raise ValueError("no active set on the path is small enough to score")
     else:
         best, sel = int(np.nanargmin(crit)), selection
+        chosen = np.flatnonzero(coefs[best])
+        if search == "subsets":
+            chosen = _best_subset(X, y, coefs, max_active, selection, k, chosen, crit[best])
+            # Report the Lasso effects at the first penalty whose active set
+            # holds the chosen factors, if there is one.
+            for i, b in enumerate(coefs):
+                if np.all(b[chosen] != 0):
+                    best = i
+                    break
 
-    chosen = np.flatnonzero(coefs[best])
     idx = _prune(X, y, chosen, prune) if prune is not None else chosen
     effects, intercept, sigma = _refit(X, y, idx)
     for e, j in zip(effects, idx):
@@ -429,6 +497,74 @@ def lasso_screening(
 
 # --------------------------------------------------------------------------
 # internals
+
+
+def _e_s2_lower_bound(n: int, k: int) -> float:
+    """Lower bound on E(s^2) for ``k`` balanced columns in ``n`` runs.
+
+    Starts from the Nguyen (1996) / Tang & Wu (1997) bound, from
+    ``tr((X X')^2) >= (nk)^2 / (n - 1)``, and rounds the total ``sum s_ij^2`` up
+    to a value it can take: for balanced columns every ``s_ij`` is 0 mod 4 when
+    ``n`` is 0 mod 4 (so each ``s^2`` is a multiple of 16), and 2 mod 4 when
+    ``n`` is 2 mod 4 (so each ``s^2`` is 4 mod 32, and ``E(s^2) >= 4``). This
+    is the integrality argument of Bulutoglu & Cheng (2004) in its simplest
+    form; their sharper bounds are not used, so the bound is not always
+    attainable.
+    """
+    if k < 2:
+        return 0.0
+    pairs = k * (k - 1) // 2
+    total = pairs * max(0.0, n**2 * (k - n + 1) / ((k - 1) * (n - 1)))
+    eps = 1e-9 * max(total, 1.0)
+    if n % 4 == 0:
+        total = 16 * ceil(total / 16 - eps)
+    elif n % 4 == 2:
+        total = 4 * pairs + 32 * max(0, ceil((total - 4 * pairs) / 32 - eps))
+    return float(total) / pairs
+
+
+def _response_value(row: Mapping[str, object], response: str, i: int) -> float:
+    v = row.get(response)
+    try:
+        y = float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        y = float("nan")
+    if not np.isfinite(y):
+        raise ValueError(
+            f"run {i + 1} has no numeric {response!r} ({v!r}); screen only the completed runs"
+        )
+    return y
+
+
+def _best_subset(
+    X: np.ndarray,
+    y: np.ndarray,
+    coefs: np.ndarray,
+    max_active: int,
+    selection: str,
+    k: int,
+    chosen: np.ndarray,
+    score: float,
+) -> np.ndarray:
+    """Best-scoring set of at most ``max_active`` factors among the path's entrants."""
+    entrants: list[int] = []
+    for b in coefs:
+        for j in np.flatnonzero(b):
+            if j not in entrants:
+                entrants.append(int(j))
+    pool: list[int] = []
+    for j in entrants:  # earliest entrants first, within the budget
+        if sum(comb(len(pool) + 1, m) for m in range(1, max_active + 1)) > _MAX_SUBSETS:
+            break
+        pool.append(j)
+    best, best_score = np.sort(chosen), score
+    for m in range(1, min(max_active, len(pool)) + 1):
+        for subset in combinations(sorted(pool), m):
+            idx = np.array(subset)
+            sc = _information_criterion(X[:, idx], y, selection, k)
+            if sc < best_score - 1e-9 * abs(best_score):
+                best, best_score = idx, sc
+    return best
 
 
 def _resolve_levels(
@@ -520,6 +656,11 @@ def _lasso_path(
     return out
 
 
+_MAX_CANDIDATE_COLUMNS = 30_000  # enumerate distinct balanced columns up to this many
+_EXACT_FIT = 1e-12  # RSS below this fraction of the total SS counts as an exact fit
+_MAX_SUBSETS = 20_000  # most candidate sets the subset search scores
+
+
 def _information_criterion(Xa: np.ndarray, y: np.ndarray, kind: str, k: int) -> float:
     n = len(y)
     m = Xa.shape[1]
@@ -529,8 +670,10 @@ def _information_criterion(Xa: np.ndarray, y: np.ndarray, kind: str, k: int) -> 
     A = np.column_stack([np.ones(n), Xa])
     resid = y - A @ np.linalg.lstsq(A, y, rcond=None)[0]
     rss = float(resid @ resid)
-    if rss <= 1e-12 * max(float(((y - y.mean()) ** 2).sum()), 1e-300):
-        return np.nan  # an exact fit says nothing about which set is right
+    # Floor the RSS so that an exact (noiseless) fit scores as very good but
+    # finite: among exact fits the penalty then prefers the smallest set.
+    sst = float(((y - y.mean()) ** 2).sum())
+    rss = max(rss, _EXACT_FIT * sst, 1e-300)
     fit = n * np.log(rss / n)
     if kind == "aicc":
         return fit + n * (n + p) / (n - p - 2)
@@ -569,20 +712,107 @@ def _refit(
     for m in range(len(idx)):
         eff = 2.0 * float(coef[m + 1])
         se = 2.0 * float(np.sqrt(cov[m + 1, m + 1])) if cov is not None else float("nan")
-        t = eff / se if se and np.isfinite(se) and se > 0 else float("nan")
+        if cov is not None and se == 0:  # exact fit
+            t = float("inf") if eff else float("nan")
+        else:
+            t = eff / se if np.isfinite(se) and se > 0 else float("nan")
         p = float(2 * stats.t.sf(abs(t), df)) if np.isfinite(t) else float("nan")
         effects.append({"effect": eff, "se": se, "t": t, "p": p, "df": df})
     return effects, float(coef[0]), sigma
 
 
 def _lin_half_fraction(n: int) -> np.ndarray | None:
-    """Lin (1993): rows of a nonregular 2n-run Plackett-Burman design where
-    column 0 is +1. Sylvester (power-of-two) matrices are not used: half of a
-    regular fraction has fully aliased column pairs."""
-    if 2 * n not in _PB_GENERATORS:
-        return None
-    H = _pb_matrix(2 * n)
+    """Lin (1993): the rows of a nonregular 2n-run Hadamard design where one
+    column is +1, without that column. Uses the cyclic Plackett-Burman
+    generators (12, 20, 24 runs), else a Paley-I Hadamard matrix of order
+    q + 1 = 2n (q = 2n - 1 a prime or 27; q is 3 mod 4 for every even n).
+    Sylvester (power-of-two) matrices are not used: half of a regular
+    fraction has fully aliased column pairs."""
+    if 2 * n in _PB_GENERATORS:
+        H = _pb_matrix(2 * n)
+    else:
+        H = _paley_design(2 * n - 1)
+        if H is None:
+            return None
     return H[H[:, 0] == 1][:, 1:].astype(int)
+
+
+def _paley_design(q: int) -> np.ndarray | None:
+    """``(q+1) x q`` balanced orthogonal two-level design from the Paley-I
+    Hadamard matrix of order ``q + 1`` (Jacobsthal matrix of GF(q))."""
+    if q % 4 != 3:
+        return None
+    if _is_prime(q):
+
+        def diff_is_square(a: int, b: int) -> int:
+            d = (a - b) % q
+            return 0 if d == 0 else (1 if d in squares else -1)
+
+        squares = {(i * i) % q for i in range(1, q)}
+    elif q == 27:
+        # GF(27) = GF(3)[x] / (x^3 + 2x + 1); element e <-> base-3 digits of e.
+        def to_poly(e: int) -> tuple[int, int, int]:
+            return (e % 3, e // 3 % 3, e // 9)
+
+        def mul(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, int, int]:
+            c = [0] * 5
+            for i, ai in enumerate(a):
+                for j, bj in enumerate(b):
+                    c[i + j] += ai * bj
+            for d in (4, 3):  # x^3 = x + 2 (mod 3)
+                c[d - 2] += c[d]
+                c[d - 3] += 2 * c[d]
+                c[d] = 0
+            return (c[0] % 3, c[1] % 3, c[2] % 3)
+
+        sq27 = {mul(to_poly(e), to_poly(e)) for e in range(1, 27)}
+
+        def diff_is_square(a: int, b: int) -> int:
+            pa, pb = to_poly(a), to_poly(b)
+            d = tuple((x - y) % 3 for x, y in zip(pa, pb))
+            return 0 if d == (0, 0, 0) else (1 if d in sq27 else -1)
+
+    else:
+        return None
+    Q = np.array([[diff_is_square(a, b) for b in range(q)] for a in range(q)])
+    N = q + 1
+    H = np.eye(N, dtype=int)
+    H[0, 1:] += 1
+    H[1:, 0] -= 1
+    H[1:, 1:] += Q
+    H[1:] *= -1  # make column 0 all +1
+    return H[:, 1:]
+
+
+def _column_exchange(n: int, k: int, rng: np.random.Generator, max_sweeps: int) -> np.ndarray:
+    """Choose ``k`` distinct balanced columns minimizing sum s^2 by swapping
+    one chosen column for an unused one at a time. Distinct columns (``x`` and
+    ``-x`` counted once) are never fully aliased, so this works up to the
+    C(n, n/2)/2 limit, where the coordinate exchange can get stuck."""
+    cand = []
+    for ones in combinations(range(1, n), n // 2 - 1):  # row 0 is always +1
+        c = -np.ones(n, dtype=int)
+        c[0] = 1
+        c[list(ones)] = 1
+        cand.append(c)
+    C = np.array(cand).T  # n x M
+    M = C.shape[1]
+    chosen = list(rng.choice(M, size=k, replace=False))
+    for _ in range(max_sweeps):
+        improved = False
+        for pos in range(k):
+            others = chosen[:pos] + chosen[pos + 1 :]
+            S = C.T @ C[:, others]  # M x (k-1)
+            score = (S**2).sum(axis=1).astype(float)
+            score[chosen] = np.inf  # already used (the current one included)
+            u = int(np.argmin(score))
+            current = float((S[chosen[pos]] ** 2).sum())
+            if score[u] < current:
+                chosen[pos] = u
+                improved = True
+        if not improved:
+            break
+    return C[:, chosen]
 
 
 def _random_balanced(n: int, k: int, rng: np.random.Generator) -> np.ndarray:
@@ -591,9 +821,16 @@ def _random_balanced(n: int, k: int, rng: np.random.Generator) -> np.ndarray:
 
 
 def _exchange(X: np.ndarray, max_sweeps: int) -> np.ndarray:
-    """Balanced coordinate exchange minimizing sum_{i<j} s_ij^2."""
+    """Balanced coordinate exchange (the columnwise-pairwise moves of Li & Wu
+    1997) minimizing sum_{i<j} s_ij^2, with a fully aliased pair (|s| = n)
+    costing more than any number of unaliased ones."""
     X = X.astype(int).copy()
     n, k = X.shape
+    big = n * n * k  # > the largest possible sum of s^2 over one column's pairs
+
+    def cost(v: np.ndarray) -> np.ndarray:
+        return (v**2).sum(axis=-1) + big * (np.abs(v) == n).sum(axis=-1)
+
     for _ in range(max_sweeps):
         improved = False
         for c in range(k):
@@ -604,7 +841,7 @@ def _exchange(X: np.ndarray, max_sweeps: int) -> np.ndarray:
             minus = np.flatnonzero(X[:, c] == -1)
             # new s for swap (a in plus, b in minus): s + 2 (D[b] - D[a])
             new = s[None, None, :] + 2 * (D[minus][None, :, :] - D[plus][:, None, :])
-            gain = (s**2).sum() - (new**2).sum(axis=2)
+            gain = cost(s) - cost(new)
             a, b = np.unravel_index(np.argmax(gain), gain.shape)
             if gain[a, b] > 0:
                 X[plus[a], c], X[minus[b], c] = -1, 1
