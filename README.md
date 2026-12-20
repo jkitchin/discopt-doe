@@ -259,7 +259,7 @@ tg = taguchi_design({"temp": [150, 170, 190], "speed": [1, 2, 3]},      # inner 
 # Run tg.rows and record the response "y" in each row. Here it is simulated:
 rows = [{**r, "y": 20 * r["speed"] * (1.05 if r["humidity"] == "humid" else 0.95)}
         for r in tg.rows]
-res = taguchi_analysis(rows, "y", factors=tg.control_factors, kind="nominal")
+res = taguchi_analysis(rows, "y", kind="nominal", design=tg)
 print(res.summary())                                   # S/N tables, ranks, best levels
 ```
 

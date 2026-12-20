@@ -351,7 +351,7 @@ def generalized_subset_indices(n_levels: Sequence[int], reduction: int) -> list[
     Parameters
     ----------
     n_levels : sequence of int
-        Number of levels of each factor (each >= 2).
+        Number of levels of each factor (each >= 2); at least two factors.
     reduction : int
         Reduction factor, >= 2. Larger values give smaller subsets.
 
@@ -368,8 +368,11 @@ def generalized_subset_indices(n_levels: Sequence[int], reduction: int) -> list[
         levels"), or the inputs are invalid.
     """
     n_levels = [int(n) for n in n_levels]
-    if not n_levels:
-        raise ValueError("at least one factor required")
+    if len(n_levels) < 2:
+        raise ValueError(
+            "a generalized subset design needs at least 2 factors (with one factor each "
+            f"subset is just a subset of its levels), got {len(n_levels)}"
+        )
     if any(n < 2 for n in n_levels):
         raise ValueError(f"every factor needs at least 2 levels, got {n_levels}")
     if isinstance(reduction, bool) or int(reduction) != reduction or reduction < 2:
@@ -411,7 +414,8 @@ def generalized_subset_design(
 
     Every level of every factor is kept when each factor has at least
     ``reduction`` levels. Otherwise a subset can drop levels, and a
-    ``UserWarning`` names them.
+    ``UserWarning`` names them (checked over all the requested subsets
+    together). A selection of fewer than two runs raises.
 
     A GSD is not orthogonal in general, and which effects it can separate
     depends on the levels and the reduction. Check what a model needs with
@@ -450,10 +454,14 @@ def generalized_subset_design(
     >>> len(d)  # half of the 24-run full factorial
     12
     """
-    if not levels:
-        raise ValueError("at least one factor required")
-    if replicates < 1:
-        raise ValueError(f"replicates must be >= 1, got {replicates}")
+    if len(levels) < 2:
+        raise ValueError(f"a generalized subset design needs at least 2 factors, got {len(levels)}")
+    if (
+        isinstance(replicates, bool)
+        or not isinstance(replicates, (int, np.integer))
+        or replicates < 1
+    ):
+        raise ValueError(f"replicates must be an integer >= 1, got {replicates!r}")
     names = tuple(levels.keys())
     reserved = sorted({"replicate", "run_order", "block"} & set(names))
     if reserved:
@@ -478,21 +486,26 @@ def generalized_subset_design(
     if len(set(chosen)) != len(chosen):
         raise ValueError(f"subsets must be distinct, got {list(chosen)}")
     chosen = tuple(int(s) for s in chosen)
-    for s in chosen:
-        dropped = {
-            n: [lv[i][j] for j in range(len(lv[i])) if j not in set(all_subsets[s][:, i].tolist())]
-            for i, n in enumerate(names)
-        }
-        dropped = {n: d for n, d in dropped.items() if d}
-        if dropped:
-            warnings.warn(
-                f"generalized subset {s} (reduction {reduction}) leaves out levels {dropped}: "
-                "those main effects cannot be estimated from this subset alone. Every level "
-                "is kept when each factor has at least `reduction` levels; use a smaller "
-                "reduction or run more subsets.",
-                UserWarning,
-                stacklevel=2,
-            )
+    picked = np.vstack([all_subsets[s] for s in chosen])
+    if len(picked) < 2:
+        raise ValueError(
+            f"subset(s) {list(chosen)} of reduction {reduction} hold only {len(picked)} run; "
+            "use a smaller reduction or more subsets"
+        )
+    dropped = {
+        n: [lv[i][j] for j in range(len(lv[i])) if j not in set(picked[:, i].tolist())]
+        for i, n in enumerate(names)
+    }
+    dropped = {n: d for n, d in dropped.items() if d}
+    if dropped:
+        warnings.warn(
+            f"generalized subset(s) {list(chosen)} (reduction {reduction}) leave out levels "
+            f"{dropped}: those main effects cannot be estimated from these runs alone. Every "
+            "level is kept when each factor has at least `reduction` levels; use a smaller "
+            "reduction or add subsets.",
+            UserWarning,
+            stacklevel=2,
+        )
     multi = len(chosen) > 1
     rows: list[dict[str, object]] = []
     for block_idx, s in enumerate(chosen):

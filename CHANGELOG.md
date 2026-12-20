@@ -41,11 +41,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any array.
 - **Taguchi robust design.** The new `taguchi_design(control, noise)` builds the
   crossed inner x outer product array, reproducibly for a given `seed`.
-  `signal_to_noise` computes the larger-,
-  smaller- and nominal-the-best S/N ratios. `taguchi_analysis` gives the S/N and
-  mean response tables, deltas, ranks, best levels and additive predictions.
+  `signal_to_noise` computes the larger-, smaller- and nominal-the-best S/N
+  ratios. `taguchi_analysis` gives the S/N and mean response tables, deltas,
+  ranks, best levels and additive predictions. Given `design=`, it rejects
+  noise factors passed as control factors and names missing control settings.
+  It raises when every setting has one response, and warns on missing or short
+  settings.
+- When no array matches the factor levels exactly, `orthogonal_array_design`
+  falls back to Taguchi's *dummy levels* (two 2-level and three 3-level factors
+  go in L18) and *column merging* (one 4-level and four 2-level factors go in
+  L8). The fallback picks the array with the fewest dummy-level factors, then
+  the fewest runs, and `OrthogonalArrayDesign.assignment` records the technique
+  each factor needed.
 - New notebook *Mixed-Level Fractions, Orthogonal Arrays and Taguchi Designs*,
   and a matching section in *Choosing a design*.
+
+### Changed
+- `anova_report` no longer warns "unbalanced" when the level counts are unequal
+  but every pair of factors has proportional frequencies, as in an orthogonal
+  array with dummy levels. The main-effect sums of squares are then exact and do
+  not depend on factor order. The new `AnovaTable.proportional` field flags this
+  case, and `summary()` drops the factor-order note for it.
 
 ### Fixed
 - A code fence in the README's CLI section was closed on the same line as the

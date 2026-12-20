@@ -40,6 +40,7 @@ import functools
 import itertools
 import math
 import random
+import warnings
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence, cast
 
@@ -227,12 +228,19 @@ class OrthogonalArrayDesign(GeneralFactorialDesign):
         factor's level, ``replicate`` and ``run_order``.
     array : str
         Name of the array used.
-    columns : tuple of int
-        The **1-based** column (Taguchi numbering) each factor sits in.
+    columns : tuple
+        The **1-based** column (Taguchi numbering) each factor sits in, or a
+        tuple of three columns ``(a, b, a x b)`` for a four-level factor
+        merged from a two-level array.
+    assignment : tuple of str
+        How each factor was placed: ``"column"`` (a column with exactly its
+        number of levels), ``"dummy"`` (a column with more levels than the
+        factor, some factor levels repeated) or ``"merged"``.
     """
 
     array: str
-    columns: tuple[int, ...]
+    columns: tuple[int | tuple[int, int, int], ...]
+    assignment: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -281,19 +289,46 @@ def orthogonal_array_design(
     Parameters
     ----------
     levels : mapping name -> sequence of levels
-        The levels of each factor, numeric or categorical. A factor with
-        ``s`` levels needs an ``s``-level column.
+        The levels of each factor, numeric or categorical.
     array : str, optional
         Taguchi name of the array (see :func:`orthogonal_array_catalog`).
-        Defaults to the smallest catalogued array with enough columns of each
-        level count.
-    columns : mapping name -> int, or sequence of int, optional
-        The **1-based** column of each factor, as numbered in Taguchi's
-        tables. By default the basic (independent) columns are filled first
-        and then the highest-order interaction columns, which for two-level
-        arrays gives the classical high-resolution assignment for a few
-        factors (three factors in L8 make a full factorial, four a resolution
-        IV half fraction).
+        Defaults to the smallest catalogued array in which every factor has a
+        column with exactly its number of levels. If no array fits that way,
+        the two classical Taguchi techniques below are used, choosing the
+        array that needs the fewest dummy-level factors, then the fewest runs
+        (two 2-level and three 3-level factors go in L18, one 4-level and
+        four 2-level factors in L8).
+    columns : mapping name -> column, or sequence of columns, optional
+        Needs ``array``. The **1-based** column of each factor, as numbered in
+        Taguchi's tables, or a tuple ``(a, b, c)`` of three columns of a
+        two-level array to merge into a four-level factor. By default the
+        basic (independent) columns are filled first and then the
+        highest-order interaction columns, which for two-level arrays gives
+        the classical high-resolution assignment for a few factors (three
+        factors in L8 make a full factorial, four a resolution IV half
+        fraction).
+
+    Notes
+    -----
+    Two classical techniques fit factors whose level counts no array matches
+    exactly (Phadke 1989):
+
+    * **Dummy levels.** An ``s``-level factor goes on a column with ``t > s``
+      levels, and column level ``j`` becomes factor level ``j mod s``: the
+      first levels are run more often. List first the level you want the most
+      precision on (often the current setting). Each pair of columns then has
+      *proportional* rather than equal frequencies, which still keeps the
+      main effects orthogonal; :func:`is_orthogonal_array` is ``False`` on
+      such a design, as the level counts are unequal.
+    * **Column merging.** Three columns ``a, b`` and their interaction column
+      ``a x b`` of a two-level array carry one four-level factor,
+      level ``2 a + b``. All three columns are used up. This is how L8 holds a
+      4-level factor and four 2-level ones.
+
+    :attr:`OrthogonalArrayDesign.assignment` records which technique, if
+    any, each factor needed. Combinations needing a 6-level factor, for
+    example, have no good orthogonal array here; use
+    :func:`~discopt.doe.generalized_subset_design` instead.
     replicates : int, default 1
         Number of replications of the whole array.
     seed : int, optional
@@ -316,18 +351,21 @@ def _build_oa_design(
     randomize: bool,
 ) -> OrthogonalArrayDesign:
     names, lv = _validate_levels(levels)
-    if replicates < 1:
-        raise ValueError(f"replicates must be >= 1, got {replicates}")
+    replicates = _check_replicates(replicates)
     sizes = [len(v) for v in lv]
-    info = _info(array) if array is not None else _smallest_array(sizes)
+    if array is not None:
+        info = _info(array)
+        slots = _assign_columns(names, sizes, info, columns)
+    elif columns is not None:
+        raise ValueError("columns= needs array= (column numbers refer to a specific array)")
+    else:
+        info, slots = _smallest_array(sizes)
     A = orthogonal_array(info.name)
-    cols0 = _assign_columns(names, sizes, info, columns)
+    idx = np.column_stack([_slot_levels(A, slot, s) for slot, s in zip(slots, sizes)])
     rows: list[dict[str, object]] = []
     for r in range(replicates):
-        for code in A:
-            row: dict[str, object] = {
-                n: lv[i][int(code[c])] for i, (n, c) in enumerate(zip(names, cols0))
-            }
+        for code in idx:
+            row: dict[str, object] = {n: lv[i][int(code[i])] for i, n in enumerate(names)}
             row["replicate"] = r
             rows.append(row)
     if randomize:
@@ -340,7 +378,14 @@ def _build_oa_design(
         levels=tuple(lv),
         rows=rows,
         array=info.name,
-        columns=tuple(c + 1 for c in cols0),
+        columns=tuple(
+            c[0] + 1 if len(c) == 1 else cast(tuple[int, int, int], tuple(j + 1 for j in c))
+            for c in slots
+        ),
+        assignment=tuple(
+            "merged" if len(c) > 1 else ("column" if info.levels[c[0]] == s else "dummy")
+            for c, s in zip(slots, sizes)
+        ),
     )
 
 
@@ -391,8 +436,7 @@ def taguchi_design(
     -------
     TaguchiDesign
     """
-    if replicates < 1:
-        raise ValueError(f"replicates must be >= 1, got {replicates}")
+    replicates = _check_replicates(replicates)
     if outer is not None and not noise:
         raise ValueError("outer array given but no noise factors")
     if outer_columns is not None and not noise:
@@ -447,7 +491,8 @@ def signal_to_noise(y: Sequence[float] | np.ndarray, kind: str) -> float:
         conditions and/or replicates).
     kind : {"larger", "smaller", "nominal", "nominal_variance"}
         * ``"larger"`` (larger-the-better): :math:`-10\\log_{10}\\overline{1/y^2}`.
-          Responses must be non-zero.
+          Defined for positive responses only; zero or negative values raise
+          (shift or transform the response first).
         * ``"smaller"`` (smaller-the-better): :math:`-10\\log_{10}\\overline{y^2}`.
         * ``"nominal"`` (nominal-the-best, Taguchi's type I):
           :math:`10\\log_{10}(\\bar y^2/s^2)`, with :math:`s^2` the sample
@@ -471,8 +516,11 @@ def signal_to_noise(y: Sequence[float] | np.ndarray, kind: str) -> float:
         msd = float(np.mean(arr**2))
         return math.inf if msd == 0 else -10.0 * math.log10(msd)
     if kind == "larger":
-        if np.any(arr == 0):
-            raise ValueError("larger-the-better S/N needs non-zero responses")
+        if np.any(arr <= 0):
+            raise ValueError(
+                "larger-the-better S/N is defined for positive responses only; got "
+                f"{arr[arr <= 0].tolist()}. Shift or transform the response first."
+            )
         return -10.0 * math.log10(float(np.mean(1.0 / arr**2)))
     if arr.size < 2:
         raise ValueError(f"{kind!r} S/N needs at least 2 responses per control setting")
@@ -538,7 +586,12 @@ class TaguchiAnalysis:
         return self._predict(self.level_sn, self.grand_sn, settings)
 
     def predict_mean(self, settings: Mapping[str, object] | None = None) -> float:
-        """Additive prediction of the mean response at ``settings``."""
+        """Additive prediction of the mean response at ``settings``.
+
+        Levels are matched exactly, or by numeric value when given as strings
+        (``"150"`` matches ``150``), as happens when they are read back from a
+        spreadsheet.
+        """
         return self._predict(self.level_mean, self.grand_mean, settings)
 
     def _predict(
@@ -551,11 +604,20 @@ class TaguchiAnalysis:
         missing = [f for f in self.factors if f not in settings]
         if missing:
             raise ValueError(f"settings missing factor(s) {missing}")
+        unknown = [f for f in settings if f not in self.factors]
+        if unknown:
+            raise ValueError(
+                f"settings name factor(s) {unknown} that are not control factors "
+                f"{list(self.factors)}"
+            )
         total = grand
         for f in self.factors:
-            lvl = settings[f]
-            if lvl not in table[f]:
-                raise ValueError(f"factor {f!r}: level {lvl!r} was not in the design")
+            lvl = _match_level(table[f], settings[f])
+            if lvl is _NO_MATCH:
+                raise ValueError(
+                    f"factor {f!r}: level {settings[f]!r} was not in the design "
+                    f"(levels: {list(table[f])})"
+                )
             total += table[f][lvl] - grand
         return total
 
@@ -605,9 +667,10 @@ def taguchi_analysis(
     rows: Sequence[Mapping[str, object]],
     response: str,
     *,
-    factors: Sequence[str],
     kind: str,
+    factors: Sequence[str] | None = None,
     levels: Mapping[str, Sequence[object]] | None = None,
+    design: TaguchiDesign | None = None,
 ) -> TaguchiAnalysis:
     """Signal-to-noise analysis of a Taguchi (or any replicated) design.
 
@@ -622,17 +685,37 @@ def taguchi_analysis(
         Completed runs, e.g. ``TaguchiDesign.rows`` with the response filled in.
     response : str
         Response column.
-    factors : sequence of str
-        Control factors to group by (``TaguchiDesign.control_factors``).
-        Noise factors must *not* be included: they are what the S/N averages
-        over.
     kind : {"larger", "smaller", "nominal", "nominal_variance"}
         S/N type; see :func:`signal_to_noise`.
+    factors : sequence of str, optional
+        Control factors to group by (``TaguchiDesign.control_factors``).
+        Noise factors must *not* be included: they are what the S/N averages
+        over. Defaults to ``design.control_factors``; required without
+        ``design``.
     levels : mapping name -> sequence of levels, optional
         The order in which to list each factor's levels in the response
-        tables (pass the ``control`` mapping given to :func:`taguchi_design`).
-        By default numeric levels are sorted and other levels keep the order
-        they first appear in ``rows``.
+        tables. Defaults to the design's level order when ``design`` is
+        given; otherwise numeric levels are sorted and other levels keep the
+        order they first appear in ``rows``.
+    design : TaguchiDesign, optional
+        The design the rows came from. Recommended: it supplies ``factors``
+        and ``levels``, rejects noise factors passed as control factors, and
+        names exactly which control settings have no responses.
+
+    Raises
+    ------
+    ValueError
+        If every control setting has a single response (usually a sign that
+        noise factors were included in ``factors``), or ``factors`` includes a
+        noise factor of ``design``.
+
+    Warns
+    -----
+    UserWarning
+        If control settings are missing (a failed run), which makes the level
+        averages unbalanced and partly confounded with other factors, or if
+        settings have different numbers of responses, so their S/N ratios
+        differ in precision.
 
     Returns
     -------
@@ -640,9 +723,22 @@ def taguchi_analysis(
     """
     if kind not in _SN_KINDS:
         raise ValueError(f"kind must be one of {_SN_KINDS}, got {kind!r}")
+    if factors is None:
+        if design is None:
+            raise ValueError("pass factors= (the control factors) or design=")
+        factors = design.control_factors
     factors = tuple(factors)
     if not factors:
         raise ValueError("at least one control factor required")
+    if design is not None:
+        noisy = [f for f in factors if f in design.noise_factors]
+        if noisy:
+            raise ValueError(
+                f"{noisy} are noise factors of the design; the S/N averages over them. "
+                f"Use factors={list(design.control_factors)}"
+            )
+        if levels is None:
+            levels = dict(zip(design.factors, design.levels))
     groups: dict[tuple[object, ...], list[float]] = {}
     for r in rows:
         missing = [f for f in factors if f not in r]
@@ -658,6 +754,13 @@ def taguchi_analysis(
         groups.setdefault(tuple(r[f] for f in factors), []).append(y)
     if len(groups) < 2:
         raise ValueError("need responses for at least 2 control settings")
+    if all(len(ys) == 1 for ys in groups.values()):
+        raise ValueError(
+            "every control setting has a single response, so no S/N ratio measures any "
+            "spread. Check that factors= lists only the control factors (noise factors "
+            "are what the S/N averages over), or add replicates."
+        )
+    _warn_unbalanced(groups, factors, design)
 
     runs: list[dict[str, object]] = []
     for key, ys in groups.items():
@@ -725,6 +828,73 @@ def taguchi_analysis(
 # --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------
+
+
+_NO_MATCH = object()
+
+
+def _match_level(table: Mapping[object, float], lvl: object) -> object:
+    """``lvl`` itself if a level of ``table``, else a numeric match of a string."""
+    try:
+        if lvl in table:
+            return lvl
+    except TypeError:  # unhashable
+        return _NO_MATCH
+    if isinstance(lvl, str):
+        try:
+            x = float(lvl)
+        except ValueError:
+            return _NO_MATCH
+        hits = [k for k in table if _is_number(k) and float(cast(float, k)) == x]
+        if len(hits) == 1:
+            return hits[0]
+    return _NO_MATCH
+
+
+def _warn_unbalanced(
+    groups: Mapping[tuple[object, ...], list[float]],
+    factors: tuple[str, ...],
+    design: TaguchiDesign | None,
+) -> None:
+    keys = list(groups)
+    missing: list[dict[str, object]] = []
+    unbalanced = False
+    if design is not None:
+        expected = {tuple(r[f] for f in factors) for r in design.inner.rows}
+        missing = [dict(zip(factors, k)) for k in sorted(expected - set(keys), key=repr)]
+    else:
+        # A complete orthogonal array (dummy levels included) has proportional
+        # frequencies for every pair of factors: n_ij * N == n_i * n_j.
+        N = len(keys)
+        for a, b in itertools.combinations(range(len(factors)), 2):
+            na: dict[object, int] = {}
+            nb: dict[object, int] = {}
+            nab: dict[tuple[object, object], int] = {}
+            for k in keys:
+                na[k[a]] = na.get(k[a], 0) + 1
+                nb[k[b]] = nb.get(k[b], 0) + 1
+                nab[(k[a], k[b])] = nab.get((k[a], k[b]), 0) + 1
+            if any(nab.get((u, v), 0) * N != na[u] * nb[v] for u in na for v in nb):
+                unbalanced = True
+                break
+    if missing or unbalanced:
+        warnings.warn(
+            "control settings are missing (failed or unrecorded runs), so the level "
+            "averages are unbalanced and partly confounded with other factors"
+            + (f": {missing}" if design is not None else "; pass design= to name them"),
+            UserWarning,
+            stacklevel=3,
+        )
+    counts = {k: len(v) for k, v in groups.items()}
+    if len(set(counts.values())) > 1:
+        full = max(counts.values())
+        short = [{**dict(zip(factors, k)), "n": n} for k, n in counts.items() if n < full]
+        warnings.warn(
+            f"control settings have unequal numbers of responses (most have {full}); "
+            f"their S/N ratios differ in precision. Short settings: {short}",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _is_number(v: object) -> bool:
@@ -835,21 +1005,108 @@ def _validate_levels(
     return names, lv
 
 
-def _fits(sizes: Sequence[int], info: OrthogonalArrayInfo) -> bool:
-    need: dict[int, int] = {}
-    for s in sizes:
-        need[s] = need.get(s, 0) + 1
-    return all(info.levels.count(s) >= c for s, c in need.items())
+_Slot = tuple[int, ...]  # 0-based columns: one column, or (a, b, a x b) merged
 
 
-def _smallest_array(sizes: Sequence[int]) -> OrthogonalArrayInfo:
-    for info in orthogonal_array_catalog():
-        if _fits(sizes, info):
-            return info
+def _is_two_level_rh(info: OrthogonalArrayInfo) -> bool:
+    return info.generators is not None and set(info.levels) == {2}
+
+
+def _interaction_col(i: int, j: int) -> int:
+    """0-based column of the a x b interaction in a two-level Rao-Hamming array.
+
+    Two-level columns are in Yates order: column ``c`` (0-based) is the
+    contrast whose bit pattern is ``c + 1``, so the product of two columns is
+    the XOR of their patterns.
+    """
+    return ((i + 1) ^ (j + 1)) - 1
+
+
+def _slot_levels(A: np.ndarray, slot: _Slot, s: int) -> np.ndarray:
+    """Factor level index (0..s-1) of every run for one assignment slot."""
+    if len(slot) == 3:
+        return 2 * A[:, slot[0]] + A[:, slot[1]]
+    return A[:, slot[0]] % s
+
+
+def _plan(
+    sizes: Sequence[int], info: OrthogonalArrayInfo, *, exact_only: bool
+) -> list[_Slot] | None:
+    """Automatic column assignment, or ``None`` if the factors do not fit.
+
+    Exact-level columns are used first (merges first, which need the basic
+    columns of a two-level array); then dummy-level columns, the fewest
+    surplus levels first.
+    """
+    order = _default_order(info)
+    free = list(order)
+    slots: list[_Slot | None] = [None] * len(sizes)
+    k = len(sizes)
+    # Merged four-level factors (two-level arrays only).
+    if not exact_only and _is_two_level_rh(info):
+        basics = [j for j in order if info.generators is not None and len(info.generators[j]) == 1]
+        for f in range(k):
+            if sizes[f] != 4:
+                continue
+            pair = next(
+                (
+                    (a, b)
+                    for a, b in itertools.combinations(basics, 2)
+                    if a in free and b in free and _interaction_col(a, b) in free
+                ),
+                None,
+            )
+            if pair is None:
+                return None
+            a, b = pair
+            for j in (a, b, _interaction_col(a, b)):
+                free.remove(j)
+            slots[f] = (a, b, _interaction_col(a, b))
+    # Exact columns.
+    for f in range(k):
+        if slots[f] is not None:
+            continue
+        j = next((j for j in free if info.levels[j] == sizes[f]), None)
+        if j is not None:
+            free.remove(j)
+            slots[f] = (j,)
+    if exact_only:
+        return None if any(sl is None for sl in slots) else cast(list[_Slot], slots)
+    # Dummy-level columns, largest factors first so they get the scarce columns.
+    for f in sorted((f for f in range(k) if slots[f] is None), key=lambda f: -sizes[f]):
+        cands = [j for j in free if info.levels[j] > sizes[f]]
+        if not cands:
+            return None
+        j = min(cands, key=lambda j: (info.levels[j], free.index(j)))
+        free.remove(j)
+        slots[f] = (j,)
+    return cast(list[_Slot], slots)
+
+
+def _smallest_array(sizes: Sequence[int]) -> tuple[OrthogonalArrayInfo, list[_Slot]]:
+    catalog = orthogonal_array_catalog()
+    for info in catalog:  # smallest exact fit
+        plan = _plan(sizes, info, exact_only=True)
+        if plan is not None:
+            return info, plan
+    # Otherwise: fewest dummy-level factors (each is unequally replicated),
+    # then fewest runs. Merged columns cost nothing.
+    best: tuple[tuple[int, int], OrthogonalArrayInfo, list[_Slot]] | None = None
+    for info in catalog:
+        plan = _plan(sizes, info, exact_only=False)
+        if plan is None:
+            continue
+        n_dummy = sum(len(sl) == 1 and info.levels[sl[0]] != s for sl, s in zip(plan, sizes))
+        key = (n_dummy, info.runs)
+        if best is None or key < best[0]:
+            best = (key, info, plan)
+    if best is not None:
+        return best[1], best[2]
     counts = ", ".join(f"{sizes.count(s)} factor(s) at {s} levels" for s in sorted(set(sizes)))
     raise ValueError(
-        f"no catalogued orthogonal array holds {counts}; catalogued: "
-        + ", ".join(str(i) for i in orthogonal_array_catalog())
+        f"no catalogued orthogonal array holds {counts}, even with dummy levels or merged "
+        "columns. Use generalized_subset_design for an arbitrary mixed-level fraction. "
+        "Catalogued: " + ", ".join(str(i) for i in catalog)
     )
 
 
@@ -873,22 +1130,17 @@ def _assign_columns(
     names: tuple[str, ...],
     sizes: Sequence[int],
     info: OrthogonalArrayInfo,
-    columns: Mapping[str, int] | Sequence[int] | None,
-) -> list[int]:
+    columns: Mapping[str, object] | Sequence[object] | None,
+) -> list[_Slot]:
     k = len(info.levels)
     if columns is None:
-        if not _fits(sizes, info):
+        plan = _plan(sizes, info, exact_only=True) or _plan(sizes, info, exact_only=False)
+        if plan is None:
             raise ValueError(
-                f"{info} cannot hold factors with levels {list(sizes)}: "
-                "not enough columns with those numbers of levels"
+                f"{info} cannot hold factors with levels {list(sizes)}, even with dummy levels "
+                "or merged columns"
             )
-        free = _default_order(info)
-        out: list[int] = []
-        for s in sizes:
-            j = next(j for j in free if info.levels[j] == s)
-            free.remove(j)
-            out.append(j)
-        return out
+        return plan
     if isinstance(columns, Mapping):
         unknown = set(columns) - set(names)
         if unknown:
@@ -896,24 +1148,55 @@ def _assign_columns(
         missing = [n for n in names if n not in columns]
         if missing:
             raise ValueError(f"columns is missing factor(s) {missing}")
-        one_based = [columns[n] for n in names]
+        given = [columns[n] for n in names]
     else:
-        one_based = list(columns)
-        if len(one_based) != len(names):
-            raise ValueError(f"need {len(names)} columns, got {len(one_based)}")
-    out = []
-    for n, s, c in zip(names, sizes, one_based):
-        if isinstance(c, bool) or int(c) != c or not 1 <= c <= k:
+        given = list(columns)
+        if len(given) != len(names):
+            raise ValueError(f"need {len(names)} columns, got {len(given)}")
+
+    def col(n: str, c: object) -> int:
+        if isinstance(c, bool) or not isinstance(c, (int, np.integer)) or not 1 <= c <= k:
             raise ValueError(f"factor {n!r}: column must be in 1..{k} (1-based), got {c!r}")
-        if info.levels[int(c) - 1] != s:
+        return int(c) - 1
+
+    out: list[_Slot] = []
+    for n, s, c in zip(names, sizes, given):
+        if isinstance(c, (tuple, list)):
+            if len(c) != 3 or not _is_two_level_rh(info):
+                raise ValueError(
+                    f"factor {n!r}: a merged column is three columns (a, b, a x b) of a "
+                    f"two-level array, got {c!r} for {info.name}"
+                )
+            a, b, ab = (col(n, x) for x in c)
+            if len({a, b, ab}) != 3 or _interaction_col(a, b) != ab:
+                raise ValueError(
+                    f"factor {n!r}: columns {tuple(c)} are not (a, b, a x b) in {info.name}"
+                )
+            if s != 4:
+                raise ValueError(f"factor {n!r}: merged columns hold 4 levels, factor has {s}")
+            out.append((a, b, ab))
+            continue
+        j = col(n, c)
+        if info.levels[j] < s:
             raise ValueError(
                 f"factor {n!r} has {s} levels but column {c} of {info.name} has "
-                f"{info.levels[int(c) - 1]}"
+                f"only {info.levels[j]}"
             )
-        out.append(int(c) - 1)
-    if len(set(out)) != len(out):
-        raise ValueError(f"each factor needs its own column, got {one_based}")
+        out.append((j,))
+    used = [j for slot in out for j in slot]
+    if len(set(used)) != len(used):
+        raise ValueError(f"each factor needs its own column(s), got {given}")
     return out
+
+
+def _check_replicates(replicates: object) -> int:
+    if (
+        isinstance(replicates, bool)
+        or not isinstance(replicates, (int, np.integer))
+        or replicates < 1
+    ):
+        raise ValueError(f"replicates must be an integer >= 1, got {replicates!r}")
+    return int(replicates)
 
 
 def _randomize(rows: list[dict[str, object]], seed: int | None) -> None:

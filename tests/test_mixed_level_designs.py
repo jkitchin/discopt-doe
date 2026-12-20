@@ -106,8 +106,10 @@ def test_gsd_index_errors():
         generalized_subset_indices([3, 3], True)
     with pytest.raises(ValueError, match="at least 2 levels"):
         generalized_subset_indices([3, 1], 2)
-    with pytest.raises(ValueError, match="at least one"):
+    with pytest.raises(ValueError, match="at least 2 factors"):
         generalized_subset_indices([], 2)
+    with pytest.raises(ValueError, match="at least 2 factors"):
+        generalized_subset_indices([4], 2)
 
 
 def test_gsd_design_maps_levels_and_randomizes():
@@ -153,7 +155,13 @@ def test_gsd_design_errors():
     with pytest.raises(ValueError, match="replicates"):
         generalized_subset_design(lv, 2, replicates=0)
     with pytest.raises(ValueError, match="distinct"):
-        generalized_subset_design({"A": [1, 1]}, 2)
+        generalized_subset_design({"A": [1, 1], "B": [1, 2]}, 2)
+    with pytest.raises(ValueError, match="at least 2 factors"):
+        generalized_subset_design({"A": [1, 2, 3, 4]}, 2)
+    with pytest.raises(ValueError, match="integer"):
+        generalized_subset_design(lv, 2, replicates=2.5)
+    with pytest.raises(ValueError, match="hold only 1 run"):
+        generalized_subset_design({"a": [0, 1], "b": [0, 1]}, 3, subset=1)
 
 
 # --------------------------------------------------------------------------
@@ -271,9 +279,13 @@ def test_orthogonal_array_design_levels_columns_and_replicates():
 def test_orthogonal_array_design_errors():
     two = {f: (0, 1) for f in "ABC"}
     with pytest.raises(ValueError, match="cannot hold"):
-        orthogonal_array_design(two, array="L9")
-    with pytest.raises(ValueError, match="has 3"):
-        orthogonal_array_design({"A": (0, 1), "B": (0, 1, 2)}, array="L18", columns=[2, 3])
+        orthogonal_array_design({f: (0, 1, 2) for f in "ABCDE"}, array="L9")
+    with pytest.raises(ValueError, match="only 2"):
+        orthogonal_array_design({"A": (0, 1, 2), "B": (0, 1)}, array="L18", columns=[1, 2])
+    with pytest.raises(ValueError, match="needs array"):
+        orthogonal_array_design(two, columns=[1, 2, 3])
+    with pytest.raises(ValueError, match="only 2"):
+        orthogonal_array_design({"A": (0, 1, 2), "B": (0, 1, 2)}, array="L18", columns=[1, 3])
     with pytest.raises(ValueError, match="cannot hold"):
         orthogonal_array_design({f: (0, 1) for f in "ABCD"}, array="L4")
     with pytest.raises(ValueError, match="1-based"):
@@ -287,7 +299,7 @@ def test_orthogonal_array_design_errors():
     with pytest.raises(ValueError, match="unknown factor"):
         orthogonal_array_design(two, array="L8", columns={"A": 1, "B": 2, "C": 3, "Z": 4})
     with pytest.raises(ValueError, match="no catalogued"):
-        orthogonal_array_design({f"x{i}": range(6) for i in range(2)})
+        orthogonal_array_design({f"x{i}": range(6) for i in range(9)})
     with pytest.raises(ValueError, match="replicates"):
         orthogonal_array_design(two, replicates=0)
 
@@ -329,8 +341,12 @@ def test_signal_to_noise_formulas():
     assert signal_to_noise([0.0, 0.0], "smaller") == math.inf
     with pytest.raises(ValueError, match="kind"):
         signal_to_noise(y, "biggest")
-    with pytest.raises(ValueError, match="non-zero"):
+    with pytest.raises(ValueError, match="positive"):
         signal_to_noise([0.0, 1.0], "larger")
+    with pytest.raises(ValueError, match="positive"):
+        signal_to_noise([-5.0, -6.0, -7.0], "larger")
+    with pytest.raises(ValueError, match="positive"):
+        signal_to_noise([-5.0, 6.0], "larger")
     with pytest.raises(ValueError, match="at least 2"):
         signal_to_noise([1.0], "nominal")
     with pytest.raises(ValueError, match="non-zero mean"):
@@ -437,7 +453,7 @@ def test_taguchi_analysis_larger_the_better_with_replicates():
 
 
 def test_taguchi_analysis_errors():
-    rows = [{"A": 1, "y": 1.0}, {"A": 2, "y": 2.0}]
+    rows = [{"A": 1, "y": 1.0}, {"A": 1, "y": 1.5}, {"A": 2, "y": 2.0}, {"A": 2, "y": 2.5}]
     with pytest.raises(ValueError, match="kind"):
         taguchi_analysis(rows, "y", factors=["A"], kind="best")
     with pytest.raises(ValueError, match="at least one control"):
@@ -448,6 +464,10 @@ def test_taguchi_analysis_errors():
         taguchi_analysis(rows[:1], "y", factors=["A"], kind="larger")
     with pytest.raises(ValueError, match="not numeric"):
         taguchi_analysis([{"A": 1, "y": "x"}], "y", factors=["A"], kind="larger")
+    with pytest.raises(ValueError, match="single response"):
+        taguchi_analysis(rows[::2], "y", factors=["A"], kind="larger")
+    with pytest.raises(ValueError, match="factors= .*or design="):
+        taguchi_analysis(rows, "y", kind="larger")
     with pytest.raises(ValueError, match="infinite"):
         taguchi_analysis(
             [{"A": 1, "y": 1.0}, {"A": 1, "y": 1.0}, {"A": 2, "y": 1.0}, {"A": 2, "y": 2.0}],
@@ -460,6 +480,11 @@ def test_taguchi_analysis_errors():
         res.predict_sn({})
     with pytest.raises(ValueError, match="not in the design"):
         res.predict_sn({"A": 7})
+    with pytest.raises(ValueError, match="not control factors"):
+        res.predict_sn({"A": 1, "noise": "x"})
+    assert res.predict_sn({"A": "2"}) == res.predict_sn({"A": 2})  # spreadsheet strings
+    with pytest.raises(ValueError, match="not in the design"):
+        res.predict_sn({"A": "two"})
 
 
 # --------------------------------------------------------------------------
@@ -501,10 +526,17 @@ def test_reserved_factor_names_are_rejected():
 
 
 def test_gsd_warns_when_a_subset_drops_levels():
-    # Subset 1 of [2, 2] / 3 is the single run (0, 1).
-    with pytest.warns(UserWarning, match="leaves out levels"):
-        d = generalized_subset_design({"a": [1, 2], "b": [1, 2]}, 3, subset=1)
-    assert len(d) == 1
+    # [2, 3] / 3: subset 1 is (0,1), (1,2) -- level 0 of "b" missing.
+    assert _as_set(generalized_subset_indices([2, 3], 3)[1]) == {(0, 1), (1, 2)}
+    with pytest.warns(UserWarning, match="leave out levels"):
+        d = generalized_subset_design({"a": [1, 2], "b": [1, 2, 3]}, 3, subset=1)
+    assert len(d) == 2
+    # Coverage is checked over all requested subsets together.
+    import warnings as _w
+
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        generalized_subset_design({"a": [1, 2], "b": [1, 2, 3]}, 3, subset=[0, 1, 2])
     # Every factor has >= reduction levels: no warning, every level present.
     import warnings
 
@@ -520,3 +552,153 @@ def test_gsd_keeps_every_level_when_levels_at_least_reduction(reduction):
         for s in generalized_subset_indices(lv, reduction):
             for j, n in enumerate(lv):
                 assert set(s[:, j].tolist()) == set(range(n))
+
+
+# --------------------------------------------------------------------------
+# Second review (PR #71): dummy levels, merged columns, analysis guards
+# --------------------------------------------------------------------------
+
+
+def _proportional(rows, factors):
+    """Every pair of factors has proportional frequencies n_ij N = n_i n_j."""
+    N = len(rows)
+    for a, b in itertools.combinations(factors, 2):
+        na = {u: sum(r[a] == u for r in rows) for u in {r[a] for r in rows}}
+        nb = {v: sum(r[b] == v for r in rows) for v in {r[b] for r in rows}}
+        for u in na:
+            for v in nb:
+                nuv = sum(r[a] == u and r[b] == v for r in rows)
+                if nuv * N != na[u] * nb[v]:
+                    return False
+    return True
+
+
+def test_dummy_levels_two_squared_three_cubed_fits_l18():
+    levels = {"a": ["x", "y"], "b": [1, 2], "c": [1, 2, 3], "d": [1, 2, 3], "e": [1, 2, 3]}
+    d = orthogonal_array_design(levels, seed=0)
+    assert d.array == "L18"
+    assert d.assignment.count("dummy") == 1 and d.assignment.count("column") == 4
+    dummy = d.factors[d.assignment.index("dummy")]
+    counts = [sum(r[dummy] == v for r in d.rows) for v in levels[dummy]]
+    assert counts == [12, 6]  # the first level is the duplicated one
+    assert _proportional(d.rows, d.factors)
+    # Main effects stay orthogonal: an additive response leaves no residual.
+    eff = {"a": {"x": 0, "y": 2}, "b": {1: -1, 2: 1}, "c": {1: 0, 2: 1, 3: 3}}
+    rows = [{**r, "y": sum(e[r[f]] for f, e in eff.items())} for r in d.rows]
+    import warnings as _w
+
+    with _w.catch_warnings():
+        _w.simplefilter("error")  # proportional frequencies: no imbalance warning
+        table = anova_report(rows, "y", factors=list(levels))
+    assert not table.balanced and table.proportional
+    assert "unbalanced" not in table.summary()
+    # Order-independent: reversing the factors gives the same SS.
+    rev = anova_report(rows, "y", factors=list(levels)[::-1])
+    assert {e.source: e.ss for e in rev.rows} == pytest.approx({e.source: e.ss for e in table.rows})
+    ss = {e.source: e.ss for e in table.rows}
+    assert ss["d"] == pytest.approx(0, abs=1e-9) and ss["e"] == pytest.approx(0, abs=1e-9)
+    assert ss["Residual"] == pytest.approx(0, abs=1e-9)
+
+
+def test_exact_fit_is_preferred_over_dummy():
+    # [2, 3, 3, 3] fits L18 exactly; L9 with a dummy column would be smaller,
+    # but an exact array keeps every level equally replicated.
+    d = orthogonal_array_design({"a": [0, 1], **{f"x{i}": [0, 1, 2] for i in range(3)}})
+    assert d.array == "L18" and set(d.assignment) == {"column"}
+
+
+def test_merged_four_level_column_in_l8():
+    levels = {"cat": ["A", "B", "C", "D"], "p": [0, 1], "q": [0, 1], "r": [0, 1], "s": [0, 1]}
+    d = orthogonal_array_design(levels, seed=1)
+    assert d.array == "L8"
+    assert d.columns[0] == (1, 2, 3) and d.assignment[0] == "merged"
+    assert [sum(r["cat"] == c for r in d.rows) for c in "ABCD"] == [2, 2, 2, 2]
+    import numpy as _np
+
+    codes = _np.array(
+        [[levels[f].index(r[f]) for f in levels] for r in d.rows]
+    )  # all five columns strength 2
+    assert is_orthogonal_array(codes)
+    explicit = orthogonal_array_design(
+        levels, array="L8", columns={"cat": (1, 2, 3), "p": 4, "q": 5, "r": 6, "s": 7}
+    )
+    assert explicit.columns == ((1, 2, 3), 4, 5, 6, 7)
+    with pytest.raises(ValueError, match="not \\(a, b, a x b\\)"):
+        orthogonal_array_design(levels, array="L8", columns=[(1, 2, 4), 3, 5, 6, 7])
+    with pytest.raises(ValueError, match="hold 4 levels"):
+        orthogonal_array_design({"a": [1, 2, 3], "b": [0, 1]}, array="L8", columns=[(1, 2, 3), 4])
+    with pytest.raises(ValueError, match="two-level array"):
+        orthogonal_array_design({"a": [1, 2, 3, 4]}, array="L16b", columns=[(1, 2, 3)])
+
+
+def test_six_level_factor_points_to_gsd():
+    d = orthogonal_array_design({"a": list(range(6)), "b": [0, 1]})
+    assert d.array == "L49" and d.assignment[0] == "dummy"  # dummy on a 7-level column
+    with pytest.raises(ValueError, match="generalized_subset_design"):
+        orthogonal_array_design({f"x{i}": list(range(6)) for i in range(9)})
+
+
+def test_replicates_must_be_integer():
+    with pytest.raises(ValueError, match="integer"):
+        orthogonal_array_design({"a": [0, 1], "b": [0, 1]}, replicates=2.5)
+    with pytest.raises(ValueError, match="integer"):
+        taguchi_design({"a": [0, 1], "b": [0, 1]}, replicates=2.5)
+
+
+def _crossed(seed=0):
+    tg = taguchi_design(
+        {"temp": [150, 170, 190], "speed": [1, 2, 3]},
+        {"hum": ["dry", "wet"], "lot": ["a", "b"]},
+        seed=seed,
+    )
+    rows = [
+        {**r, "y": 10 + r["speed"] + (1.0 if r["hum"] == "wet" else -1.0) * r["temp"] / 150}
+        for r in tg.rows
+    ]
+    return tg, rows
+
+
+def test_noise_factors_passed_as_control_factors_are_caught():
+    tg, rows = _crossed()
+    # Without the design the analysis cannot know which are noise factors,
+    # but every setting has a single response, which is caught.
+    with pytest.raises(ValueError, match="single response"):
+        taguchi_analysis(rows, "y", factors=tg.factors, kind="larger")
+    # With the design, a partial mistake is caught too.
+    with pytest.raises(ValueError, match="noise factors"):
+        taguchi_analysis(rows, "y", factors=["temp", "hum"], kind="larger", design=tg)
+    res = taguchi_analysis(rows, "y", kind="larger", design=tg)
+    assert res.factors == tg.control_factors
+    assert list(res.level_sn["temp"]) == [150, 170, 190]
+
+
+def test_missing_and_short_settings_warn():
+    tg, rows = _crossed()
+    import warnings as _w
+
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        taguchi_analysis(rows, "y", kind="larger", design=tg)  # complete: silent
+    failed = {"temp": 170, "speed": 3}
+    partial = [r for r in rows if not all(r[f] == v for f, v in failed.items())]
+    with pytest.warns(UserWarning, match="missing") as rec:
+        taguchi_analysis(partial, "y", kind="larger", design=tg)
+    assert "'temp': 170, 'speed': 3" in str(rec[0].message)
+    with pytest.warns(UserWarning, match="missing"):
+        taguchi_analysis(partial, "y", factors=tg.control_factors, kind="larger")
+    short = rows[1:]  # one setting has 3 responses instead of 4
+    with pytest.warns(UserWarning, match="unequal numbers of responses"):
+        taguchi_analysis(short, "y", kind="larger", design=tg)
+
+
+def test_dummy_level_inner_array_is_not_flagged_unbalanced():
+    tg = taguchi_design(
+        {"a": [0, 1], "b": [0, 1], **{f"c{i}": [0, 1, 2] for i in range(3)}}, replicates=2, seed=0
+    )
+    assert tg.inner.array == "L18" and "dummy" in tg.inner.assignment
+    rows = [{**r, "y": 5 + r["c0"] + 0.1 * r["replicate"]} for r in tg.rows]
+    import warnings as _w
+
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        taguchi_analysis(rows, "y", factors=tg.control_factors, kind="larger")

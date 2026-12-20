@@ -241,6 +241,50 @@ print("strength 2:", is_orthogonal_array(orthogonal_array(oa.array)))"""
 )
 
 md(
+    r"""### When no array matches the levels
+
+Two 2-level and three 3-level factors, or one 4-level factor among 2-level
+ones, match no catalogued array exactly. `orthogonal_array_design` then uses
+the two textbook Taguchi techniques {cite:p}`Phadke1989`:
+
+* **Dummy levels.** A 2-level factor goes on a 3-level column, and its first
+  level is run twice as often. The main effects stay orthogonal, because every
+  pair of columns keeps *proportional* frequencies.
+* **Column merging.** Columns $a$, $b$ and $a \times b$ of a two-level array
+  together carry one 4-level factor.
+
+`assignment` records which technique each factor needed. An exact fit is
+always preferred when one exists."""
+)
+
+code(
+    """two2_three3 = orthogonal_array_design(
+    {"base": ["K2CO3", "Et3N"], "degas": ["no", "yes"],
+     "catalyst": ["Pd", "Ni", "Cu"], "T": [60, 80, 100], "time_h": [1, 2, 4]},
+    seed=3,
+)
+print(two2_three3.array, dict(zip(two2_three3.factors, two2_three3.assignment)))
+print("degas counts:", {v: sum(r["degas"] == v for r in two2_three3.rows) for v in ["no", "yes"]})
+
+four_and_twos = orthogonal_array_design(
+    {"solvent": ["THF", "DMF", "MeCN", "toluene"], "base": ["K2CO3", "Et3N"],
+     "degas": ["no", "yes"], "light": ["off", "on"]},
+    seed=3,
+)
+print(four_and_twos.array, "columns", four_and_twos.columns)"""
+)
+
+md(
+    r"""Analyse these designs with `anova_report` and, for a Taguchi study, the
+response tables of `taguchi_analysis`. Do not use `effects_estimates`, which
+is meant for two-level designs: given a 3-level factor, it reports a single
+"effect" between two of the levels. With dummy levels the level counts are
+unequal, but `anova_report` recognises the proportional frequencies and
+reports exact, order-independent sums of squares.
+"""
+)
+
+md(
     r"""## 3. Taguchi robust design
 
 Taguchi's aim is to find control-factor settings whose response varies
@@ -293,9 +337,9 @@ def thickness(r):
 
 
 data = [{**r, "thickness": thickness(r)} for r in tg.rows]
-res = taguchi_analysis(
-    data, "thickness", factors=tg.control_factors, kind="nominal", levels=control
-)
+# design= supplies the control factors and level order, and checks for
+# missing or incomplete control settings.
+res = taguchi_analysis(data, "thickness", kind="nominal", design=tg)
 print(res.summary())"""
 )
 

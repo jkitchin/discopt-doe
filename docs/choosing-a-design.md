@@ -110,16 +110,27 @@ L12 (Plackett-Burman {cite:p}`PlackettBurman1946`), and the mixed L18
 ($2^1 3^7$) {cite:p}`Hedayat1999`. Main effects are exactly orthogonal. Interactions are
 aliased with main effects, and each column's generator label shows which.
 Columns use Taguchi's 1-based numbering, so a textbook column assignment
-carries over directly.
+carries over directly. When no array matches the levels exactly, it uses
+Taguchi's two standard techniques {cite:p}`Phadke1989`. *Dummy levels* put
+two 2-level and three 3-level factors in L18. *Column merging* builds a
+4-level factor from three columns of a two-level array, which puts one 4-level
+and four 2-level factors in L8.
+
+Analyse multi-level designs with `anova_report` (and, for Taguchi studies,
+the `taguchi_analysis` response tables). Do not use `effects_estimates`:
+it is a two-level tool and reports a single "effect" between two levels of a
+three-level factor.
 
 ### Robust settings — Taguchi designs
 
 When the goal is settings that work *despite* noise you cannot control in
 production (raw-material lot, humidity, operator), **`taguchi_design(control,
 noise)`** crosses an inner array of control factors with an outer array of
-noise factors. **`taguchi_analysis`** reduces each control setting's responses
-to a signal-to-noise ratio and reports the response tables, ranks and best
-levels {cite:p}`Taguchi1987,Phadke1989`. S/N ratios and crossed arrays have
+noise factors. **`taguchi_analysis(rows, y, kind=..., design=design)`**
+reduces each control setting's responses to a signal-to-noise ratio and
+reports the response tables, ranks and best levels. Passing `design=` lets it
+reject noise factors given as control factors and name any control settings
+with missing responses {cite:p}`Taguchi1987,Phadke1989`. S/N ratios and crossed arrays have
 well-known critics {cite:p}`Box1988,Nair1992`. A combined-array
 response-surface model is the common alternative when runs are expensive
 {cite:p}`Myers2016`.
