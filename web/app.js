@@ -374,12 +374,25 @@ const OPTION_SPECS = {
     label: "Space-filling criterion",
     type: "select",
     value: "discrepancy",
-    options: ["discrepancy", "maximin", "none"],
+    options: ["discrepancy", "maximin", "maxpro", "none"],
+  },
+  latin: { label: "Keep it a Latin hypercube", type: "check", value: false },
+  n_levels: { label: "Levels per factor (blank = one per run)", type: "number", value: "", min: 2 },
+  discrepancy: {
+    label: "Discrepancy",
+    type: "select",
+    value: "centered",
+    options: ["centered", "wrap-around", "mixture"],
   },
 };
 
 // Designs whose natural first analysis is a main-effects (linear) fit.
-const LINEAR_BASIS_DEFAULT = new Set(["latin-hypercube", "definitive-screening"]);
+const LINEAR_BASIS_DEFAULT = new Set([
+  "latin-hypercube",
+  "maxpro",
+  "uniform",
+  "definitive-screening",
+]);
 
 function renderOptions() {
   const box = $("opts");

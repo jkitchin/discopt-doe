@@ -15,9 +15,9 @@ Latin hypercube
     The general-purpose space-filling design for computer experiments,
     surrogate fitting, and any situation where you want good coverage of a
     continuous box without assuming a model form. It can be improved for
-    low centred discrepancy or for maximin distance; quasi-random (Sobol,
-    Halton) designs and the metrics that compare them all live in
-    :mod:`discopt.doe.spacefilling`.
+    low centred discrepancy, for maximin distance or for the MaxPro criterion;
+    quasi-random (Sobol, Halton), MaxPro and uniform designs and the metrics
+    that compare them all live in :mod:`discopt.doe.spacefilling`.
 
 Central composite
     :func:`central_composite_design` — the workhorse for fitting a full
@@ -77,7 +77,8 @@ class ClassicalDesign:
     ----------
     kind : str
         Which generator produced this design: ``"latin-hypercube"``,
-        ``"central-composite"``, ``"box-behnken"``, or ``"doehlert"``.
+        ``"central-composite"``, ``"box-behnken"``, ``"doehlert"``, ``"sobol"``,
+        ``"halton"``, ``"maxpro"`` or ``"uniform"``.
     factors : tuple of str
         Factor names, in input order.
     bounds : tuple of (float, float)
@@ -201,7 +202,7 @@ def _finalize(
 
 
 def _resolve_lhs_optimize(optimize: bool | str | None) -> str:
-    """Map the public ``optimize`` argument onto ``"plain"``, ``"cd"`` or ``"maximin"``."""
+    """Map ``optimize`` onto ``"plain"``, ``"cd"``, ``"maximin"`` or ``"maxpro"``."""
     if optimize is True:
         return "cd"
     if optimize is False or optimize is None:
@@ -210,11 +211,13 @@ def _resolve_lhs_optimize(optimize: bool | str | None) -> str:
         key = optimize.strip().lower()
         if key in ("discrepancy", "cd", "random-cd"):
             return "cd"
-        if key == "maximin":
-            return "maximin"
+        if key in ("maximin", "maxpro"):
+            return key
         if key in ("none", "plain"):
             return "plain"
-    raise ValueError(f"optimize must be True, False, 'discrepancy' or 'maximin'; got {optimize!r}")
+    raise ValueError(
+        f"optimize must be True, False, 'discrepancy', 'maximin' or 'maxpro'; got {optimize!r}"
+    )
 
 
 def _lhs_unit_samples(k: int, n: int, seed: int | None, optimize: bool | str) -> np.ndarray:
@@ -225,6 +228,10 @@ def _lhs_unit_samples(k: int, n: int, seed: int | None, optimize: bool | str) ->
     degradation the ``optimize`` template applies to its Sobol seeding.
     """
     mode = _resolve_lhs_optimize(optimize)
+    if mode == "maxpro":
+        from discopt.doe.spacefilling import _maxpro_unit
+
+        return _maxpro_unit(k, n, latin=True, seed=seed)
     try:
         from scipy.stats import qmc
     except ImportError:
@@ -328,7 +335,7 @@ def latin_hypercube_design(
     n_samples : int
         Number of runs. Must be at least 2. A common rule of thumb for
         surrogate fitting is ``10 * n_factors``.
-    optimize : bool or {"discrepancy", "maximin"}, default True
+    optimize : bool or {"discrepancy", "maximin", "maxpro"}, default True
         How to improve on a plain stratified permutation:
 
         * ``True`` or ``"discrepancy"`` — minimize centred discrepancy
@@ -337,6 +344,10 @@ def latin_hypercube_design(
         * ``"maximin"`` — maximize the distance between the closest runs
           (Morris & Mitchell 1995 column-exchange annealing on ``phi_p``):
           no two runs nearly duplicate each other.
+        * ``"maxpro"`` — minimize the maximum projection criterion (Joseph,
+          Gul & Ba 2015): runs stay apart in every subset of the factors,
+          not just the full space. Runs sit at the stratum midpoints. Same as
+          :func:`~discopt.doe.spacefilling.maxpro_design` with ``latin=True``.
         * ``False`` — plain stratified permutation.
 
         Every option keeps the Latin property (one run per stratum per

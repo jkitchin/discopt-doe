@@ -121,6 +121,8 @@ _RESERVED_COLUMN_NAMES = frozenset({"run_id", "batch", "measured_at"})
 _CLASSICAL_FOR_EXTEND = frozenset(
     {
         "latin-hypercube",
+        "maxpro",
+        "uniform",
         "central-composite",
         "box-behnken",
         "doehlert",

@@ -83,6 +83,8 @@ BOX = [("T", 300.0, 400.0), ("P", 1.0, 5.0), ("F", 0.1, 2.0)]
         ("central-composite", {}),
         ("box-behnken", {}),
         ("latin-hypercube", {"n": 10}),
+        ("maxpro", {"n": 10}),
+        ("uniform", {"n": 12, "ud_levels": 4}),
         ("definitive-screening", {"basis": "linear"}),
     ],
 )

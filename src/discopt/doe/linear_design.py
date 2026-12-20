@@ -138,6 +138,8 @@ LINEAR_TEMPLATES = frozenset(
         # records the basis it is meant to be analysed with in
         # ``template_args["basis"]``.
         "latin-hypercube",
+        "maxpro",
+        "uniform",
         "central-composite",
         "box-behnken",
         "doehlert",
@@ -149,6 +151,8 @@ LINEAR_TEMPLATES = frozenset(
 CLASSICAL_TEMPLATES = frozenset(
     {
         "latin-hypercube",
+        "maxpro",
+        "uniform",
         "central-composite",
         "box-behnken",
         "doehlert",

@@ -661,6 +661,8 @@ TEMPLATE_NAMES = (
     "plackett-burman",
     "definitive-screening",
     "latin-hypercube",
+    "maxpro",
+    "uniform",
     "central-composite",
     "box-behnken",
     "doehlert",
@@ -693,6 +695,8 @@ TWO_LEVEL_TEMPLATES = frozenset({"factorial-2level", "fractional-factorial", "pl
 CLASSICAL_TEMPLATES = frozenset(
     {
         "latin-hypercube",
+        "maxpro",
+        "uniform",
         "central-composite",
         "box-behnken",
         "doehlert",
