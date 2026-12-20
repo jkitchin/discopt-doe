@@ -515,6 +515,17 @@ def test_values_rounded_in_excel_still_count_as_done(tmp_path) -> None:
     assert any(r["P"] == 4.33 for r in reused)
 
 
+def test_printout_says_when_a_typed_centre_was_snapped(tmp_path, capsys) -> None:
+    path = _new(tmp_path / "s.xlsx", inputs=BOX3, center_points=1)
+    args = ["shift", str(path), "-o", str(tmp_path / "s2.xlsx")]
+    centre = ["--center", "T=350", "--center", "P=4.33", "--center", "F=0"]
+    assert _cli(args + centre) == 0
+    assert "(as given, snapped from P=4.33)" in capsys.readouterr().out
+    exact = ["--center", "T=400", "--center", "P=3", "--center", "F=1"]
+    assert _cli(["shift", str(path), "-o", str(tmp_path / "s3.xlsx")] + exact) == 0
+    assert "(as given)" in capsys.readouterr().out
+
+
 def test_a_bad_source_cell_names_the_source_run_and_leaves_no_file(measured_hex, tmp_path) -> None:
     _set_cells(measured_hex, lambda r: {"y": "nan"} if (r["T"], r["P"]) == (375.0, 1.0) else {})
     bad_id = next(
@@ -544,7 +555,10 @@ def test_to_best_explains_a_best_run_added_off_the_lattice(measured_hex, tmp_pat
     (rid,) = wb.append_runs(2, [{"T": 391.0, "P": 3.3}])
     wb.record_responses({rid: 1e6})
     wb.save()
-    with pytest.raises(DoEError, match=rf"best run \(#{rid}\) is not on the Doehlert lattice"):
+    with pytest.raises(
+        DoEError,
+        match=rf"best run \(#{rid}\) is not on the Doehlert lattice \(added by `extend`, or",
+    ):
         do_shift(
             DoehlertShiftParams(workbook=measured_hex, output=tmp_path / "x.xlsx", to_best="max")
         )

@@ -569,6 +569,31 @@ def test_shift_snaps_a_typed_centre_but_not_a_different_point() -> None:
         shift_doehlert(d, {"T": 380.0, "P": 3.0, "F": 1.0})
 
 
+@pytest.mark.parametrize("k", range(2, 11))
+def test_two_decimal_rounding_is_absorbed_on_a_unit_range(k) -> None:
+    """Re-review of #75: with a 5% window, 0..1 factors rounded to 2 dp stopped
+    matching from k = 6. A quarter step still absorbs it at k = 10."""
+    d = doehlert_design({f"x{i}": (0.0, 1.0) for i in range(k)}, center_points=1, seed=0)
+    rounded = _rounded(d, 2)
+    if k < 10:  # a 10-factor design cannot take another factor
+        a = add_doehlert_factor(rounded, "z", (0.0, 1.0), center_points=1)
+        assert len(a.reused_runs) == len(d) and not a.left_out
+    for row in _shell_rows(rounded)[:3]:
+        exact = shift_doehlert(d, {n: _exact(d, row)[n] for n in d.factors}, center_points=1)
+        got = shift_doehlert(rounded, row, center_points=1)
+        assert len(got.reused_runs) == len(exact.reused_runs) == 2 * k
+        assert got.center == pytest.approx(exact.center)
+
+
+def _exact(design: ClassicalDesign, rounded_row: dict) -> dict:
+    """The run of ``design`` that ``rounded_row`` is a 2-dp copy of."""
+    return next(
+        r
+        for r in design.rows
+        if all(abs(r[n] - rounded_row[n]) <= 0.005 + 1e-12 for n in design.factors)
+    )
+
+
 def test_add_factor_matches_rounded_values() -> None:
     d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.0, 2.0)}, seed=0)
     a = add_doehlert_factor(_rounded(d, 2), "S", (10.0, 30.0), center_points=3)
