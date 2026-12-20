@@ -662,6 +662,8 @@ TEMPLATE_NAMES = (
     "supersaturated",
     "definitive-screening",
     "latin-hypercube",
+    "maxpro",
+    "uniform",
     "central-composite",
     "box-behnken",
     "symbolic",
@@ -695,7 +697,14 @@ TWO_LEVEL_TEMPLATES = frozenset(
 # carry a regression basis in ``template_args["basis"]``, so `fit` works on
 # them where `anova` is the right verb for the combinatorial ones.
 CLASSICAL_TEMPLATES = frozenset(
-    {"latin-hypercube", "central-composite", "box-behnken", "definitive-screening"}
+    {
+        "latin-hypercube",
+        "maxpro",
+        "uniform",
+        "central-composite",
+        "box-behnken",
+        "definitive-screening",
+    }
 )
 
 # A user-defined model: the response expression lives in the workbook metadata

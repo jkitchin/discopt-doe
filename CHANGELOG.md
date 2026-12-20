@@ -45,6 +45,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New notebook *Supersaturated Designs* (`scripts/build_supersaturated_notebook.py`),
   a section in *Choosing a design*, and supersaturated-screening guidance in the
   bundled `/discopt-doe` skill and the `doe-expert` agent.
+- **MaxPro (maximum projection) designs** (Joseph, Gul & Ba 2015,
+  doi:10.1093/biomet/asv002). `maxpro_design(factors, n)` keeps runs apart in
+  every projection onto a subset of the factors, not only in the full space, so
+  the design stays useful when only a few factors turn out to matter. It anneals
+  a midpoint Latin hypercube by column swaps (`O(n)` per step) and then polishes
+  it continuously; `latin=True` stops at the MaxPro Latin hypercube, also
+  available as `latin_hypercube_design(..., optimize="maxpro")`.
+  `maxpro_criterion` scores any design, and `space_filling_metrics` now reports
+  it as `"maxpro"`. The polish costs `O(n^2 k)` per iteration, so above 200
+  runs it is skipped with a warning unless `polish_iter=` is given. CLI:
+  `discopt doe new maxpro [--latin] [--polish-iter K]` and
+  `latin-hypercube --optimize maxpro`.
+- **Uniform designs** (Fang & Wang; Fang, Lin, Winker & Zhang 2000,
+  doi:10.1080/00401706.2000.10486045). `uniform_design(factors, n, levels=q,
+  discrepancy=...)` builds a U-type design, each factor on `q` equally spaced
+  levels used equally often, with minimum centred, wrap-around or mixture
+  discrepancy. It scores good-lattice-point designs (power generators, with
+  the leave-one-out variant) and random balanced starts, then improves the best
+  by threshold accepting over within-column swaps with an `O(n)` discrepancy
+  update. `design_discrepancy` scores any design. CLI:
+  `discopt doe new uniform --n-levels Q --discrepancy {centered,wrap-around,mixture}`.
+- Both are classical templates: the workbook records a regression basis, so
+  `fit` and `extend` work on them, and they are in the browser app and the GUI.
+  `discopt doe new` refuses a `latin-hypercube`, `maxpro` or `uniform` design
+  whose runs cannot estimate the chosen basis (too few runs, or a quadratic
+  basis on a 2-level uniform design), instead of leaving `fit` to report no
+  standard errors.
+- New notebooks *Maximum Projection (MaxPro) Designs* and *Uniform Designs*.
+- **Adaptive ODE integration through diffrax** (prototype):
+  `ode_experiment(..., method="diffrax")`, new optional extra
+  `pip install 'discopt-doe[diffrax]'`. It uses an error-controlled adaptive
+  solver (`solver="kvaerno5"` by default, an L-stable implicit method for stiff
+  systems, or `"tsit5"`, `"dopri5"`, `"dopri8"`, `"kvaerno3"`, `"kvaerno4"`),
+  with options `rtol`, `atol` and `max_steps`. Exact sensitivities come from
+  differentiating through the solver (`DirectAdjoint`, so forward and reverse
+  mode both work). All sampling times come from one solve that steps exactly
+  onto each of them, so designed sampling times stay differentiable.
+  `breakpoints` become the controller's `jump_ts`. A failed solve returns NaN
+  responses *and* NaN sensitivities, never a silently zero FIM.
+  `check_accuracy` compares against tolerances 100x tighter. On Robertson
+  kinetics, where RK4 and the trapezoid rule give NaN even at 400 steps, the
+  sensitivities match a Radau plus central-difference reference to about 1e-9.
+- **Generalized subset designs** (Surowiec et al. 2017). The new
+  `generalized_subset_design(levels, reduction, subset=...)` fractions any
+  mixed-level factorial by an integer `reduction`. Every level of every factor
+  is kept, in near-equal numbers, when each factor has at least `reduction`
+  levels; if a chosen subset drops a level, a `UserWarning` names it. The
+  `reduction` complementary subsets together form the full factorial. Several
+  subsets come back as `block`s. The new
+  `generalized_subset_indices` returns the raw level indices; it matches
+  `pyDOE3.gsd` run for run.
+- **Orthogonal arrays.** The new `orthogonal_array(name)` and
+  `orthogonal_array_catalog()` cover L4, L8, L9, L12, L16, L16b (4^5), L18
+  (2^1 3^7), L25, L27, L32, L49, L64, L64b (4^21) and L81. Columns use Taguchi's
+  standard numbering, and each array records the defining contrast of every
+  column. `orthogonal_array_design(levels, array=..., columns=...)` assigns named
+  factors to columns. By default it fills the basic columns first and then the
+  highest-order interaction columns. `is_orthogonal_array` checks the strength of
+  any array.
+- **Taguchi robust design.** The new `taguchi_design(control, noise)` builds the
+  crossed inner x outer product array, reproducibly for a given `seed`.
+  `signal_to_noise` computes the larger-, smaller- and nominal-the-best S/N
+  ratios. `taguchi_analysis` gives the S/N and mean response tables, deltas,
+  ranks, best levels and additive predictions. Given `design=`, it rejects
+  noise factors passed as control factors and names missing control settings.
+  It raises when every setting has one response, and warns on missing or short
+  settings.
+- When no array matches the factor levels exactly, `orthogonal_array_design`
+  falls back to Taguchi's *dummy levels* (two 2-level and three 3-level factors
+  go in L18) and *column merging* (one 4-level and four 2-level factors go in
+  L8). The fallback picks the array with the fewest dummy-level factors, then
+  the fewest runs, and `OrthogonalArrayDesign.assignment` records the technique
+  each factor needed. A `UserWarning` points to `full_factorial_design` or
+  `generalized_subset_design` when the automatically chosen array has more runs
+  than the full factorial, as with a 6-level factor, which needs L49.
+- New notebook *Mixed-Level Fractions, Orthogonal Arrays and Taguchi Designs*,
+  and a matching section in *Choosing a design*.
+
+### Changed
+- `anova_report` no longer warns "unbalanced" when the level counts are unequal
+  but every pair of factors has proportional frequencies, as in an orthogonal
+  array with dummy levels. The main-effect sums of squares are then exact and do
+  not depend on factor order. The new `AnovaTable.proportional` field flags this
+  case, and `summary()` drops the factor-order note for it.
+
+### Fixed
+- A code fence in the README's CLI section was closed on the same line as the
+  following sentence, which broke the rendering of the rest of the section.
 
 ## [0.8.0] - 2026-12-19
 

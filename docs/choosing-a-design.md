@@ -18,20 +18,25 @@ the CLI takes as `discopt doe new --template NAME`.
 | …and there are too many of them for every combination | Fractional factorial, Plackett-Burman | `fractional-factorial`, `plackett-burman` |
 | …and some may act through curvature | Definitive screening | `definitive-screening` |
 | …and there are more of them than runs I can afford | Supersaturated | `supersaturated` |
+| …and they have three or more levels (catalysts, solvents, …) | Generalized subset, orthogonal array | Python: `generalized_subset_design`, `orthogonal_array_design` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
+| Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | Python: `taguchi_design`, `taguchi_analysis` |
 | Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken | `central-composite`, `box-behnken` |
 | Nothing yet — I want coverage before I commit to a model | Latin hypercube | `latin-hypercube` |
+| …and probably only a few of the factors will matter | MaxPro | `maxpro` |
+| …and each factor can only be set to a few values | Uniform design | `uniform` |
 | How precisely can I pin down *this* model's coefficients? | Model-based optimal | `linear`, `polynomial-1d`, `response-surface-2d`, `response-surface-3d` |
 | Same, but my factors are proportions of a blend | Scheffé mixture | `scheffe-linear`, `scheffe-quadratic`, `scheffe-special-cubic` |
 | Same, but my model is not in that list | Symbolic | `symbolic` |
 | What is the best operating point? (not: what is the model?) | Active learning | CLI: `discopt doe optimize` |
 | Which of two rival models is right? | Discrimination design | Python: `discriminate_design` |
 
-Two rows are deliberately not in the browser app. Active learning needs a
+Rows marked CLI or Python are not in the browser app. Active learning needs a
 surrogate refit between rounds, and discrimination needs the base `discopt`
-solver; both are one command or one function call away at the keyboard. See
-{doc}`the CLI workflow <notebooks/doe_cli>`.
+solver; both are one command or one function call away at the keyboard (see
+{doc}`the CLI workflow <notebooks/doe_cli>`). The split-plot, blocked,
+mixed-level and Taguchi designs are one function call each in Python.
 
 ## Which factors matter? — screening
 
@@ -104,6 +109,55 @@ A design with as many effects as runs leaves no residual degrees of freedom and
 so no ANOVA. `discopt doe anova` then reports the effects against Lenth's
 pseudo standard error {cite:p}`lenth1989`, which assumes most effects are inert.
 `lenth_pse` and `half_normal_scores` give the same numbers in Python.
+
+### Factors with more than two levels
+
+Squeezing a four-solvent factor into a low/high pair throws away the
+question you wanted answered. Two designs fraction a *mixed-level* factorial
+instead.
+
+**`generalized_subset_design(levels, reduction)`** cuts the full factorial
+by an integer `reduction` {cite:p}`Surowiec2017`. When every factor has at
+least `reduction` levels, every level of every factor stays in the design in
+near-equal numbers; a factor with fewer levels can lose levels from a subset,
+and the function warns when it does. The `reduction` complementary
+subsets together make up the full factorial, so you can run subset 0 and add
+subset 1 later if you need to (`subset=[0, 1]` returns them as blocks). It is
+not orthogonal in general, so use it for main effects.
+
+**`orthogonal_array_design(levels)`** assigns factors to the columns of a
+catalogued orthogonal array: L4–L64 for two levels, L9/L27/L81 for three,
+L16b/L64b for four, L25 and L49 (the Rao-Hamming arrays {cite:p}`Rao1947`),
+L12 (Plackett-Burman {cite:p}`PlackettBurman1946`), and the mixed L18
+($2^1 3^7$) {cite:p}`Hedayat1999`. Main effects are exactly orthogonal. Interactions are
+aliased with main effects, and each column's generator label shows which.
+Columns use Taguchi's 1-based numbering, so a textbook column assignment
+carries over directly. When no array matches the levels exactly, it uses
+Taguchi's two standard techniques {cite:p}`Phadke1989`. *Dummy levels* put
+two 2-level and three 3-level factors in L18. *Column merging* builds a
+4-level factor from three columns of a two-level array, which puts one 4-level
+and four 2-level factors in L8.
+
+Analyse multi-level designs with `anova_report` (and, for Taguchi studies,
+the `taguchi_analysis` response tables). Do not use `effects_estimates`:
+it is a two-level tool and reports a single "effect" between two levels of a
+three-level factor.
+
+### Robust settings — Taguchi designs
+
+When the goal is settings that work *despite* noise you cannot control in
+production (raw-material lot, humidity, operator), **`taguchi_design(control,
+noise)`** crosses an inner array of control factors with an outer array of
+noise factors. **`taguchi_analysis(rows, y, kind=..., design=design)`**
+reduces each control setting's responses to a signal-to-noise ratio and
+reports the response tables, ranks and best levels. Passing `design=` lets it
+reject noise factors given as control factors and name any control settings
+with missing responses {cite:p}`Taguchi1987,Phadke1989`. S/N ratios and crossed arrays have
+well-known critics {cite:p}`Box1988,Nair1992`. A combined-array
+response-surface model is the common alternative when runs are expensive
+{cite:p}`Myers2016`.
+
+All three are worked through in {doc}`notebooks/mixed-level-designs`.
 
 ## Something else is varying — blocking
 
@@ -195,9 +249,41 @@ sample.
 The **space-filling criterion** chooses among the many Latin hypercubes of the
 same size. `discrepancy` (the default) makes the points uniform. `maximin`
 pushes the closest pair of points as far apart as possible, which suits fitting
-a Gaussian-process surrogate {cite:p}`morris1995`. `space_filling_metrics` scores
-any design on both criteria, and `quasi_random_design` gives Sobol and Halton
-sequences for comparison.
+a Gaussian-process surrogate {cite:p}`morris1995`. `maxpro` keeps the points
+apart in every projection onto a subset of the factors (next paragraph).
+`space_filling_metrics` scores any design on all of these criteria, and
+`quasi_random_design` gives Sobol and Halton sequences for comparison; a Sobol
+sequence is the one to use if you will add runs later, because it can be
+extended without losing its balance.
+
+**`maxpro`.** A maximin design spreads runs out in the full space, but two runs
+can be far apart there and still share nearly the same value of one factor. If
+only a few factors turn out to matter, which is common, the design that counts
+is the projection onto those factors, and a maximin design can have
+near-duplicate runs in it. The maximum projection criterion
+{cite:p}`joseph2015` penalizes any pair of runs that nearly agree in *any*
+factor, so a MaxPro design stays space-filling in every subset of the factors.
+By default the design is polished continuously and runs may leave the Latin
+strata; **Keep it a Latin hypercube** (`--latin`) keeps one run per stratum.
+The polish costs $O(n^2 k)$ per iteration, so above 200 runs it is skipped
+unless you ask for it (`polish_iter=`, `--polish-iter`).
+Choose it over `latin-hypercube` when you expect effect sparsity, for example
+before a Gaussian-process surrogate with a length scale per factor. See
+{doc}`notebooks/maxpro-designs`.
+
+**`uniform`.** A uniform design {cite:p}`fang2000` puts each factor on
+**Levels per factor** equally spaced values, each used equally often, and
+chooses how to combine them so that the runs cover the box as evenly as
+possible, measured by a **discrepancy**: `centered` or `wrap-around`
+{cite:p}`hickernell1998`, or `mixture` {cite:p}`zhou2013`, the current
+recommendation. Use
+it when a factor can only be set to a few values (oven set points, fixed dosing
+steps) and you still want even coverage rather than a factorial grid, or when
+you want a design that does not bet on a model form. The level count must divide
+the run count; leaving it blank gives one level per run. A quadratic fit model
+needs at least 3 levels (with 2, $x^2$ is a combination of $x$ and the
+intercept), and the app refuses a design whose runs cannot estimate the fit
+model. See {doc}`notebooks/uniform-designs`.
 
 ## Estimate a known model precisely — optimal design
 
@@ -341,8 +427,9 @@ templates, because there the factor box is mostly blends that cannot be made.
   count.
 - **Response surface**: set by the template ($2^k + 2k +$ centres for a central
   composite).
-- **Latin hypercube**: your call. A common starting point for surrogate work is
-  10 runs per factor.
+- **Latin hypercube, MaxPro, uniform**: your call. A common starting point for
+  surrogate work is 10 runs per factor. A uniform design's run count must be a
+  multiple of its level count.
 - **Optimal designs**: at least the coefficient count from the tables above, and
   more if you want to test lack of fit rather than only estimate coefficients.
 

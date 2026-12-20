@@ -37,6 +37,7 @@ BROWSER_SAFE_MODULES = [
     "discopt.doe.exchange",
     "discopt.doe.aliasing",
     "discopt.doe.mixture",
+    "discopt.doe.orthogonal",
     "discopt.doe.prediction",
     "discopt.doe.restricted",
     "discopt.doe.rsm",

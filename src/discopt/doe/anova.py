@@ -89,6 +89,10 @@ class AnovaTable:
     n_obs: int
     grand_mean: float
     balanced: bool
+    #: Unequal level counts but proportional frequencies for every pair of
+    #: factors (e.g. an orthogonal array with dummy levels): the main-effect
+    #: sums of squares are then exact and do not depend on factor order.
+    proportional: bool = False
 
     def summary(self) -> str:
         """Return a formatted, fixed-width ANOVA table."""
@@ -100,7 +104,7 @@ class AnovaTable:
             undefined = r.df == 0 or r.source == "Total"
             ms_str = "         ---" if undefined else f"{r.ms:12.4f}"
             lines.append(f"{r.source:<20s} {r.ss:12.4f} {r.df:5d} {ms_str} {f_str} {p_str}")
-        if not self.balanced:
+        if not self.balanced and not self.proportional:
             lines.append("")
             lines.append("Note: design is unbalanced; Type-I SS depend on factor order.")
         return "\n".join(lines)
@@ -240,12 +244,6 @@ def anova_report(
         if len(cs) != 1:
             balanced = False
             break
-    if not balanced:
-        warnings.warn(
-            "ANOVA design is unbalanced; marginal SS may be misleading",
-            stacklevel=2,
-        )
-
     # Orthogonality check. The marginal SS decomposition below is exact only
     # when the factor columns are mutually orthogonal, i.e. every pair of
     # factors has proportional cross-tabulation counts. Per-factor balance
@@ -272,6 +270,14 @@ def anova_report(
                     break
             if not orthogonal:
                 break
+    # Unequal level counts with proportional frequencies (an orthogonal array
+    # with dummy levels) still give exact, order-independent main-effect SS.
+    proportional = not balanced and orthogonal and len(factor_seq) >= 2
+    if not balanced and not proportional:
+        warnings.warn(
+            "ANOVA design is unbalanced; marginal SS may be misleading",
+            stacklevel=2,
+        )
     if not orthogonal:
         warnings.warn(
             "ANOVA factors are not orthogonal (aliased or correlated "
@@ -392,6 +398,7 @@ def anova_report(
         n_obs=n,
         grand_mean=grand_mean,
         balanced=balanced,
+        proportional=proportional,
     )
 
 

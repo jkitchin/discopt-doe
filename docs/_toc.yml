@@ -14,6 +14,9 @@ parts:
       - file: notebooks/supersaturated-designs
       - file: notebooks/mixture-designs
       - file: notebooks/latin-designs
+      - file: notebooks/maxpro-designs
+      - file: notebooks/uniform-designs
+      - file: notebooks/mixed-level-designs
   - caption: Model-Based & Sequential DoE
     chapters:
       - file: notebooks/model_based_doe

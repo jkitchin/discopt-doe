@@ -17,7 +17,8 @@ Three complementary entry points:
    acquisition function (EI, UCB, steepest ascent), track everything in an
    Excel workbook.
 2. **"Does this factor matter?"** — classical designs: 2-level full/fractional
-   factorials, mixture designs, Latin/Graeco-Latin squares, main-effect
+   factorials, generalized subset designs, orthogonal arrays and Taguchi
+   robust designs, mixture designs, Latin/Graeco-Latin squares, main-effect
    estimates, ANOVA.
 3. **"How precisely can I estimate the model parameters?"** — model-based DoE:
    exact D/A/E-optimal design from the Fisher Information Matrix (JAX
@@ -211,6 +212,8 @@ quadratic response surface — need no model up front:
 
 ```bash
 discopt doe new latin-hypercube   -o lhs.xlsx --input T:300:400 --input P:1:5 --n 12
+discopt doe new maxpro            -o mp.xlsx  --input T:300:400 --input P:1:5 --input F:0.1:2 --n 12
+discopt doe new uniform           -o ud.xlsx  --input T:300:400 --input P:1:5 --n 12 --n-levels 4
 discopt doe new central-composite -o ccd.xlsx --input T:300:400 --input P:1:5
 discopt doe new box-behnken       -o bbd.xlsx --input T:300:400 --input P:1:5 --input F:0.1:2
 ```
@@ -245,9 +248,34 @@ follow-up factorial on them to confirm the result:
 discopt doe new supersaturated -o ss.xlsx \
     --factor x1:0:10 --factor x2:0:10 ... --factor x22:0:10   # 12 runs by default
 discopt doe screen ss.xlsx      # active factors, effects, and the follow-up command
-``` Central-composite keeps every run
-inside the bounds you give by default; pass `--outside-bounds` for the textbook
-scaling where the axial points sit beyond them.
+```
+
+Central-composite keeps every run inside the bounds you give by default; pass
+`--outside-bounds` for the textbook scaling where the axial points sit beyond
+them.
+
+Factors with more than two levels, such as catalysts or solvents, and Taguchi
+robust designs are built in Python:
+
+```python
+from discopt.doe import (
+    generalized_subset_design, orthogonal_array_design, taguchi_design, taguchi_analysis,
+)
+
+levels = {"catalyst": ["Pd", "Ni", "Cu"], "solvent": ["THF", "DMF", "MeCN", "PhMe"],
+          "T": [60, 80, 100]}
+gsd = generalized_subset_design(levels, reduction=3)   # 12 of the 36 runs, levels balanced
+oa = orthogonal_array_design({"base": ["K2CO3", "Et3N"], "catalyst": ["Pd", "Ni", "Cu"],
+                              "T": [60, 80, 100], "time_h": [1, 2, 4]})   # picks L18 (2^1 3^7)
+
+tg = taguchi_design({"temp": [150, 170, 190], "speed": [1, 2, 3]},      # inner array
+                    {"humidity": ["dry", "humid"], "lot": ["a", "b"]})  # outer array
+# Run tg.rows and record the response "y" in each row. Here it is simulated:
+rows = [{**r, "y": 20 * r["speed"] * (1.05 if r["humidity"] == "humid" else 0.95)}
+        for r in tg.rows]
+res = taguchi_analysis(rows, "y", kind="nominal", design=tg)
+print(res.summary())                                   # S/N tables, ranks, best levels
+```
 
 For a model of your own — including one nonlinear in its parameters — write the
 response and its parameters directly:

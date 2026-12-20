@@ -52,7 +52,7 @@ def _require_jax():
             "FIM-based optimal design requires jax, which has no WebAssembly "
             "build. Install it with: pip install 'discopt-doe' (jax is a base "
             "dependency). In a browser/Pyodide environment use the classical "
-            "designs (latin-hypercube, central-composite, box-behnken, "
+            "designs (latin-hypercube, maxpro, uniform, central-composite, box-behnken, "
             "factorial-2level, latin-square) and discopt.doe.linear_design "
             "instead, which are pure numpy/scipy."
         ) from e

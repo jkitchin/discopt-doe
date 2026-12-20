@@ -6,9 +6,11 @@ description: >-
   conditions for a model with unknown parameters, or *targeted* designs that
   make only chosen quantities precise (some parameters, a formula, a prediction
   at an operating point) with tolerances, certified efficiency and robustness.
-  Supports sequential/active-learning DoE, and screening more factors than
-  runs (supersaturated designs analysed with the Lasso). Use to decide which
-  experiments to run next; use /estimate to fit parameters from data.
+  Supports sequential/active-learning DoE, space-filling designs (Latin
+  hypercube, MaxPro, uniform design, Sobol) when there is no model yet, and
+  screening more factors than runs (supersaturated designs analysed with the
+  Lasso). Use to decide which experiments to run next; use /estimate to fit
+  parameters from data.
 license: EPL-2.0
 argument-hint: '[model + design vars + nominal params, e.g. "y=A*exp(-Ea/(R*T)) design T in [300,500]"]'
 allowed-tools: Read Grep Glob Bash Write
@@ -35,9 +37,15 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   discopt doe optimize c.xlsx --batch-size 4  # one active-learning round (surrogate + acquisition)
   discopt doe gui c.xlsx                       # Streamlit GUI (needs discopt-doe[gui])
   ```
+  Some classical designs are Python-only: mixed-level fractions
+  (`generalized_subset_design`, `orthogonal_array_design`), Taguchi robust
+  designs (`taguchi_design` + `taguchi_analysis(rows, y, kind=..., design=tg)`
+  for S/N ratios), split-plot and blocked factorials. Analyse multi-level
+  designs with `anova_report`, not `effects_estimates` (a two-level tool).
   Recommend the CLI when the user mentions a spreadsheet/workbook, a screening
-  design (factorial, Latin square, response surface, mixture/Scheffé), or
-  active-learning/Bayesian optimization rounds.
+  design (factorial, Latin square, response surface, mixture/Scheffé), a
+  space-filling design (see below), or active-learning/Bayesian optimization
+  rounds.
 
   **The user's own model in the CLI.** One response written as an equation:
   `discopt doe new symbolic --expr '...' --param NAME=VALUE --input NAME:LB:UB`.
@@ -98,6 +106,61 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   - `status` judges the tolerance at the declared measurement error, the scale
     the designs are predicted on. The parameters table may use the residual
     sigma instead, so the two SEs can differ.
+
+## No model yet: space-filling designs
+
+When the user has no model to design for (first batch for a surrogate,
+mapping a region, computer experiments), recommend a space-filling design, not
+an FIM-optimal one. Pick by what the user knows:
+
+- **General coverage of a continuous box**: discrepancy-optimized Latin
+  hypercube. `latin_hypercube_design(f, n)`; CLI `new latin-hypercube --n N`.
+- **Runs must not nearly duplicate each other; GP surrogate**: maximin Latin
+  hypercube. `latin_hypercube_design(f, n, optimize="maximin")`; CLI
+  `--optimize maximin`.
+- **Only a few factors will probably matter (effect sparsity)**: MaxPro.
+  `maxpro_design(f, n)`, or `latin=True` for a Latin hypercube; CLI
+  `new maxpro --n N [--latin] [--polish-iter K]`.
+- **Each factor can only be set to a few values**: uniform design.
+  `uniform_design(f, n, levels=q)`; CLI `new uniform --n N --n-levels Q`.
+- **Runs will be added later, a few at a time**: Sobol sequence.
+  `quasi_random_design(f, n)` with `n` a power of 2 (`new optimize` seeds its
+  first batch with Sobol).
+
+`f` is a `{name: (lb, ub)}` mapping. All return a `ClassicalDesign`
+(`.rows`, `.to_matrix()`, `.to_unit_matrix()`, `.design_rows()`, `.metrics()`).
+
+- **MaxPro** (Joseph, Gul & Ba 2015) minimizes
+  `psi = (mean over pairs of prod_l 1/(x_il - x_jl)^2)^(1/k)`. The penalty blows
+  up when two runs nearly agree in *any* factor, so runs stay apart in every
+  projection onto a subset of the factors. A maximin design only guarantees
+  distance in the full space. The default polishes continuously, which pushes
+  runs toward the faces and raises the centred discrepancy; `latin=True` (or
+  `latin_hypercube_design(..., optimize="maxpro")`) keeps one run per stratum.
+  The polish costs `O(n^2 k)` per iteration; above 200 runs it is skipped with
+  a warning unless `polish_iter=` (CLI `--polish-iter`) is given.
+  The geometric gain is reliable; a better surrogate is likely but not
+  guaranteed, so do not promise it.
+- **Uniform design** (Fang & Wang): U-type, so each factor takes `levels`
+  equally spaced values at `(2l-1)/(2q)` on the unit scale (never the bounds
+  themselves), each used `n/levels` times. `levels` must divide `n`; default
+  `levels = n`. `discrepancy="centered"` (default, matches published tables),
+  `"wrap-around"`, or `"mixture"` (the modern recommendation). With few levels
+  it is less uniform than a continuous Latin hypercube; that is the price of
+  the restriction, so only choose few levels when the equipment requires it.
+  A quadratic basis needs `levels >= 3`: with 2 levels `x^2` is collinear with
+  `x` and the intercept, and the CLI refuses it.
+- **Comparing designs**: `space_filling_metrics(design)` returns
+  `min_distance`, `mean_min_distance`, `phi_p`, `centered_discrepancy`,
+  `max_projection_gap` and `maxpro` (smaller is better; `inf` when two runs share
+  a factor value, as in any factorial). `design_discrepancy(design,
+  method="centered"|"wrap-around"|"mixture")` gives one discrepancy. Pass
+  `bounds=[(lb, ub), ...]` for a raw matrix in natural units.
+- These are classical templates: the workbook records `--basis linear|quadratic`
+  (default linear), so `discopt doe fit` and `discopt doe extend` work on them.
+  `n` must reach the basis size (a 3-factor quadratic has 10 coefficients);
+  `discopt doe new` refuses a Latin hypercube, MaxPro or uniform design whose
+  runs cannot estimate its basis, so pick `n` and `--basis` together.
 
 ## Arguments
 
