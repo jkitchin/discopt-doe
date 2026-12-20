@@ -98,6 +98,8 @@ from discopt.doe.screening import (
     center_point_rows,
 )
 
+from discopt.doe._seed import normalize_seed
+
 
 def fractional_factorial_design(
     factors: Mapping[str, tuple[object, object]],
@@ -159,6 +161,7 @@ def fractional_factorial_design(
         so :func:`effects_estimates` and :func:`anova_report` apply
         unchanged.
     """
+    seed = normalize_seed(seed)
     if not factors:
         raise ValueError("at least one factor required")
     if resolution not in (3, 4, 5):

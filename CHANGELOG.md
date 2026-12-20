@@ -135,6 +135,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A code fence in the README's CLI section was closed on the same line as the
   following sentence, which broke the rendering of the rest of the section.
+- **`seed=` accepts numpy integers and generators in every design generator.**
+  `seed=np.int64(3)` (what `rng.integers` returns) and
+  `seed=np.random.default_rng(0)` used to fail deep inside `random.Random` with
+  a `TypeError` naming neither the argument nor the function. All 24 public
+  generators (classical, space-filling, factorial, screening, Latin-square,
+  orthogonal-array, Taguchi, blocked and split-plot) now normalize `seed` on
+  entry: a numpy integer gives the same design as the equal Python `int`, and
+  a `Generator` gives a design reproducible from its state. Any other type
+  (`bool`, `float`, `str`) raises a `TypeError` that says what `seed` accepts.
+- `maxpro_criterion` and `design_discrepancy` no longer warn that the scores
+  "assume unit-cube coordinates" just before refusing a matrix outside the unit
+  cube; the error alone says to pass `bounds=`.
 
 ## [0.8.0] - 2026-12-19
 

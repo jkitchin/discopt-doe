@@ -62,6 +62,8 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
+from discopt.doe._seed import normalize_seed
+
 # Latin hypercube stratification and the CCD/Box-Behnken coded levels are all
 # exact in floating point except for the scaling multiply; points that should
 # land exactly on a bound are snapped within this tolerance so a design never
@@ -366,6 +368,7 @@ def latin_hypercube_design(
     >>> len(d)
     8
     """
+    seed = normalize_seed(seed)
     names, lbs, ubs = _validate_factors(factors)
     if n_samples < 2:
         raise ValueError(f"n_samples must be >= 2, got {n_samples}")
@@ -452,6 +455,7 @@ def central_composite_design(
     factorial core dominates (2**7 = 128 runs); use a fractional core or an
     optimal design instead.
     """
+    seed = normalize_seed(seed)
     names, lbs, ubs = _validate_factors(factors)
     k = len(names)
     if not 2 <= k <= 6:
@@ -543,6 +547,7 @@ def box_behnken_design(
     rather than all pairs, so the all-pairs construction used here would
     silently produce a larger, non-standard design.
     """
+    seed = normalize_seed(seed)
     names, lbs, ubs = _validate_factors(factors)
     k = len(names)
     if not 3 <= k <= 5:
@@ -679,6 +684,7 @@ def doehlert_design(
     >>> len(d)
     7
     """
+    seed = normalize_seed(seed)
     names, lbs, ubs = _validate_factors(factors)
     k = len(names)
     if k < 2:
@@ -969,6 +975,7 @@ def shift_doehlert(
     >>> len(s.new_runs), len(s.reused_runs)
     (3, 4)
     """
+    seed = normalize_seed(seed)
     _check_doehlert(design, center_points, "shift_doehlert")
     names = design.factors
     k = len(names)
@@ -1079,6 +1086,7 @@ def add_doehlert_factor(
     >>> len(a.new_runs), len(a.reused_runs)
     (6, 7)
     """
+    seed = normalize_seed(seed)
     _check_doehlert(design, center_points, "add_doehlert_factor")
     names = design.factors
     k = len(names)

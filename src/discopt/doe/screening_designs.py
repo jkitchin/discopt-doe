@@ -42,6 +42,8 @@ from discopt.doe.screening import (
     center_point_rows,
 )
 
+from discopt.doe._seed import normalize_seed
+
 # First rows of the cyclic Plackett-Burman designs (Plackett & Burman 1946).
 # The design is the N - 1 cyclic shifts of the row plus a row of minus signs.
 _PB_GENERATORS: dict[int, str] = {
@@ -129,6 +131,7 @@ def plackett_burman_design(
         The first ``k`` columns of the ``n_runs``-run design; unused columns
         are left out (they remain available as error or "dummy" contrasts).
     """
+    seed = normalize_seed(seed)
     names, lows, highs, numeric = _two_level_factors(factors, center_points)
     k = len(names)
     supported = sorted(set(_PB_GENERATORS) | {4, 8, 16, 32})
@@ -202,6 +205,7 @@ def definitive_screening_design(
         Rows hold low, middle or high values; the all-middle runs are flagged
         ``is_center``. ``low``/``high`` give the extremes.
     """
+    seed = normalize_seed(seed)
     names, lows, highs, numeric = _two_level_factors(factors, 0)
     if not all(numeric):
         bad = [n for n, ok in zip(names, numeric) if not ok]
@@ -241,6 +245,7 @@ def fold_over(
     since the two halves are usually run at different times and a block term
     absorbs any shift between them. Centre runs are not duplicated.
     """
+    seed = normalize_seed(seed)
     if factor is not None and factor not in design.factors:
         raise ValueError(f"unknown factor {factor!r}; known: {list(design.factors)}")
     swap = {
@@ -289,6 +294,7 @@ def full_factorial_design(
     seed : int, optional
         Reproducible randomization seed.
     """
+    seed = normalize_seed(seed)
     if not levels:
         raise ValueError("at least one factor required")
     if replicates < 1:
@@ -454,6 +460,7 @@ def generalized_subset_design(
     >>> len(d)  # half of the 24-run full factorial
     12
     """
+    seed = normalize_seed(seed)
     if len(levels) < 2:
         raise ValueError(f"a generalized subset design needs at least 2 factors, got {len(levels)}")
     if (

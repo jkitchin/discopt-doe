@@ -47,12 +47,20 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from discopt.doe.classical import ClassicalDesign, _finalize, _validate_factors
+from discopt.doe._seed import normalize_seed
 
 
 def _unit_matrix(
     design: ClassicalDesign | np.ndarray | Sequence[Sequence[float]],
     bounds: Sequence[tuple[float, float]] | None,
+    *,
+    warn: bool = True,
 ) -> tuple[np.ndarray, tuple[str, ...] | None]:
+    """Scale a design to the unit cube.
+
+    ``warn=False`` is for callers that refuse a matrix outside the cube
+    themselves: the warning would only precede, and contradict, their error.
+    """
     if isinstance(design, ClassicalDesign):
         return design.to_unit_matrix(), design.factors
     x = np.atleast_2d(np.asarray(design, dtype=np.float64))
@@ -63,7 +71,7 @@ def _unit_matrix(
         if np.any(b[:, 1] <= b[:, 0]):
             raise ValueError("every upper bound must exceed its lower bound")
         x = (x - b[:, 0]) / (b[:, 1] - b[:, 0])
-    elif np.any(x < -1e-9) or np.any(x > 1 + 1e-9):
+    elif warn and (np.any(x < -1e-9) or np.any(x > 1 + 1e-9)):
         # Distances in natural units mix incommensurate scales (kelvin next to
         # bar) and are not the unit-cube metrics this function reports.
         import warnings
@@ -205,6 +213,7 @@ def quasi_random_design(
     ClassicalDesign
         ``kind`` is ``"sobol"`` or ``"halton"``.
     """
+    seed = normalize_seed(seed)
     from scipy.stats import qmc
 
     names, lbs, ubs = _validate_factors(factors)
@@ -298,7 +307,7 @@ def maxpro_criterion(
     >>> round(maxpro_criterion([[0.0, 0.0], [0.5, 1.0]]), 4)
     2.0
     """
-    x, _ = _unit_matrix(design, bounds)
+    x, _ = _unit_matrix(design, bounds, warn=False)
     if x.shape[0] < 2:
         raise ValueError("the MaxPro criterion needs at least 2 runs")
     _require_unit_cube(x, "the MaxPro criterion")
@@ -511,6 +520,7 @@ def maxpro_design(
     >>> len(d), d.kind
     (8, 'maxpro')
     """
+    seed = normalize_seed(seed)
     names, lbs, ubs = _validate_factors(factors)
     n = _count("n", n, minimum=2)
     n_starts = _count("n_starts", n_starts, minimum=1)
@@ -595,7 +605,7 @@ def design_discrepancy(
     from scipy.stats import qmc
 
     key = _resolve_discrepancy(method)
-    x, _ = _unit_matrix(design, bounds)
+    x, _ = _unit_matrix(design, bounds, warn=False)
     _require_unit_cube(x, "discrepancy")
     return float(qmc.discrepancy(np.clip(x, 0.0, 1.0), method=_DISCREPANCIES[key]))
 
@@ -842,6 +852,7 @@ def uniform_design(
     >>> sorted({r["T"] for r in d.rows})
     [312.5, 337.5, 362.5, 387.5]
     """
+    seed = normalize_seed(seed)
     names, lbs, ubs = _validate_factors(factors)
     n = _count("n", n, minimum=2)
     q = n if levels is None else _count("levels", levels, minimum=2)

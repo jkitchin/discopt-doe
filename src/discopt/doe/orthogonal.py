@@ -48,6 +48,7 @@ import numpy as np
 
 from discopt.doe.latin import _find_irreducible, _prime_power
 from discopt.doe.screening_designs import GeneralFactorialDesign, _pb_matrix
+from discopt.doe._seed import normalize_seed
 
 # Rao-Hamming arrays: name -> (s, n). Runs s**n, (s**n - 1)/(s - 1) columns.
 _RAO_HAMMING: dict[str, tuple[int, int]] = {
@@ -340,6 +341,7 @@ def orthogonal_array_design(
     suggests :func:`~discopt.doe.full_factorial_design` or
     :func:`~discopt.doe.generalized_subset_design` instead.
     """
+    seed = normalize_seed(seed)
     return _build_oa_design(levels, array, columns, replicates, seed, randomize=True)
 
 
@@ -448,6 +450,7 @@ def taguchi_design(
     -------
     TaguchiDesign
     """
+    seed = normalize_seed(seed)
     replicates = _check_replicates(replicates)
     if outer is not None and not noise:
         raise ValueError("outer array given but no noise factors")

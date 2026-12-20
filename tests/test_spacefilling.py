@@ -146,8 +146,12 @@ def test_maxpro_criterion_refuses_raw_units_and_nan_like_the_discrepancy() -> No
     from discopt.doe import design_discrepancy, maxpro_criterion
 
     for score in (maxpro_criterion, design_discrepancy):
-        with pytest.warns(UserWarning, match="bounds"), pytest.raises(ValueError, match="cube"):
-            score([[2.0, 3.0], [5.0, 7.0]])
+        # Only the error, which says to pass bounds: a warning that the
+        # scores "assume unit-cube coordinates" would contradict it.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError, match="cube.*bounds="):
+                score([[2.0, 3.0], [5.0, 7.0]])
         with pytest.raises(ValueError, match="finite"):
             score([[0.1, np.nan], [0.5, 0.7]])
 
@@ -326,7 +330,7 @@ def test_design_discrepancy_scales_and_validates() -> None:
     assert design_discrepancy(unit, method="CD") == design_discrepancy(unit)
     with pytest.raises(ValueError, match="discrepancy must be"):
         design_discrepancy(unit, method="star")
-    with pytest.warns(UserWarning, match="bounds"), pytest.raises(ValueError, match="unit cube"):
+    with pytest.raises(ValueError, match="unit cube"):
         design_discrepancy([[-0.5, 0.2], [0.4, 0.9]])
 
 

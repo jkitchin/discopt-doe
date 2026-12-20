@@ -31,6 +31,8 @@ import random
 from dataclasses import dataclass
 from typing import Mapping, Sequence, cast
 
+from discopt.doe._seed import normalize_seed
+
 LevelSpec = Mapping[str, Sequence[object]]
 
 
@@ -200,6 +202,7 @@ def latin_square(k: int, *, seed: int | None = None) -> list[list[int]]:
     result is uniform over a non-trivial subset of all Latin squares of
     order k — good enough for randomization purposes in DoE.
     """
+    seed = normalize_seed(seed)
     if k < 2:
         raise ValueError(f"latin_square requires k >= 2, got {k}")
     base = _mols_prime_power(k)[0]
@@ -216,6 +219,7 @@ def graeco_latin_square(
     this construction does not cover (e.g. 10, 12), even where such squares
     exist mathematically.
     """
+    seed = normalize_seed(seed)
     if k == 2:
         raise ValueError("Graeco-Latin square does not exist for k = 2")
     if k == 6:
@@ -228,6 +232,7 @@ def hyper_graeco_latin_square(
     k: int, *, seed: int | None = None
 ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
     """Three mutually orthogonal Latin squares (5 factors total)."""
+    seed = normalize_seed(seed)
     if k < 4:
         raise ValueError("hyper-Graeco-Latin requires k >= 4")
     if k == 6:
@@ -325,6 +330,7 @@ def latin_square_design(
         ``run_order`` (0..total_runs-1). Run order is shuffled across
         the whole experiment.
     """
+    seed = normalize_seed(seed)
     if not factors:
         raise ValueError("at least one factor required")
     names = tuple(factors.keys())

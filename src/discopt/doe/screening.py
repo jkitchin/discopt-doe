@@ -94,6 +94,8 @@ from typing import Any, Mapping, NamedTuple, Sequence, cast
 
 import numpy as np
 
+from discopt.doe._seed import normalize_seed
+
 
 @dataclass(frozen=True)
 class FactorialDesign:
@@ -203,6 +205,7 @@ def factorial_2level_design(
         Rows are tagged with ``replicate``, ``run_order``, and
         ``is_center``. Run order is shuffled across the whole experiment.
     """
+    seed = normalize_seed(seed)
     if not factors:
         raise ValueError("at least one factor required")
     if replicates < 1:

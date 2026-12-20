@@ -48,6 +48,7 @@ from typing import Any, Mapping, Sequence, cast
 import numpy as np
 
 from discopt.doe.anova import AnovaEffect
+from discopt.doe._seed import normalize_seed
 
 __all__ = [
     "BlockedFactorialDesign",
@@ -231,6 +232,7 @@ def blocked_factorial_design(
     -------
     BlockedFactorialDesign
     """
+    seed = normalize_seed(seed)
     if not factors:
         raise ValueError("at least one factor required")
     names = tuple(factors.keys())
@@ -452,6 +454,7 @@ def split_plot_design(
     seed : int, optional
         Reproducible randomization.
     """
+    seed = normalize_seed(seed)
     if not whole_plot_factors or not sub_plot_factors:
         raise ValueError("a split-plot needs at least one whole-plot and one sub-plot factor")
     overlap = set(whole_plot_factors) & set(sub_plot_factors)
