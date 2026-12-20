@@ -17,8 +17,10 @@ the CLI takes as `discopt doe new --template NAME`.
 | Which of these factors actually matter? | 2-level factorial | `factorial-2level` |
 | …and there are too many of them for every combination | Fractional factorial, Plackett-Burman | `fractional-factorial`, `plackett-burman` |
 | …and some may act through curvature | Definitive screening | `definitive-screening` |
+| …and they have three or more levels (catalysts, solvents, …) | Generalized subset, orthogonal array | Python: `generalized_subset_design`, `orthogonal_array_design` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
+| Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | Python: `taguchi_design`, `taguchi_analysis` |
 | Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken, Doehlert | `central-composite`, `box-behnken`, `doehlert` |
 | Nothing yet — I want coverage before I commit to a model | Latin hypercube | `latin-hypercube` |
 | How precisely can I pin down *this* model's coefficients? | Model-based optimal | `linear`, `polynomial-1d`, `response-surface-2d`, `response-surface-3d` |
@@ -27,10 +29,11 @@ the CLI takes as `discopt doe new --template NAME`.
 | What is the best operating point? (not: what is the model?) | Active learning | CLI: `discopt doe optimize` |
 | Which of two rival models is right? | Discrimination design | Python: `discriminate_design` |
 
-Two rows are deliberately not in the browser app. Active learning needs a
+Rows marked CLI or Python are not in the browser app. Active learning needs a
 surrogate refit between rounds, and discrimination needs the base `discopt`
-solver; both are one command or one function call away at the keyboard. See
-{doc}`the CLI workflow <notebooks/doe_cli>`.
+solver; both are one command or one function call away at the keyboard (see
+{doc}`the CLI workflow <notebooks/doe_cli>`). The split-plot, blocked,
+mixed-level and Taguchi designs are one function call each in Python.
 
 ## Which factors matter? — screening
 
@@ -84,6 +87,55 @@ A design with as many effects as runs leaves no residual degrees of freedom and
 so no ANOVA. `discopt doe anova` then reports the effects against Lenth's
 pseudo standard error {cite:p}`lenth1989`, which assumes most effects are inert.
 `lenth_pse` and `half_normal_scores` give the same numbers in Python.
+
+### Factors with more than two levels
+
+Squeezing a four-solvent factor into a low/high pair throws away the
+question you wanted answered. Two designs fraction a *mixed-level* factorial
+instead.
+
+**`generalized_subset_design(levels, reduction)`** cuts the full factorial
+by an integer `reduction` {cite:p}`Surowiec2017`. When every factor has at
+least `reduction` levels, every level of every factor stays in the design in
+near-equal numbers; a factor with fewer levels can lose levels from a subset,
+and the function warns when it does. The `reduction` complementary
+subsets together make up the full factorial, so you can run subset 0 and add
+subset 1 later if you need to (`subset=[0, 1]` returns them as blocks). It is
+not orthogonal in general, so use it for main effects.
+
+**`orthogonal_array_design(levels)`** assigns factors to the columns of a
+catalogued orthogonal array: L4–L64 for two levels, L9/L27/L81 for three,
+L16b/L64b for four, L25 and L49 (the Rao-Hamming arrays {cite:p}`Rao1947`),
+L12 (Plackett-Burman {cite:p}`PlackettBurman1946`), and the mixed L18
+($2^1 3^7$) {cite:p}`Hedayat1999`. Main effects are exactly orthogonal. Interactions are
+aliased with main effects, and each column's generator label shows which.
+Columns use Taguchi's 1-based numbering, so a textbook column assignment
+carries over directly. When no array matches the levels exactly, it uses
+Taguchi's two standard techniques {cite:p}`Phadke1989`. *Dummy levels* put
+two 2-level and three 3-level factors in L18. *Column merging* builds a
+4-level factor from three columns of a two-level array, which puts one 4-level
+and four 2-level factors in L8.
+
+Analyse multi-level designs with `anova_report` (and, for Taguchi studies,
+the `taguchi_analysis` response tables). Do not use `effects_estimates`:
+it is a two-level tool and reports a single "effect" between two levels of a
+three-level factor.
+
+### Robust settings — Taguchi designs
+
+When the goal is settings that work *despite* noise you cannot control in
+production (raw-material lot, humidity, operator), **`taguchi_design(control,
+noise)`** crosses an inner array of control factors with an outer array of
+noise factors. **`taguchi_analysis(rows, y, kind=..., design=design)`**
+reduces each control setting's responses to a signal-to-noise ratio and
+reports the response tables, ranks and best levels. Passing `design=` lets it
+reject noise factors given as control factors and name any control settings
+with missing responses {cite:p}`Taguchi1987,Phadke1989`. S/N ratios and crossed arrays have
+well-known critics {cite:p}`Box1988,Nair1992`. A combined-array
+response-surface model is the common alternative when runs are expensive
+{cite:p}`Myers2016`.
+
+All three are worked through in {doc}`notebooks/mixed-level-designs`.
 
 ## Something else is varying — blocking
 

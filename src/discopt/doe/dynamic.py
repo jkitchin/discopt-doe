@@ -21,14 +21,31 @@ sensitivities ``∂y/∂θ`` come from autodiff through the integrator (no finit
 differences, no sensitivity equations to write), and a sampling time can be a
 continuous design variable because the step size is ``(t_j - t0) / n_steps``.
 
-Two schemes are offered: classical fourth-order Runge-Kutta (``"rk4"``, the
-default) and the implicit trapezoidal rule (``"trapezoid"``, for stiff systems;
+Three integrators are offered. Two are fixed-step schemes written here:
+classical fourth-order Runge-Kutta (``"rk4"``, the default) and the implicit
+trapezoidal rule (``"trapezoid"``, for stiff systems;
 each step solves its implicit equation with a few Newton iterations, unrolled
 so every autodiff mode works). The trapezoidal rule is A-stable, so it never
 blows up, but it is not L-stable: a very fast mode is damped slowly and
 oscillates in sign, so resolve it (or its equilibrium) with enough steps.
 Neither scheme adapts its step: choose ``n_steps`` so the answer no longer
 changes when you double it.
+
+The third, ``"diffrax"`` (the optional ``discopt-doe[diffrax]`` extra), hands
+the integration to `diffrax <https://docs.kidger.site/diffrax/>`_: an adaptive
+solver with error control (``rtol``/``atol``), by default the L-stable implicit
+``Kvaerno5`` for stiff systems or the explicit ``Tsit5``/``Dopri5``/``Dopri8``.
+All sampling times come from one solve that steps exactly onto each of them
+(``SaveAt(ts=...)`` with ``step_ts``), so a saved state is error-controlled
+and a sampling time stays a differentiable design variable; ``breakpoints``
+become the step controller's ``jump_ts``. It
+differentiates through the solver with ``DirectAdjoint``, which supports
+forward and reverse mode and their compositions (the FIM uses reverse mode,
+the fit forward mode, a design solve may need second derivatives); its memory
+grows with ``max_steps``. A solve that fails (``max_steps`` reached, a step
+size collapsing) gives NaN responses and NaN sensitivities rather than
+raising, which the FIM and :meth:`ODEExperiment.check_accuracy` report as
+non-finite.
 
 A collocation transcription (:mod:`discopt.dae`) is *not* used here on purpose:
 there the trajectory is a set of equality-constrained variables, so every FIM
@@ -62,7 +79,8 @@ from discopt.estimate import EstimationResult, Experiment, ExperimentModel
 
 __all__ = ["ODEExperiment", "ode_experiment"]
 
-_METHODS = ("rk4", "trapezoid")
+_METHODS = ("rk4", "trapezoid", "diffrax")
+_DIFFRAX_SOLVERS = ("kvaerno5", "kvaerno4", "kvaerno3", "tsit5", "dopri5", "dopri8")
 
 
 def _jax():
@@ -71,6 +89,19 @@ def _jax():
 
     jax.config.update("jax_enable_x64", True)
     return jax, jnp
+
+
+def _diffrax():
+    """The diffrax module, or an ImportError that says how to install it."""
+    _jax()  # x64 on before diffrax builds any solver constants
+    try:
+        import diffrax
+    except ImportError as e:  # pragma: no cover - exercised only without diffrax
+        raise ImportError(
+            "method='diffrax' needs the optional diffrax package: "
+            "pip install 'discopt-doe[diffrax]'"
+        ) from e
+    return diffrax
 
 
 @dataclass
@@ -84,7 +115,8 @@ class ODEExperiment(Experiment):
     * :meth:`jacobian` and :meth:`fim`, the sensitivity matrix and Fisher
       information from a compiled Jacobian (a fraction of a millisecond per
       call after the first), for custom design searches;
-    * :meth:`check_accuracy`, which compares ``n_steps`` against twice as many;
+    * :meth:`check_accuracy`, which compares ``n_steps`` against twice as many
+      (for ``method="diffrax"``: ``rtol``/``atol`` against 100x tighter);
     * :meth:`estimate`, a least-squares fit with the exact autodiff Jacobian
       that the discopt-doe loops use in place of the NLP-based estimator.
 
@@ -111,6 +143,10 @@ class ODEExperiment(Experiment):
     t0: float = 0.0
     name: str = "ode"
     breakpoints: tuple[float, ...] = ()
+    solver: str = "kvaerno5"
+    rtol: float = 1e-8
+    atol: float = 1e-10
+    max_steps: int = 4096
     response_names: list[str] = field(init=False)
     response_times: dict[str, float | str] = field(init=False)
 
@@ -215,6 +251,75 @@ class ODEExperiment(Experiment):
         x_end, _ = jax.lax.scan(step, x0, (t_steps, h_steps, lo_steps, hi_steps))
         return x_end
 
+    def _states_at(self, x0, ts, p: dict, u: dict):
+        """States at each time in ``ts`` (shape ``(len(ts), n_states)``), from ``x0`` at ``t0``.
+
+        The fixed-step methods integrate from ``t0`` to every time separately
+        (batched); ``"diffrax"`` does one adaptive solve and saves at all of
+        them. ``ts`` may be traced (designed sampling times) and in any order.
+        """
+        jax, jnp = _jax()
+        ts = jnp.asarray(ts, dtype=float)
+        if self.method != "diffrax":
+            return jax.vmap(lambda te: self._integrate(x0, te, p, u))(ts)
+        return self._diffrax_states(x0, ts, p, u)
+
+    def _diffrax_states(self, x0, ts, p: dict, u: dict):
+        jax, jnp = _jax()
+        dfx = _diffrax()
+        # SaveAt needs non-decreasing times; designed sampling times can come in
+        # any order, so sort and undo the sort (both are differentiable gathers).
+        order = jnp.argsort(ts)
+        ts_sorted = ts[order]
+        t1 = ts_sorted[-1]
+        rtol, atol = float(self.rtol), float(self.atol)
+        if self.solver.startswith("kvaerno"):
+            import optimistix as optx  # a diffrax dependency
+
+            # The default Newton (chord) tolerance follows the step controller's;
+            # at tight rtol the stage equations then fail to converge, every step
+            # is rejected and the solve runs out of max_steps (seen at rtol=1e-8
+            # on a smooth Arrhenius decay, with or without jumps). 1000x tighter
+            # converges in the same few iterations.
+            solver = getattr(dfx, self.solver.capitalize())(
+                root_finder=optx.Chord(rtol=rtol * 1e-3, atol=atol * 1e-3)
+            )
+        else:
+            solver = getattr(dfx, self.solver.capitalize())()
+        # step_ts: land a step exactly on every sampling time, so a saved state
+        # is a solver step (error-controlled) rather than a dense-output
+        # interpolation, which the controller does not check (~30x rtol off).
+        # It also keeps Kvaerno5 from stalling after a jump_ts at tight rtol.
+        controller = dfx.ClipStepSizeController(
+            dfx.PIDController(rtol=rtol, atol=atol),
+            step_ts=ts_sorted,
+            jump_ts=jnp.asarray(self.breakpoints, dtype=float) if self.breakpoints else None,
+        )
+        sol = dfx.diffeqsolve(
+            dfx.ODETerm(lambda t, x, args: self._rhs_vec(t, x, p, u)),
+            solver,
+            t0=float(self.t0),
+            t1=t1,
+            dt0=None,
+            y0=x0,
+            saveat=dfx.SaveAt(ts=ts_sorted),
+            stepsize_controller=controller,
+            adjoint=dfx.DirectAdjoint(),
+            max_steps=int(self.max_steps),
+            throw=False,
+        )
+        # A failed solve must poison the derivatives too, in both AD modes, or
+        # the FIM is silently zero. jnp.where(ok, ys, nan) masks the gradient;
+        # multiplying ys by NaN fixes forward mode only, because in reverse mode
+        # the unsaved part of diffrax's output buffer has no path back to the
+        # inputs and the NaN cotangent is dropped. So also add NaN times a sum
+        # of every input: zero (with zero derivative) when the solve succeeds,
+        # NaN with NaN derivatives when it fails.
+        ok = sol.result == dfx.RESULTS.successful
+        inputs = sum(jnp.sum(jnp.asarray(v)) for v in (x0, ts, *p.values(), *u.values()))
+        ys = sol.ys * jnp.where(ok, 1.0, jnp.nan) + jnp.where(ok, 0.0, jnp.nan) * inputs
+        return ys[jnp.argsort(order)]
+
     def _measure(self, x, p: dict, u: dict):
         _, jnp = _jax()
         xs = self._as_dict(self.state_names, [x[i] for i in range(len(self.state_names))])
@@ -244,9 +349,10 @@ class ODEExperiment(Experiment):
         t_ends = jnp.stack(
             [jnp.asarray(u[t] if isinstance(t, str) else t, dtype=float) for t in self.sample_times]
         )
-        # One integrator traced once and batched over the end times: each
-        # response integrates from t0 with its own step (t_j - t0) / n_steps.
-        states = jax.vmap(lambda te: self._integrate(x0, te, p, u))(t_ends)
+        # Fixed-step methods: one integrator traced once and batched over the
+        # end times, each response integrating from t0 with its own step
+        # (t_j - t0) / n_steps. diffrax: one adaptive solve saved at all times.
+        states = self._states_at(x0, t_ends, p, u)
         meas = jax.vmap(lambda x: self._measure(x, p, u))(states)
         return meas.reshape(-1)
 
@@ -379,18 +485,28 @@ class ODEExperiment(Experiment):
         rtol: float = 1e-3,
         warn: bool = True,
     ) -> float:
-        """Largest change in the responses and sensitivities when ``n_steps`` doubles.
+        """Largest change in the responses and sensitivities on a finer integration.
 
         A fixed-step integrator is only as accurate as its step. This recomputes
         the responses and the Jacobian with ``2 * n_steps`` and returns the
         largest change relative to the largest magnitude of each. When it
         exceeds ``rtol`` (and ``warn``), a warning suggests more steps; a fast
-        mode (a large rate constant, a stiff system) is the usual cause.
+        mode (a large rate constant, a stiff system) is the usual cause. For
+        ``method="diffrax"`` the finer integration uses the solver tolerances
+        divided by 100 instead (the ``rtol`` argument here is the acceptance
+        threshold, not the solver's).
         """
         import dataclasses
         import warnings
 
-        fine = dataclasses.replace(self, n_steps=2 * int(self.n_steps))
+        if self.method == "diffrax":
+            fine = dataclasses.replace(
+                self, rtol=float(self.rtol) / 100, atol=float(self.atol) / 100
+            )
+            advice = "tighten the solver rtol/atol"
+        else:
+            fine = dataclasses.replace(self, n_steps=2 * int(self.n_steps))
+            advice = "increase n_steps, or use method='trapezoid' for a stiff system"
         change = 0.0
         for coarse_val, fine_val in (
             (
@@ -408,10 +524,15 @@ class ODEExperiment(Experiment):
             scale = max(float(np.max(np.abs(fine_val))), 1e-300)
             change = max(change, float(np.max(np.abs(coarse_val - fine_val))) / scale)
         if warn and change > rtol:
+            what = (
+                f"rtol={self.rtol:g}/atol={self.atol:g}"
+                if self.method == "diffrax"
+                else f"n_steps={self.n_steps}"
+            )
             warnings.warn(
-                f"n_steps={self.n_steps} is not converged: doubling it changes the responses "
-                f"or sensitivities by {change:.2g} (relative), above rtol={rtol:g}. Increase "
-                "n_steps, or use method='trapezoid' for a stiff system.",
+                f"{what} is not converged: a finer integration changes the responses "
+                f"or sensitivities by {change:.2g} (relative), above rtol={rtol:g}. "
+                f"Advice: {advice}.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -452,6 +573,13 @@ class ODEExperiment(Experiment):
             t_max = max(float(u[t]) if isinstance(t, str) else float(t) for t in self.sample_times)
             times = np.linspace(self.t0, t_max, 101)
         x0 = self._initial_state(p, u)
+        times = np.asarray(times, dtype=float)
+        if self.method == "diffrax":
+            xs = np.array(self._states_at(x0, np.maximum(times, self.t0), p, u))
+            xs[times <= self.t0] = np.asarray(x0)
+            out = {"t": times}
+            out.update({s: xs[:, i] for i, s in enumerate(self.state_names)})
+            return out
         xs = np.array(
             [
                 np.asarray(self._integrate(x0, float(t), p, u)) if t > self.t0 else np.asarray(x0)
@@ -621,6 +749,10 @@ def ode_experiment(
     t0: float = 0.0,
     name: str = "ode",
     breakpoints: Sequence[float] = (),
+    solver: str = "kvaerno5",
+    rtol: float = 1e-8,
+    atol: float = 1e-10,
+    max_steps: int = 4096,
 ) -> ODEExperiment:
     """Build an :class:`~discopt.estimate.Experiment` from an ODE model.
 
@@ -654,10 +786,12 @@ def ode_experiment(
     measurement_error : float or mapping measured name -> float
         Standard deviation of each measured quantity.
     n_steps : int, default 50
-        Fixed steps from ``t0`` to each sampling time.
-    method : {"rk4", "trapezoid"}
-        Explicit Runge-Kutta 4, or the A-stable implicit trapezoidal rule for
-        stiff systems.
+        Fixed steps from ``t0`` to each sampling time (``"rk4"`` and
+        ``"trapezoid"`` only).
+    method : {"rk4", "trapezoid", "diffrax"}
+        Explicit Runge-Kutta 4, the A-stable implicit trapezoidal rule for
+        stiff systems, or an adaptive diffrax solver with error control (needs
+        ``pip install 'discopt-doe[diffrax]'``).
     t0 : float, default 0
         Start time of the experiment.
     name : str
@@ -668,7 +802,23 @@ def ode_experiment(
         there (``n_steps`` per segment), so no step straddles a jump. Without
         them RK4 drops to first order across each jump: for a 9-level
         temperature profile, 50 steps give a FIM ~3e-3 off, against 2e-8 with
-        50 steps per segment.
+        50 steps per segment. With ``method="diffrax"`` they are the step
+        controller's ``jump_ts``: the solver steps exactly to each jump.
+    solver : {"kvaerno5", "kvaerno4", "kvaerno3", "tsit5", "dopri5", "dopri8"}
+        The diffrax solver (``method="diffrax"`` only). The Kvaerno methods are
+        L-stable implicit (ESDIRK) methods for stiff systems; Tsit5, Dopri5 and
+        Dopri8 are explicit and cheaper on non-stiff ones.
+    rtol, atol : float, default 1e-8, 1e-10
+        Relative and absolute error tolerances of the adaptive step
+        (``method="diffrax"`` only). The error control acts on the states,
+        not on their sensitivities, which come from differentiating the solver:
+        expect the FIM to be roughly 10-100x less accurate than ``rtol`` (about
+        3e-7 at the default on a smooth two-step reaction with Kvaerno5, and
+        converging as ``rtol`` tightens). :meth:`ODEExperiment.check_accuracy`
+        measures it.
+    max_steps : int, default 4096
+        Step budget of one diffrax solve; a solve that needs more returns NaN.
+        Reverse-mode memory grows with it.
 
     Returns
     -------
@@ -678,6 +828,14 @@ def ode_experiment(
         raise ValueError(f"method must be one of {_METHODS}, got {method!r}")
     if int(n_steps) < 1:
         raise ValueError("n_steps must be >= 1")
+    if method == "diffrax":
+        _diffrax()  # fail here, with install advice, not at the first evaluation
+        if solver not in _DIFFRAX_SOLVERS:
+            raise ValueError(f"solver must be one of {_DIFFRAX_SOLVERS}, got {solver!r}")
+        if not (rtol > 0 and atol > 0):
+            raise ValueError("rtol and atol must be positive")
+        if int(max_steps) < 1:
+            raise ValueError("max_steps must be >= 1")
     design = {k: (float(v[0]), float(v[1])) for k, v in (design_inputs or {}).items()}
     for k, (lo, hi) in design.items():
         if not hi > lo:
@@ -750,4 +908,8 @@ def ode_experiment(
         t0=float(t0),
         name=name,
         breakpoints=bps,
+        solver=solver,
+        rtol=float(rtol),
+        atol=float(atol),
+        max_steps=int(max_steps),
     )

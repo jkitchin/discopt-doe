@@ -19,8 +19,13 @@ different question:
 
 2. **"Does this factor matter?"** — 2-level full and fractional factorial
    screening designs {cite:p}`BoxHunter2005,Montgomery2017`, signed
-   main-effect estimates, and ANOVA F-tables {cite:p}`Fisher1935`. Mixture
-   designs {cite:p}`Scheffe1958,Cornell2002` and Latin / Graeco-Latin squares
+   main-effect estimates, and ANOVA F-tables {cite:p}`Fisher1935`. Factors
+   with more than two levels get generalized subset designs
+   {cite:p}`Surowiec2017` and orthogonal arrays {cite:p}`Hedayat1999`, and
+   Taguchi crossed arrays with signal-to-noise analysis
+   {cite:p}`Taguchi1987,Phadke1989` find settings that are robust to noise
+   (see {doc}`notebooks/mixed-level-designs`). Mixture designs
+   {cite:p}`Scheffe1958,Cornell2002` and Latin / Graeco-Latin squares
    {cite:p}`Cochran1957` round out the classical toolbox.
 
 3. **"How precisely can I estimate the model parameters?"** — exact
