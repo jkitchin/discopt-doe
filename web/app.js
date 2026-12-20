@@ -594,11 +594,18 @@ const YES = "✓ yes";
 const NO = "✗ no";
 const VERDICT_CLASS = { [YES]: "yes", [NO]: "no" };
 
+const SN_LABEL = {
+  larger: "larger-the-better",
+  smaller: "smaller-the-better",
+  nominal: "nominal-the-best",
+  nominal_variance: "nominal-the-best (variance only)",
+};
+
 /** Taguchi's two response tables (S/N and mean) and the best settings. */
 function taguchiBlock(tg, response) {
   const wrap = document.createElement("div");
   const heading = document.createElement("h4");
-  heading.textContent = `Signal-to-noise (${tg.kind}) — larger is better`;
+  heading.textContent = `Signal-to-noise for ${SN_LABEL[tg.kind] ?? tg.kind} (higher S/N is better)`;
   wrap.appendChild(heading);
   const means = Object.fromEntries(
     Object.entries(tg.level_mean).map(([f, pairs]) => [f, Object.fromEntries(pairs)]),
@@ -1318,6 +1325,15 @@ async function runAnalyses(out, pending, diag) {
             dataTable(el, ["source", "ss", "df", "ms", "f", "p", "significant"], rows, {
               cellClass: (v, c) => (c === "significant" ? (VERDICT_CLASS[v] ?? "") : ""),
             });
+          } else if (anova.taguchi) {
+            // The S/N tables below do not need the raw-response ANOVA; the
+            // notes say why it could not run.
+            el.appendChild(
+              note("No ANOVA of the individual responses", [
+                "The signal-to-noise analysis below does not depend on it; the notes at the " +
+                  "end say why it could not run.",
+              ]),
+            );
           } else {
             el.appendChild(
               note(
@@ -1339,7 +1355,10 @@ async function runAnalyses(out, pending, diag) {
           if (anova.taguchi) el.appendChild(taguchiBlock(anova.taguchi, anova.response));
           if (anova.level_means?.length) {
             const heading = document.createElement("h4");
-            heading.textContent = "Mean response at each level";
+            heading.textContent =
+              anova.level_means_kind === "adjusted"
+                ? "Mean response at each level (least-squares adjusted)"
+                : "Mean response at each level";
             el.appendChild(heading);
             const rows = anova.level_means.map((e) => ({
               factor: e.factor,
@@ -1349,6 +1368,9 @@ async function runAnalyses(out, pending, diag) {
             }));
             dataTable(el, ["factor", "level means", "delta", "rank"], rows);
           }
+          // Caveats the analysis raised (non-orthogonal factors, missing or
+          // unequal Taguchi settings, why an ANOVA could not run).
+          if (anova.notes?.length) el.appendChild(note("Notes on this analysis", anova.notes));
           if (anova.effects?.length) {
             const heading = document.createElement("h4");
             heading.textContent = "Effect estimates (high minus low)";

@@ -126,16 +126,42 @@ def test_gsd_errors(tmp_path):
         )
 
 
-def test_gsd_level_warning_is_reported(tmp_path):
+@pytest.mark.parametrize(
+    ("levels", "reduction"),
+    [
+        ({"a": ["A", "B", "C"], "b": ["w", "x"]}, 2),
+        ({"a": ["A", "B"], "b": ["w", "x"]}, 2),
+        ({"a": ["A", "B", "C"], "b": ["w", "x", "y"]}, 2),
+        ({"a": ["A", "B", "C"], "b": ["w", "x", "y", "z"]}, 2),
+        ({"a": ["A", "B", "C"], "b": ["w", "x", "y"]}, 3),
+        ({"A": [1, 2], "B": [1, 2, 3, 4]}, 4),  # also leaves out levels
+    ],
+)
+def test_gsd_that_cannot_estimate_main_effects_is_refused(tmp_path, levels, reduction):
+    """A two-factor GSD aliases one main effect with the other; `anova` could never
+    analyse it, so `new` refuses it instead of letting every run be made first."""
+    path = tmp_path / "g.xlsx"
+    with pytest.raises(DoEError, match="cannot estimate every main effect.*--reduction"):
+        do_new(_params(path, "generalized-subset", levels=levels, reduction=reduction))
+    assert not path.exists()
+
+
+def test_gsd_two_factors_with_both_subsets_is_fine(tmp_path):
+    """The full factorial (every subset) of two factors is estimable."""
+    path = tmp_path / "g.xlsx"
+    levels = {"a": ["A", "B", "C"], "b": ["w", "x"]}
+    do_new(_params(path, "generalized-subset", levels=levels, reduction=2, subsets=[0, 1]))
+    _fill(path, lambda r: {"A": 0, "B": 1, "C": 2}[r["a"]])
+    assert do_anova({"workbook": str(path)})["n_observations"] == 6
+
+
+def test_oa_warning_is_reworded_for_the_cli(tmp_path):
     out = do_new(
-        _params(
-            tmp_path / "w.xlsx",
-            "generalized-subset",
-            levels={"A": [1, 2], "B": [1, 2, 3, 4]},
-            reduction=4,
-        )
+        _params(tmp_path / "w.xlsx", "orthogonal-array", levels={"A": list(range(6)), "B": [0, 1]})
     )
-    assert any("leave out" in w for w in out["warnings"])
+    assert out["array"] == "L49"
+    (w,) = out["warnings"]
+    assert "generalized-subset template" in w and "full_factorial_design" not in w
 
 
 # --------------------------------------------------------------------------
@@ -290,14 +316,15 @@ def test_cli_end_to_end(tmp_path, capsys):
     )
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["inner_array"] == "L9" and len(out["designs"]) == 36  # L9 x L4
+    assert out["inner_array"] == "L9" and len(out["designs"]) == 18  # L9 x 2-run full
     _fill(p, lambda r: r["A"] * (2 if r["N"] == "hi" else 1))
     assert main(["doe", "anova", str(p), "--sn", "larger"]) == 0
     text = capsys.readouterr().out
     assert "larger" in text.lower()
 
     g = tmp_path / "gsd.xlsx"
-    argv = ["doe", "new", "generalized-subset", "--levels", "A:a,b,c", "--levels", "B:1,2"]
+    argv = ["doe", "new", "generalized-subset", "--levels", "A:a,b,c", "--levels", "B:1,2,3"]
+    argv += ["--levels", "C:x,y"]
     assert main([*argv, "--reduction", "2", "--subset", "1", "-o", str(g)]) == 0
     assert Workbook.open(g).template_args()["subsets"] == [1]
 
@@ -327,11 +354,104 @@ def test_gsd_anova_includes_level_means(tmp_path):
     path = tmp_path / "gsd.xlsx"
     do_new(_params(path, "generalized-subset", levels=GSD_LEVELS, reduction=2))
     _fill(path, lambda r: r["T"])
-    with pytest.warns(UserWarning):
-        res = do_anova({"workbook": str(path)})
+    res = do_anova({"workbook": str(path)})
     lm = {e["factor"]: e for e in res["level_means"]}
     assert [m["level"] for m in lm["solv"]["levels"]] == ["w", "x", "y", "z"]
     assert [m["mean"] for m in lm["T"]["levels"]] == pytest.approx([50.0, 80.0])
+
+
+def test_gsd_level_means_are_adjusted_when_not_orthogonal(tmp_path):
+    """y depends on `cat` alone. Raw solvent means in this GSD would be 5/10/15/5
+    (confounded with cat); the adjusted means are flat, and the caveat is in the
+    result rather than only on stderr."""
+    path = tmp_path / "gsd.xlsx"
+    do_new(_params(path, "generalized-subset", levels=GSD_LEVELS, reduction=3))
+    _fill(path, lambda r: {"A": 0.0, "B": 10.0, "C": 20.0}[r["cat"]])
+    res = do_anova({"workbook": str(path)})
+    assert res["level_means_kind"] == "adjusted"
+    lm = {e["factor"]: e for e in res["level_means"]}
+    assert [m["mean"] for m in lm["solv"]["levels"]] == pytest.approx([10.0] * 4)
+    assert [m["mean"] for m in lm["cat"]["levels"]] == pytest.approx([0.0, 10.0, 20.0])
+    assert lm["cat"]["rank"] == 1 and lm["solv"]["delta"] == pytest.approx(0.0, abs=1e-9)
+    assert sum(m["n"] for m in lm["solv"]["levels"]) == 8
+    assert any("not orthogonal" in n for n in res["notes"])
+    assert "Least-squares (adjusted) mean" in res["summary"] and "note:" in res["summary"]
+
+
+def test_oa_level_means_are_plain_means(tmp_path):
+    path = tmp_path / "oa.xlsx"
+    levels = {"A": [1.0, 2.0, 3.0], "B": [1.0, 2.0, 3.0], "C": [1.0, 2.0, 3.0]}
+    do_new(_params(path, "orthogonal-array", levels=levels))
+    _fill(path, lambda r: r["A"] * r["B"])
+    res = do_anova({"workbook": str(path)})
+    assert res["level_means_kind"] == "marginal"
+    lm = {e["factor"]: e for e in res["level_means"]}
+    assert [m["mean"] for m in lm["A"]["levels"]] == pytest.approx([2.0, 4.0, 6.0])
+
+
+def test_taguchi_single_noise_factor_uses_full_outer_array(tmp_path):
+    """One 2-level noise factor: a 2-run outer array (18 runs with L9), not L4 (36)."""
+    path = tmp_path / "tg.xlsx"
+    levels = {"T": [50.0, 65.0, 80.0], "P": [1.0, 2.0, 3.0]}
+    out = do_new(_params(path, "taguchi", levels=levels, noise_levels={"lot": ["L1", "L2"]}))
+    assert (out["inner_array"], out["outer_array"]) == ("L9", "full")
+    assert len(out["designs"]) == 18 and "warnings" not in out
+    forced = do_new(
+        _params(
+            tmp_path / "f.xlsx",
+            "taguchi",
+            levels=levels,
+            noise_levels={"lot": ["L1", "L2"]},
+            outer_array="L4",
+        )
+    )
+    assert len(forced["designs"]) == 36
+
+
+def test_taguchi_names_missing_settings(tmp_path):
+    """The analysis is given the rebuilt design, so a missing setting is named."""
+    path = tmp_path / "tg.xlsx"
+    do_new(_params(path, "taguchi", levels=CONTROL, noise_levels=NOISE))
+    wb = Workbook.open(path)
+    first = wb.pending_runs()[0]
+    skip = (first["A"], first["B"], first["C"])
+    wb.record_responses(
+        {
+            int(r["run_id"]): 10 + r["A"]
+            for r in wb.pending_runs()
+            if (r["A"], r["B"], r["C"]) != skip
+        }
+    )
+    wb.save()
+    res = do_anova({"workbook": str(path)})
+    (note,) = [n for n in res["notes"] if "missing" in n]
+    assert "design=" not in note and str(skip[2]) in note
+
+
+def test_sn_is_refused_for_other_templates(tmp_path):
+    path = tmp_path / "oa.xlsx"
+    do_new(_params(path, "orthogonal-array", levels={"A": [1, 2], "B": [1, 2], "C": [1, 2]}))
+    _fill(path, lambda r: r["A"])
+    with pytest.raises(DoEError, match="--sn applies to Taguchi"):
+        do_anova({"workbook": str(path), "sn_kind": "larger"})
+
+
+def test_cli_refuses_duplicate_factor_names_and_bad_counts(tmp_path, capsys):
+    base = ["doe", "new", "orthogonal-array", "-o", str(tmp_path / "a.xlsx")]
+    assert main([*base, "--levels", "T:1,2,3", "--levels", "T:4,5,6"]) == 1
+    assert "given twice" in capsys.readouterr().err
+    tg = ["doe", "new", "taguchi", "-o", str(tmp_path / "t.xlsx"), "--levels", "A:1,2"]
+    assert main([*tg, "--noise", "N:a,b", "--noise", "N:c,d"]) == 1
+    assert "given twice" in capsys.readouterr().err
+    assert main([*base, "--levels", "T:1,2", "--levels", "P:1,2", "--replicates", "0"]) == 1
+    assert "replicates must be at least 1" in capsys.readouterr().err
+    gsd = ["doe", "new", "generalized-subset", "-o", str(tmp_path / "g.xlsx")]
+    gsd += ["--levels", "A:1,2,3", "--levels", "B:1,2,3"]
+    assert main([*gsd, "--reduction", "0"]) == 1
+    assert not (tmp_path / "a.xlsx").exists() and not (tmp_path / "g.xlsx").exists()
+    for bad in ("T:50,nan,80", "T:1,inf"):
+        with pytest.raises(SystemExit):
+            main([*base, "--levels", bad, "--levels", "P:1,2"])
 
 
 # --------------------------------------------------------------------------
@@ -423,3 +543,20 @@ def test_web_rejects_bad_noise_text(bootstrap):
     spec = {"template": "taguchi", "factors": [{"name": "A", "levels": "1,2"}], "noise": "lot"}
     out = json.loads(bootstrap.create_design(json.dumps(spec)))
     assert not out["ok"] and "NAME: L1, L2" in out["error"]
+
+
+def test_web_refuses_duplicates_zeros_and_bad_subsets(bootstrap):
+    def err(spec):
+        out = json.loads(bootstrap.create_design(json.dumps(spec)))
+        assert not out["ok"]
+        return out["error"]
+
+    two_t = [{"name": "T", "levels": "1,2,3"}, {"name": "T", "levels": "4,5,6"}]
+    assert "named 'T'" in err({"template": "orthogonal-array", "factors": two_t})
+    three = [{"name": f, "levels": "1,2,3"} for f in "ABC"]
+    gsd = {"template": "generalized-subset", "factors": three}
+    assert "subset numbers" in err({**gsd, "subsets": "first"})
+    assert "reduction" in err({**gsd, "reduction": 0}).lower()
+    assert "replicates must be at least 1" in err({**gsd, "replicates": "0"})
+    nan = [{"name": "A", "levels": "1,nan,3"}, {"name": "B", "levels": "1,2"}]
+    assert "finite" in err({"template": "orthogonal-array", "factors": nan})

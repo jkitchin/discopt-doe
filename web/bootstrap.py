@@ -326,6 +326,14 @@ def create_design(spec_json: str) -> str:
     factor_pairs: dict[str, tuple[object, object]] | None = None
 
     style = TEMPLATE_UI.get(template, {}).get("factors", "bounds")
+    # A dict keyed on the name would keep the last of two rows called "T" and
+    # silently drop the first; refuse the table instead.
+    seen_names: set[str] = set()
+    for row in spec["factors"]:
+        name = str(row.get("name") or "").strip()
+        if name in seen_names:
+            raise ValueError(f"two factors are named {name!r}; factor names must be unique")
+        seen_names.add(name)
     if style == "bounds":
         for row in spec["factors"]:
             inputs.append((row["name"], float(row["low"]), float(row["high"])))
@@ -371,7 +379,7 @@ def create_design(spec_json: str) -> str:
             float(spec["mixture_total"]) if spec.get("mixture_total") not in (None, "") else None
         ),
         levels=levels,
-        replicates=int(spec.get("replicates") or 1),
+        replicates=_int_option(spec, "replicates", 1),
         factor_pairs=factor_pairs,
         center_points=int(spec.get("center_points") or 0),
         basis=spec.get("basis") or "quadratic",
@@ -400,8 +408,8 @@ def create_design(spec_json: str) -> str:
             spec.get("targets"), spec.get("tolerances"), bool(spec.get("relative_precision"))
         ),
         # Mixed-level design options.
-        reduction=int(spec.get("reduction") or 2),
-        subsets=[int(v) for v in str(spec.get("subsets") or "").replace(",", " ").split()] or None,
+        reduction=_int_option(spec, "reduction", 2),
+        subsets=_parse_subsets(spec.get("subsets")),
         array=str(spec.get("array") or "").strip() or None,
         noise_levels=_parse_noise(spec.get("noise")),
         outer_array=str(spec.get("outer_array") or "").strip() or None,
@@ -423,9 +431,38 @@ def create_design(spec_json: str) -> str:
 def _numeric_levels(values: list[str]) -> list[object]:
     """Levels as floats when every one parses as a number, else as given."""
     try:
-        return [float(v) for v in values]
+        out = [float(v) for v in values]
     except ValueError:
         return list(values)
+    if not all(math.isfinite(v) for v in out):
+        raise ValueError(f"levels {', '.join(values)}: every level must be a finite number")
+    return list(out)
+
+
+def _int_option(spec: dict[str, Any], key: str, default: int) -> int:
+    """A whole-number option, ``default`` only when the box is left empty.
+
+    ``int(spec.get(key) or default)`` would quietly turn an explicit 0 into
+    the default; this passes it on, to be refused with a message.
+    """
+    value = spec.get(key)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key}: expected a whole number, got {value!r}") from None
+
+
+def _parse_subsets(text: object) -> list[int] | None:
+    """``"0, 1"`` -> ``[0, 1]``; blank -> None (subset 0)."""
+    parts = str(text or "").replace(",", " ").split()
+    try:
+        return [int(v) for v in parts] or None
+    except ValueError:
+        raise ValueError(
+            f"subsets: expected subset numbers such as '0' or '0, 1', got {text!r}"
+        ) from None
 
 
 def _parse_noise(text: object) -> dict[str, list[object]] | None:

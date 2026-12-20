@@ -498,3 +498,45 @@ def test_app_analyses_a_mixed_level_workbook(monkeypatch, tmp_path: Path, templa
     headings = " ".join(m.value for m in at.markdown)
     expected = "Signal-to-noise" if template == "taguchi" else "Mean response at each level"
     assert expected in headings
+
+
+def test_app_shows_analysis_notes(monkeypatch, tmp_path: Path) -> None:
+    """The caveats `anova` returns (here: a non-orthogonal GSD, so the level means
+    are adjusted) reach the GUI rather than only stderr."""
+    pytest.importorskip("streamlit.testing.v1")
+    from discopt.doe.cli import NewParams, do_new
+    from discopt.doe.workbook import Workbook
+    from streamlit.testing.v1 import AppTest
+
+    wb_path = tmp_path / "gsd.xlsx"
+    do_new(
+        NewParams(
+            output=wb_path,
+            n=1,
+            inputs=[],
+            response_name="y",
+            measurement_error=1.0,
+            criterion="anova",
+            seed=0,
+            n_starts=1,
+            template="generalized-subset",
+            levels={"cat": ["A", "B", "C"], "solv": ["w", "x", "y", "z"], "T": [50.0, 80.0]},
+            reduction=3,
+        )
+    )
+    wb = Workbook.open(wb_path)
+    wb.record_responses(
+        {
+            int(r["run_id"]): {"A": 0.0, "B": 10.0, "C": 20.0}[r["cat"]] + 0.01 * int(r["run_id"])
+            for r in wb.pending_runs()
+        }
+    )
+    wb.save()
+    monkeypatch.setenv("DISCOPT_DOE_WORKBOOK", str(wb_path))
+    app_path = importlib.util.find_spec("discopt.doe.gui.app").origin
+    at = AppTest.from_file(str(app_path), default_timeout=60)
+    at.run()
+    next(b for b in at.button if b.label.startswith("Run ANOVA")).click().run()
+    assert not at.exception, [str(e) for e in at.exception]
+    assert any("least-squares adjusted" in m.value for m in at.markdown)
+    assert any("not orthogonal" in w.value for w in at.warning)

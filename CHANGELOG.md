@@ -158,12 +158,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   All three are analysed with `discopt doe anova`. For a Taguchi workbook it
   reports the S/N response table, ranks, best levels and the predicted S/N.
-  `anova --sn KIND` switches the ratio. For the other two it adds a table of the
-  mean response at each level, which is still reported when an orthogonal array
-  is saturated and leaves no residual for an F-test. The browser app offers all
-  three in a new *Mixed-level & robust design* group, with the noise factors
-  typed as `lot: A, B; humidity: 30, 70`. The Streamlit GUI opens these
-  workbooks on its ANOVA panel.
+  `anova --sn KIND` switches the ratio, and the analysis is given the rebuilt
+  design, so a missing control setting is named. For the other two it adds a
+  table of the mean response at each level, which is still reported when an
+  orthogonal array is saturated and leaves no residual for an F-test. When the
+  factors are not orthogonal in the runs, as in most generalized subset designs,
+  that table holds least-squares (adjusted) means, since a plain mean would mix
+  in the other factors' effects. The caveats `anova` raises (non-orthogonal or
+  unbalanced factors, missing Taguchi settings) are returned as `notes` and
+  printed in the summary, and the browser app and GUI show them.
+
+  `new` refuses a generalized subset or orthogonal-array design whose runs
+  cannot estimate every main effect (for example any two-factor GSD at one
+  subset), which `anova` could never analyse.
+
+  The browser app offers all three in a new *Mixed-level & robust design* group,
+  with the noise factors typed as `lot: A, B; humidity: 30, 70`. The Streamlit
+  GUI opens these workbooks on its ANOVA panel.
+- `taguchi_design` uses the full factorial for the inner or outer array when it
+  has fewer runs than the smallest orthogonal array that fits: one 2-level noise
+  factor now gives a 2-run outer array (18 runs with L9), not L4 (36 runs).
+  `inner="full"` / `outer="full"` (CLI `--array full`, `--outer-array full`)
+  asks for it explicitly; `inner.array` / `outer.array` reads `"full"`.
 
 ### Changed
 - `anova_report` no longer warns "unbalanced" when the level counts are unequal
@@ -192,6 +208,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agree.
 
 ### Fixed
+- `discopt doe new` and the browser app silently kept only the last of two
+  factors with the same name (`--levels T:1,2,3 --levels T:4,5,6`, and likewise
+  `--noise` and `--factor`). They now refuse it.
+- `--replicates 0` (and the browser app's replicate box set to 0) silently
+  became 1, and `--reduction 0` became 2; both are now refused. `--levels` and
+  the browser app refuse `nan` and `inf` levels. `anova --sn` on a workbook that
+  is not a Taguchi design is refused instead of ignored.
 - The Streamlit GUI opened fractional-factorial and Plackett-Burman workbooks on
   the model-fit panel, which rejects them. It now routes every combinatorial
   design to the ANOVA panel.

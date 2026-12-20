@@ -141,7 +141,15 @@ All three are worked through in {doc}`notebooks/mixed-level-designs`. In the
 app and on the command line they are the `generalized-subset`,
 `orthogonal-array` and `taguchi` templates, analysed with `discopt doe anova`
 (which adds the S/N response tables and best levels for a Taguchi workbook,
-and a table of level means for the other two):
+and a table of level means for the other two; when the factors are not
+orthogonal in the runs, as in most generalized subset designs, those are
+least-squares adjusted means, and the result says so). Either Taguchi array is
+the full factorial of its factors when that is smaller than the smallest
+orthogonal array that fits: a single two-level noise factor gives a 2-run outer
+array, not L4. `--outer-array full` or `--outer-array L4` chooses explicitly.
+A generalized subset design that cannot
+estimate every main effect, such as any two-factor design run as a single
+subset, is refused when you create it:
 
 ```bash
 discopt doe new generalized-subset -o gsd.xlsx --reduction 2 \

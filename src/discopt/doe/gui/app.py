@@ -1932,8 +1932,14 @@ def _anova_panel(path: str, status: dict[str, Any]) -> None:
     cols[2].metric("Balanced", "yes" if out["balanced"] else "no")
     rows_df = pd.DataFrame(out["rows"])
     rows_df = rows_df.rename(columns={"ss": "SS", "df": "df", "ms": "MS", "f": "F", "p": "p-value"})
+    tg = out.get("taguchi")
     if out["rows"]:
         st.dataframe(rows_df, width="stretch")
+    elif tg:
+        st.info(
+            "No ANOVA of the individual responses (see the notes below); the "
+            "signal-to-noise analysis does not depend on it."
+        )
     else:
         st.info(
             "No ANOVA: the design is saturated (no residual degrees of freedom). "
@@ -1941,23 +1947,28 @@ def _anova_panel(path: str, status: dict[str, Any]) -> None:
         )
     if out["rows"] and not out["balanced"]:
         st.caption("Design is unbalanced; Type-I SS depend on factor order in the workbook.")
-    tg = out.get("taguchi")
     if tg:
-        st.markdown(f"#### Signal-to-noise ({tg['kind']}) — larger is better")
+        label = _SN_LABEL.get(tg["kind"], tg["kind"])
+        st.markdown(f"#### Signal-to-noise for {label} (higher S/N is better)")
+        # Level indices 1..k, as in a Taguchi response table: factors with
+        # different levels would otherwise each get their own columns.
         st.dataframe(
             pd.DataFrame(
                 [
                     {
                         "factor": f,
-                        **{f"S/N @ {lvl}": v for lvl, v in tg["level_sn"][f]},
+                        **{f"S/N level {i}": v for i, (_lvl, v) in enumerate(pairs, start=1)},
                         "delta": tg["delta_sn"][f],
                         "rank": tg["rank"][f],
                         "best": tg["best_levels"][f],
                     }
-                    for f in tg["control_factors"]
+                    for f, pairs in ((f, tg["level_sn"][f]) for f in tg["control_factors"])
                 ]
             ),
             width="stretch",
+        )
+        st.caption(
+            _level_legend((f, [lvl for lvl, _ in tg["level_sn"][f]]) for f in tg["control_factors"])
         )
         st.caption(
             f"Predicted S/N at the best setting {tg['predicted_sn']:.4g} dB "
@@ -1965,13 +1976,16 @@ def _anova_panel(path: str, status: dict[str, Any]) -> None:
             "Run that setting to confirm the additive prediction."
         )
     if out.get("level_means"):
-        st.markdown("#### Mean response at each level")
+        adjusted = out.get("level_means_kind") == "adjusted"
+        st.markdown(
+            "#### Mean response at each level" + (" (least-squares adjusted)" if adjusted else "")
+        )
         st.dataframe(
             pd.DataFrame(
                 [
                     {
                         "factor": e["factor"],
-                        **{f"@ {m['level']}": m["mean"] for m in e["levels"]},
+                        **{f"level {i}": m["mean"] for i, m in enumerate(e["levels"], start=1)},
                         "delta": e["delta"],
                         "rank": e["rank"],
                     }
@@ -1980,6 +1994,29 @@ def _anova_panel(path: str, status: dict[str, Any]) -> None:
             ),
             width="stretch",
         )
+        st.caption(
+            _level_legend(
+                (e["factor"], [m["level"] for m in e["levels"]]) for e in out["level_means"]
+            )
+        )
+    for n in out.get("notes") or []:
+        st.warning(n)
+
+
+_SN_LABEL = {
+    "larger": "larger-the-better",
+    "smaller": "smaller-the-better",
+    "nominal": "nominal-the-best",
+    "nominal_variance": "nominal-the-best (variance only)",
+}
+
+
+def _level_legend(entries: Any) -> str:
+    """``A: 1 = 50, 2 = 65, 3 = 80 · B: 1 = x, 2 = y`` for the level-index columns."""
+    parts = []
+    for f, levels in entries:
+        parts.append(f"{f}: " + ", ".join(f"{i} = {lvl}" for i, lvl in enumerate(levels, start=1)))
+    return "Levels — " + " · ".join(parts)
 
 
 def _two_way_pairs(names: list[str]) -> list[tuple[str, str]]:

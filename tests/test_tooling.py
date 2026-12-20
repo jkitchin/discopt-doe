@@ -23,9 +23,16 @@ def test_ruff_pin_matches_pre_commit_rev():
     dev = tomllib.loads((ROOT / "pyproject.toml").read_text())["dependency-groups"]["dev"]
     pins = [d for d in dev if re.match(r"ruff\s*==", d)]
     assert pins, "pyproject dev group must pin ruff with == to the pre-commit rev"
-    assert pins[0].split("==")[1].strip() == hook
+    pinned = pins[0].split("==")[1].strip()
+    assert pinned == hook, (
+        f"pyproject's dev group pins ruff {pinned}, but the pre-commit hook runs ruff {hook}; "
+        "make them equal, then run `uv lock`"
+    )
 
     lock = (ROOT / "uv.lock").read_text()
     locked = re.search(r'\[\[package\]\]\nname = "ruff"\nversion = "([^"]+)"', lock)
     assert locked, "ruff missing from uv.lock; run `uv lock`"
-    assert locked.group(1) == hook
+    assert locked.group(1) == hook, (
+        f"uv.lock has ruff {locked.group(1)}, but the pre-commit hook runs ruff {hook}; "
+        "run `uv lock` after changing the pin"
+    )
