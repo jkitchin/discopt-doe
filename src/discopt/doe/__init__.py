@@ -14,7 +14,10 @@ a different question:
    :func:`factorial_2level_design` builds 2-level full factorial
    screening designs; :func:`effects_estimates` gives signed
    main-effect estimates; :func:`anova_report` produces the
-   F-table.
+   F-table. For factors with more than two levels,
+   :func:`generalized_subset_design` and :func:`orthogonal_array_design`
+   build balanced fractions; :func:`taguchi_design` and
+   :func:`taguchi_analysis` cover Taguchi robust design.
 
 3. **"How precisely can I estimate the model parameters?"**
    :func:`optimal_experiment` and :func:`batch_optimal_experiment`
@@ -281,11 +284,27 @@ _SUBMODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
     "screening_designs": (
         "GeneralFactorialDesign",
+        "GeneralizedSubsetDesign",
         "conference_matrix",
         "definitive_screening_design",
         "fold_over",
         "full_factorial_design",
+        "generalized_subset_design",
+        "generalized_subset_indices",
         "plackett_burman_design",
+    ),
+    "orthogonal": (
+        "OrthogonalArrayDesign",
+        "OrthogonalArrayInfo",
+        "TaguchiAnalysis",
+        "TaguchiDesign",
+        "is_orthogonal_array",
+        "orthogonal_array",
+        "orthogonal_array_catalog",
+        "orthogonal_array_design",
+        "signal_to_noise",
+        "taguchi_analysis",
+        "taguchi_design",
     ),
     "spacefilling": (
         "design_discrepancy",
@@ -425,14 +444,28 @@ __all__ = [
     "stationary_point_ci",
     "steepest_ascent_path",
     "GeneralFactorialDesign",
+    "GeneralizedSubsetDesign",
     "conference_matrix",
     "definitive_screening_design",
     "fold_over",
     "full_factorial_design",
+    "generalized_subset_design",
+    "generalized_subset_indices",
     "plackett_burman_design",
     "design_discrepancy",
     "maxpro_criterion",
     "maxpro_design",
+    "OrthogonalArrayDesign",
+    "OrthogonalArrayInfo",
+    "TaguchiAnalysis",
+    "TaguchiDesign",
+    "is_orthogonal_array",
+    "orthogonal_array",
+    "orthogonal_array_catalog",
+    "orthogonal_array_design",
+    "signal_to_noise",
+    "taguchi_analysis",
+    "taguchi_design",
     "quasi_random_design",
     "space_filling_metrics",
     "uniform_design",
