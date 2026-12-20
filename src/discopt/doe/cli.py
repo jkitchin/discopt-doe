@@ -1671,8 +1671,7 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
     does; the reduced chi-square in the summary says whether those errors look
     right for the scatter actually seen.
     """
-    from scipy.stats import t as t_dist
-
+    from discopt.doe.identification import identification_report
     from discopt.doe.runs import campaign_experiment
 
     experiment, names = wb.rebuild_experiment()
@@ -1685,13 +1684,12 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
         raise DoEError(f"fit failed: {e}") from e
 
     names = list(est.parameter_names)
-    n_obs = int(est.n_observations)
+    report = identification_report(est)
+    n_obs = report.n_observations
     n_p = len(names)
-    dof = n_obs - n_p
-    se = est.standard_errors
-    cis = est.confidence_intervals
-    std_errors = {n: float(se[n]) for n in names}
-    ci_map = {n: (float(cis[n][0]), float(cis[n][1])) for n in names}
+    dof = report.dof
+    std_errors = {s.name: s.std_error for s in report.parameters}
+    ci_map = {s.name: (s.ci_lower, s.ci_upper) for s in report.parameters}
     estimates = {n: float(est.parameters[n]) for n in names}
 
     # The FIM is on the declared-sigma scale and the standard errors come from
@@ -1704,28 +1702,20 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
     fim = np.asarray(est.fim, dtype=np.float64)
     wb.write_fim(fim, names)
 
-    deviance = float(est.objective)
-    reduced_chi2 = deviance / dof if dof > 0 else float("nan")
-    coefficients: list[dict[str, Any]] = []
-    for n in names:
-        s_ = std_errors[n]
-        t_stat = estimates[n] / s_ if s_ > 0 and np.isfinite(s_) else float("nan")
-        p_val = (
-            float(2.0 * t_dist.sf(abs(t_stat), df=dof))
-            if dof > 0 and np.isfinite(t_stat)
-            else float("nan")
-        )
-        coefficients.append(
-            {
-                "name": n,
-                "estimate": estimates[n],
-                "std_error": s_,
-                "t_statistic": float(t_stat),
-                "p_value": p_val,
-                "ci_lower_95": ci_map[n][0],
-                "ci_upper_95": ci_map[n][1],
-            }
-        )
+    deviance = report.chi2
+    reduced_chi2 = report.reduced_chi2
+    coefficients: list[dict[str, Any]] = [
+        {
+            "name": s.name,
+            "estimate": s.estimate,
+            "std_error": s.std_error,
+            "t_statistic": s.t_value,
+            "p_value": s.p_value,
+            "ci_lower_95": s.ci_lower,
+            "ci_upper_95": s.ci_upper,
+        }
+        for s in report.parameters
+    ]
     fit_summary: list[tuple[str, Any]] = [
         ("Observations", n_obs),
         ("Missing responses", n_missing),
@@ -1733,6 +1723,11 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
         ("Residual df", dof),
         ("Weighted SSR (chi-square)", deviance),
         ("Reduced chi-square", reduced_chi2),
+        ("Chi-square p-value", report.chi2_p_value),
+        (
+            "Model adequate (alpha=0.05)",
+            "n/a" if report.adequate is None else ("yes" if report.adequate else "no"),
+        ),
         ("Uncertainty from", "declared measurement errors"),
     ]
     wb.write_anova(coefficients=coefficients, anova_rows=[], fit_summary=fit_summary)
@@ -1749,17 +1744,9 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
     )
     wb.save()
 
-    warnings_out: list[str] = []
-    if dof <= 0:
-        warnings_out.append(
-            f"{n_obs} measured value(s) for {n_p} parameter(s): no residual degrees of "
-            "freedom, so the confidence intervals rest entirely on the declared errors."
-        )
-    if not converged:
-        warnings_out.append(
-            "the least-squares solver did not report convergence: "
-            f"{getattr(est.solve_result, 'message', '')}"
-        )
+    # The report already covers no residual dof, non-convergence, lack of fit,
+    # unidentifiable parameters and parameters on bounds.
+    warnings_out = list(report.warnings)
 
     sign, logdet = np.linalg.slogdet(fim)
     return {
@@ -1780,6 +1767,9 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
         "n_missing": n_missing,
         "objective": deviance,
         "reduced_chi_square": reduced_chi2,
+        "chi_square_p_value": report.chi2_p_value,
+        "adequate": report.adequate,
+        "high_correlations": [list(c) for c in report.high_correlations],
         "sigma": declared,
         "sigma_source": "declared",
         "degrees_of_freedom": max(0, dof),
@@ -3811,6 +3801,19 @@ def _cmd_fit(args) -> int:
         print(f"  objective:    {out['objective']:.6g}")
         if out.get("reduced_chi_square") is not None and math.isfinite(out["reduced_chi_square"]):
             print(f"  reduced chi2: {out['reduced_chi_square']:.4g}")
+        if "adequate" in out:
+            p_chi = out.get("chi_square_p_value")
+            p_s = (
+                f" (chi-square p = {p_chi:.3g})"
+                if p_chi is not None and math.isfinite(p_chi)
+                else ""
+            )
+            verdict = {True: "yes", False: "NO (lack of fit)", None: "not testable"}[
+                out["adequate"]
+            ]
+            print(f"  adequate:     {verdict}{p_s}")
+        for a, b, r in out.get("high_correlations") or []:
+            print(f"  correlated:   {a} / {b}: {r:+.3f}")
         print(f"  log-det FIM:  {out['log_det_fim']:.6g}")
         fs = out.get("summary") or {}
         p_lof = fs.get("lack_of_fit_p_value")
