@@ -52,7 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   go in L18) and *column merging* (one 4-level and four 2-level factors go in
   L8). The fallback picks the array with the fewest dummy-level factors, then
   the fewest runs, and `OrthogonalArrayDesign.assignment` records the technique
-  each factor needed.
+  each factor needed. A `UserWarning` points to `full_factorial_design` or
+  `generalized_subset_design` when the automatically chosen array has more runs
+  than the full factorial, as with a 6-level factor, which needs L49.
 - New notebook *Mixed-Level Fractions, Orthogonal Arrays and Taguchi Designs*,
   and a matching section in *Choosing a design*.
 

@@ -307,6 +307,14 @@ def orthogonal_array_design(
         the classical high-resolution assignment for a few factors (three
         factors in L8 make a full factorial, four a resolution IV half
         fraction).
+    replicates : int, default 1
+        Number of replications of the whole array.
+    seed : int, optional
+        Reproducible randomization seed.
+
+    Returns
+    -------
+    OrthogonalArrayDesign
 
     Notes
     -----
@@ -326,17 +334,11 @@ def orthogonal_array_design(
       4-level factor and four 2-level ones.
 
     :attr:`OrthogonalArrayDesign.assignment` records which technique, if
-    any, each factor needed. Combinations needing a 6-level factor, for
-    example, have no good orthogonal array here; use
+    any, each factor needed. Some combinations have no economical array
+    here: a 6-level factor, for example, needs L49. When the automatically
+    chosen array has more runs than the full factorial, a ``UserWarning``
+    suggests :func:`~discopt.doe.full_factorial_design` or
     :func:`~discopt.doe.generalized_subset_design` instead.
-    replicates : int, default 1
-        Number of replications of the whole array.
-    seed : int, optional
-        Reproducible randomization seed.
-
-    Returns
-    -------
-    OrthogonalArrayDesign
     """
     return _build_oa_design(levels, array, columns, replicates, seed, randomize=True)
 
@@ -360,6 +362,16 @@ def _build_oa_design(
         raise ValueError("columns= needs array= (column numbers refer to a specific array)")
     else:
         info, slots = _smallest_array(sizes)
+        n_full = math.prod(sizes)
+        if info.runs > n_full:
+            warnings.warn(
+                f"the smallest suitable orthogonal array, {info.name}, has {info.runs} runs, "
+                f"more than the {n_full}-run full factorial of these levels. Use "
+                "full_factorial_design instead, or generalized_subset_design for a "
+                "smaller fraction.",
+                UserWarning,
+                stacklevel=3,
+            )
     A = orthogonal_array(info.name)
     idx = np.column_stack([_slot_levels(A, slot, s) for slot, s in zip(slots, sizes)])
     rows: list[dict[str, object]] = []

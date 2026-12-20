@@ -632,7 +632,8 @@ def test_merged_four_level_column_in_l8():
 
 
 def test_six_level_factor_points_to_gsd():
-    d = orthogonal_array_design({"a": list(range(6)), "b": [0, 1]})
+    with pytest.warns(UserWarning, match="full_factorial_design"):
+        d = orthogonal_array_design({"a": list(range(6)), "b": [0, 1]})
     assert d.array == "L49" and d.assignment[0] == "dummy"  # dummy on a 7-level column
     with pytest.raises(ValueError, match="generalized_subset_design"):
         orthogonal_array_design({f"x{i}": list(range(6)) for i in range(9)})
@@ -702,3 +703,22 @@ def test_dummy_level_inner_array_is_not_flagged_unbalanced():
     with _w.catch_warnings():
         _w.simplefilter("error")
         taguchi_analysis(rows, "y", factors=tg.control_factors, kind="larger")
+
+
+@pytest.mark.parametrize(("sizes", "array"), [([3, 4], "L16b"), ([5, 2], "L25"), ([6, 2], "L49")])
+def test_warns_when_array_exceeds_full_factorial(sizes, array):
+    levels = {f"x{i}": list(range(n)) for i, n in enumerate(sizes)}
+    with pytest.warns(UserWarning, match=f"{array}, has .* more than the"):
+        d = orthogonal_array_design(levels)
+    assert d.array == array
+
+
+def test_no_warning_when_array_is_smaller_or_explicit():
+    import warnings as _w
+
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        orthogonal_array_design({f"x{i}": [0, 1] for i in range(3)})  # L4 < 8
+        orthogonal_array_design({"a": [0, 1, 2], "b": [0, 1, 2]})  # L9 == full factorial
+        # An explicitly requested array is the caller's choice.
+        orthogonal_array_design({"a": [0, 1, 2], "b": [0, 1, 2, 3]}, array="L16b")
