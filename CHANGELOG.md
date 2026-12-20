@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effects. The result carries the path, the criterion, the pruned factors and
   `predict()`. No scikit-learn needed.
 - **`supersaturated` workbook template and `discopt doe screen`.**
-  `discopt doe new supersaturated --factor NAME:LOW:HIGH ...` (4-100 factors;
+  `discopt doe new supersaturated --factor NAME:LOW:HIGH ...` (6-100 factors;
   `--runs N`, default the smallest even N with 2N-2 >= factors;
   `--center-points`, `--replicates`) creates the campaign and reports the
   design's E(s²) efficiency. The new `screen` verb runs `lasso_screening` on any
@@ -30,6 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and prints a `discopt doe new factorial-2level ...` command for the
   confirmation experiment. `status` points supersaturated campaigns to `screen`;
   `anova`, `fit` and `extend` refuse them with a pointer to it.
+- **Supersaturated designs in the browser app.** *Supersaturated* is offered
+  under Screening (6-100 factors, `runs`, centre points, replicates); the design
+  summary shows its E(s²) efficiency. Uploading a filled supersaturated workbook
+  runs the Lasso screening instead of a model fit and offers a button that sets
+  up the replicated confirmation factorial on the selected factors.
+- Supersaturated designs need at least 6 runs, and no more factors than there
+  are distinct balanced columns in that many runs (C(n, n/2)/2: 10 in 6 runs,
+  35 in 8); smaller requests used to fail inside the search.
+- The browser app shows numeric two-level factor levels as `60`, not `60.0`,
+  when it reads a workbook back.
 - `supersaturated_design` takes `center_points` and `replicates`, like the
   other two-level designs.
 - New notebook *Supersaturated Designs* (`scripts/build_supersaturated_notebook.py`),

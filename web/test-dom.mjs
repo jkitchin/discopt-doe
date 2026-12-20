@@ -141,6 +141,37 @@ const ANOVA = {
   },
 };
 
+const SCREEN = {
+  ok: true,
+  screen: {
+    n_observations: 12,
+    n_factors: 22,
+    selection: "aicc",
+    prune: 0.01,
+    active: ["temp", "base"],
+    dropped: ["vial_fill"],
+    effects: [
+      { factor: "temp", effect: 12.1, se: 0.5, p: 1e-6, lasso_effect: 6.4 },
+      { factor: "base", effect: 7.9, se: 0.5, p: 4e-5, lasso_effect: 0.37 },
+    ],
+    follow_up_command: "discopt doe new factorial-2level --factor temp:60:100 ...",
+  },
+  confirm: {
+    supported: true,
+    template: "factorial-2level",
+    factors: [
+      { name: "temp", low: "60", high: "100" },
+      { name: "base", low: "K2CO3", high: "Cs2CO3" },
+    ],
+    options: { replicates: 2, response: "y", seed: 0 },
+  },
+};
+/** A supersaturated campaign: `inspect_workbook` flags it for screening. */
+const supersaturated = (resp) => () => ({
+  ...inspected(resp, "supersaturated")(),
+  screen: true,
+});
+
 // ── scenarios ───────────────────────────────────────────────────────
 
 let failures = 0;
@@ -578,6 +609,52 @@ await scenario(
     console.log("PASS  an analysis and a refusal are each counted, by design type");
   }
 }
+
+await scenario(
+  "a supersaturated workbook is screened with the Lasso, not fitted or ANOVA'd",
+  // No run_fit / run_anova stubs: calling either would surface "no stub".
+  { inspect_workbook: supersaturated([1, 2, 3, 4]), run_screen: () => SCREEN },
+  {
+    contains: [
+      "Active factors (Lasso screening)",
+      "12 observations · 22 candidate factors · chosen by AICc, pruned at p > 0.01",
+      "temp",
+      "lasso_effect",
+      "then dropped as too weak: vial_fill",
+      "read them as a ranking, not a test",
+      "Confirm before acting on it",
+      "Set up the confirmation factorial in step 1",
+      "At the command line: discopt doe new factorial-2level",
+    ],
+    absent: ["Fitted coefficients", "ANOVA over factor levels", "did not run", "no stub"],
+    download: false,
+  },
+);
+
+await scenario(
+  "a screening that selects nothing says so and proposes no follow-up",
+  {
+    inspect_workbook: supersaturated([1, 2, 3, 4]),
+    run_screen: () => ({
+      ok: true,
+      screen: { ...SCREEN.screen, active: [], dropped: [], effects: [], follow_up_command: null },
+      confirm: null,
+    }),
+  },
+  {
+    contains: ["No factor stands out from the noise"],
+    absent: ["Confirm before acting on it", "did not run"],
+  },
+);
+
+await scenario(
+  "a screening failure is reported next to the campaign, not as a crash",
+  {
+    inspect_workbook: supersaturated([1, 2, 3, 4]),
+    run_screen: () => ({ ok: false, error: "no completed runs" }),
+  },
+  { contains: ["The screening did not run", "no completed runs"], absent: ["unexpectedly"] },
+);
 
 console.error = consoleError;
 cleanup();

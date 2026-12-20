@@ -331,7 +331,8 @@ res.dropped                      # chosen by the Lasso, then pruned
 res.effects                      # least-squares refit: effect, se, t, p, lasso_effect
 ```
 
-- `n_runs` must be even, at least 4, and at most the number of factors. With
+- `n_runs` must be even, at least 6, and at most the number of factors
+  (and `n` runs hold at most C(n, n/2)/2 factors: 10 in 6 runs, 35 in 8). With
   fewer factors than runs, use `plackett_burman_design` instead.
 - Run counts of 6, 10 or 12 with up to `2n - 2` factors start from Lin's
   half-Plackett-Burman construction and usually reach `efficiency == 1.0`

@@ -1015,7 +1015,7 @@ _TEMPLATE_DESCRIPTIONS = {
         "Supersaturated screening design: more two-level factors than runs, for "
         "when only a few are expected to matter. Columns are balanced and as close "
         "to orthogonal as possible (E(s^2)-optimal). Inputs: --factor "
-        "NAME:LOW:HIGH (repeatable, 4-100 factors). Optional: --runs N (even, at "
+        "NAME:LOW:HIGH (repeatable, 6-100 factors). Optional: --runs N (even, at "
         "most the factor count; default the smallest with 2N-2 >= factors), "
         "--center-points N, --replicates R. Analyse with `discopt doe screen` "
         "(Lasso), not `anova`; plan on at most about N/4 active factors."
@@ -1362,6 +1362,11 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
     }
     if len(pairs) > limits[template]:
         raise DoEError(f"{template} supports up to {limits[template]} factors")
+    if template == "supersaturated" and len(pairs) < 6:
+        raise DoEError(
+            "supersaturated needs at least 6 factors (the smallest design is 6 runs); "
+            "use plackett-burman for fewer"
+        )
 
     extra_args: dict[str, Any] = {}
     quality: dict[str, Any] | None = None
@@ -1513,7 +1518,7 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
 
 def _supersaturated_default_runs(k: int) -> int:
     """Smallest even run count with ``2n - 2 >= k``: Lin's half-Plackett-Burman size."""
-    n = max(4, -(-(k + 2) // 2))
+    n = max(6, -(-(k + 2) // 2))
     return n + (n % 2)
 
 

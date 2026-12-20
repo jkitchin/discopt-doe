@@ -24,8 +24,8 @@ question you are trying to answer.
 
 - **Space-filling and response surface** — Latin hypercube, central composite,
   Box-Behnken.
-- **Screening and blocking** — 2-level factorial, Latin / Graeco-Latin /
-  hyper-Graeco-Latin squares.
+- **Screening and blocking** — 2-level factorial, supersaturated (more
+  factors than runs), Latin / Graeco-Latin / hyper-Graeco-Latin squares.
 - **Model-based optimal** — linear, 1-D polynomial, 2- and 3-factor response
   surface, and the three Scheffé mixture models, each designed by maximizing
   the chosen information criterion (D, A, E, or modified-E).
@@ -50,6 +50,12 @@ your own) reporting coefficients with standard errors and 95% confidence
 intervals, and runs ANOVA over the completed runs. The two are independent, so
 whichever applies to your design is reported and the other explains why it does
 not apply — a Latin square has no model to fit, and the ANOVA is its analysis.
+
+A supersaturated campaign has more factors than runs, so neither a fit nor an
+ANOVA can be run on it. Step 2 instead runs the Lasso screening of
+`discopt doe screen` and lists the factors it selects with their effects and
+p-values. Those are candidates: a button sets step 1 up for a replicated
+two-level factorial on them, to confirm them before you act on them.
 
 Both steps write the model out as an equation — `yield = b0 + b1·T + b11·T² +
 b12·T·P` when the design is generated, and again with the fitted numbers in

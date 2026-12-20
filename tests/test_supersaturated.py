@@ -57,7 +57,12 @@ def test_design_object_maps_levels_and_randomizes():
 
 @pytest.mark.parametrize(
     "n, k, msg",
-    [(7, 10, "even"), (2, 10, "even"), (12, 8, "n_factors >= n_runs")],
+    [
+        (7, 10, "even"),
+        (4, 6, "even and >= 6"),  # 4 runs hold only 3 distinct balanced columns
+        (6, 11, "at most 10 distinct"),
+        (12, 8, "n_factors >= n_runs"),
+    ],
 )
 def test_invalid_sizes(n, k, msg):
     with pytest.raises(ValueError, match=msg):

@@ -1032,6 +1032,15 @@ def test_supersaturated_options_and_errors(tmp_path):
     assert wb.template_args()["runs"] == 10
     with pytest.raises(DoEError, match="plackett-burman"):
         _supersaturated_workbook(tmp_path, runs=16, force=True)
+    with pytest.raises(DoEError, match="at least 6 factors"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                "supersaturated",
+                factor_pairs={f"X{i}": (0, 1) for i in range(5)},
+                force=True,
+            )
+        )
     with pytest.raises(DoEError, match="up to 100"):
         do_new(
             _screen_params(

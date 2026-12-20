@@ -46,7 +46,7 @@ active. Confirm the factors that look active with a small follow-up design.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import lgamma
+from math import comb, lgamma
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -106,8 +106,9 @@ def supersaturated_design(
     factors : mapping name -> (low, high)
         Two levels per factor, numeric or categorical.
     n_runs : int
-        Number of runs per replicate (before centre points): even, at least 4,
-        and at most ``len(factors)``.
+        Number of runs per replicate (before centre points): even, at least 6,
+        and at most ``len(factors)``. Also at most ``C(n, n/2) / 2`` factors
+        fit in ``n`` runs (10 in 6 runs, 35 in 8) before two must coincide.
     center_points : int, default 0
         Centre runs added per replicate (needs a numeric factor), as for
         :func:`~discopt.doe.plackett_burman_design`. They give a pure-error
@@ -145,12 +146,20 @@ def supersaturated_matrix(
 ) -> np.ndarray:
     """Coded ``n_runs x n_factors`` (+/-1) E(s^2)-optimal balanced matrix."""
     n, k = n_runs, n_factors
-    if n < 4 or n % 2:
-        raise ValueError(f"n_runs must be even and >= 4, got {n}")
+    if n < 6 or n % 2:
+        # 4 runs hold only 3 distinct balanced columns, fewer than the 4 factors a
+        # supersaturated design would need, so 6 is the smallest that works.
+        raise ValueError(f"n_runs must be even and >= 6, got {n}")
     if k < n:
         raise ValueError(
             f"a supersaturated design needs n_factors >= n_runs ({n}), got {k}; "
             "use plackett_burman_design for fewer factors"
+        )
+    distinct = comb(n, n // 2) // 2  # balanced columns, counting x and -x once
+    if k > distinct:
+        raise ValueError(
+            f"{n} runs hold at most {distinct} distinct balanced factor columns, so "
+            f"{k} factors would leave some fully aliased; use more runs"
         )
     if restarts < 0 or max_sweeps < 1:
         raise ValueError("restarts must be >= 0 and max_sweeps >= 1")
