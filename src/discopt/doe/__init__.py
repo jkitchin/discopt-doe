@@ -162,6 +162,7 @@ _SUBMODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "estimability_rank",
     ),
     "exploration": ("ExplorationResult", "explore_design_space"),
+    "identification": ("IdentificationReport", "ParameterStatistics", "identification_report"),
     "fim": (
         "FIMResult",
         "clear_fim_cache",
@@ -499,6 +500,9 @@ __all__ = [
     "fractional_factorial_design",
     "discriminate_design",
     "estimability_rank",
+    "IdentificationReport",
+    "identification_report",
+    "ParameterStatistics",
     "evaluate_discrimination_criterion",
     "experiment_region",
     "explore_design_space",

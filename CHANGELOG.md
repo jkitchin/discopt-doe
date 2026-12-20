@@ -8,6 +8,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`identification_report(fit)`**: the statistics that decide whether a fitted model
+  is identified. It reports, per parameter, a t-test of `θ/se` against
+  `t(1-α/2, N-p)`, the `1-α` confidence interval, its relative half-width and the
+  p-value. It runs a chi-square adequacy (lack-of-fit) test of the weighted residual
+  sum of squares against `χ²(1-α, N-p)`, gives the reduced chi-square, flags pairs
+  correlated above 0.95, and notes parameters left on a bound. Works on any
+  `EstimationResult` (base estimator, `ODEExperiment.estimate`, campaign fits).
+  Options: `alpha`, `correlation_threshold`, and `scale_by_chi2` for errors known
+  only up to a common factor. `.summary()` prints a table and `.to_dict()` gives
+  JSON. `discopt doe fit` now uses it and also reports the chi-square p-value, the
+  adequacy verdict and highly correlated pairs.
+
+### Changed
+- `compute_fim`'s warning about a non-finite FIM gives diffrax-specific advice
+  (raise `max_steps`, loosen `rtol`/`atol`, use an implicit solver) for
+  `method="diffrax"`, instead of the RK4 advice.
+- `ruff==0.15.13` is pinned in the `dev` group, matching the pre-commit hook.
+  Before this, `make lint` used any ruff on `PATH` and could disagree with CI.
+
+### Tests
+- The diffrax A→B→C FIM test uses forward mode (`ODEExperiment.fim`): about 6 s
+  instead of about 75 s. The time was `compute_fim`'s reverse-mode compile through
+  `DirectAdjoint` (about 40 s), not the tight tolerance. Reverse mode stays covered
+  by the decay test.
+
+### Added
 - **Adaptive ODE integration through diffrax** (prototype):
   `ode_experiment(..., method="diffrax")`, new optional extra
   `pip install 'discopt-doe[diffrax]'`. It uses an error-controlled adaptive
