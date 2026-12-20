@@ -15,6 +15,9 @@
   folding one factor, de-aliases that factor and its interactions).
 * :func:`full_factorial_design` -- every combination of any number of levels
   per factor (a general, mixed-level factorial).
+* :func:`generalized_subset_design` -- a balanced fraction of that mixed-level
+  factorial, split into ``reduction`` complementary subsets (Surowiec et al.
+  2017); :func:`generalized_subset_indices` gives the raw level indices.
 * :func:`conference_matrix` -- the Paley construction used by the DSD.
 
 Every design is randomized: rows carry ``run_order`` (0-based, shuffled) like
@@ -68,6 +71,27 @@ class GeneralFactorialDesign:
 
     def __len__(self) -> int:
         return len(self.rows)
+
+
+@dataclass(frozen=True)
+class GeneralizedSubsetDesign(GeneralFactorialDesign):
+    """A generalized subset design: a balanced fraction of a mixed-level factorial.
+
+    Attributes
+    ----------
+    factors, levels, rows
+        As for :class:`GeneralFactorialDesign`. When more than one subset is
+        requested every row also carries ``block`` (the subset index), since
+        complementary subsets are usually run at different times.
+    reduction : int
+        The reduction factor: each subset holds about ``1/reduction`` of the
+        full factorial.
+    subsets : tuple of int
+        Which of the ``reduction`` complementary subsets the rows come from.
+    """
+
+    reduction: int
+    subsets: tuple[int, ...]
 
 
 def plackett_burman_design(
@@ -290,6 +314,177 @@ def full_factorial_design(
     return GeneralFactorialDesign(factors=names, levels=tuple(lv), rows=rows)
 
 
+def generalized_subset_indices(n_levels: Sequence[int], reduction: int) -> list[np.ndarray]:
+    """All ``reduction`` complementary generalized subsets, as level indices.
+
+    This is the generalized subset design (GSD) of Surowiec et al. (2017), the
+    multi-level analogue of a regular fractional factorial. The levels
+    ``0 .. L-1`` of each factor are dealt round-robin into ``reduction``
+    partitions (level ``l`` goes to partition ``l mod reduction``), and the
+    partitions are combined across factors by a cyclic orthogonal array. The
+    result is equivalent to this closed form: subset ``i`` holds every run ``x``
+    of the full factorial whose partition labels ``p_f = x_f mod reduction``
+    satisfy
+
+    .. math::
+
+        p_{k} - \\sum_{f<k} p_f \\equiv i \\pmod{\\text{reduction}},
+
+    with ``k`` the last factor. It reproduces ``pyDOE3.gsd`` run for run.
+
+    Properties:
+
+    * The subsets are disjoint and together are exactly the full factorial, so
+      running them one after another builds up to the full design (as
+      fold-overs do for two-level fractions).
+    * Each subset has about ``prod(n_levels) / reduction`` runs.
+    * Every level of every factor appears, and appears equally often, whenever
+      some *other* factor's number of levels is a multiple of ``reduction``;
+      otherwise level counts differ by a little.
+
+    Parameters
+    ----------
+    n_levels : sequence of int
+        Number of levels of each factor (each >= 2).
+    reduction : int
+        Reduction factor, >= 2. Larger values give smaller subsets.
+
+    Returns
+    -------
+    list of ndarray
+        ``reduction`` integer arrays of shape ``(n_runs_i, len(n_levels))``,
+        rows in lexicographic order.
+
+    Raises
+    ------
+    ValueError
+        If any subset would be empty ("reduction too large compared to factor
+        levels"), or the inputs are invalid.
+    """
+    n_levels = [int(n) for n in n_levels]
+    if not n_levels:
+        raise ValueError("at least one factor required")
+    if any(n < 2 for n in n_levels):
+        raise ValueError(f"every factor needs at least 2 levels, got {n_levels}")
+    if isinstance(reduction, bool) or int(reduction) != reduction or reduction < 2:
+        raise ValueError(f"reduction must be an integer >= 2, got {reduction!r}")
+    reduction = int(reduction)
+    n_cells = int(np.prod(n_levels))
+    if n_cells > 1_000_000:
+        raise ValueError(f"full factorial has {n_cells} runs; too large")
+    full = np.array(list(itertools.product(*[range(n) for n in n_levels])), dtype=int)
+    labels = full % reduction
+    contrast = (labels[:, -1] - labels[:, :-1].sum(axis=1)) % reduction
+    subsets = [full[contrast == i] for i in range(reduction)]
+    if any(len(s) == 0 for s in subsets):
+        raise ValueError(
+            f"reduction too large compared to factor levels: with levels {n_levels} "
+            f"some of the {reduction} subsets would be empty"
+        )
+    return subsets
+
+
+def generalized_subset_design(
+    levels: Mapping[str, Sequence[object]],
+    reduction: int,
+    *,
+    subset: int | Sequence[int] = 0,
+    replicates: int = 1,
+    seed: int | None = None,
+) -> GeneralizedSubsetDesign:
+    """A generalized subset design (GSD): a fraction of a mixed-level factorial.
+
+    Regular fractional factorials need every factor at two (or a prime number
+    of) levels. A GSD (Surowiec et al. 2017) fractions *any* mixed-level
+    factorial -- three catalysts, four solvents and two temperatures, say --
+    by a factor ``reduction``, while keeping every level of every factor in
+    the design in near-equal numbers. The full factorial splits into
+    ``reduction`` complementary subsets; run one, and if the results call for
+    it, run another to fill in the gaps (see
+    :func:`generalized_subset_indices` for the construction).
+
+    A GSD is not orthogonal in general, and which effects it can separate
+    depends on the levels and the reduction. Check what a model needs with
+    :func:`~discopt.doe.anova_report` or the information matrix before relying
+    on interactions; main effects are what it is designed for.
+
+    Parameters
+    ----------
+    levels : mapping name -> sequence of levels
+        Two or more distinct levels per factor, numeric or categorical, as for
+        :func:`full_factorial_design`.
+    reduction : int
+        Reduction factor, >= 2: each subset holds about ``1/reduction`` of the
+        full factorial.
+    subset : int or sequence of int, default 0
+        Which complementary subset(s) to return, each in ``0 .. reduction-1``.
+        With more than one, the rows carry ``block`` (the subset index) and the
+        blocks are randomized separately, in the order given.
+    replicates : int, default 1
+        Number of replications of the selected runs.
+    seed : int, optional
+        Reproducible randomization seed.
+
+    Returns
+    -------
+    GeneralizedSubsetDesign
+        Rows hold the factor levels, ``replicate`` and ``run_order``
+        (plus ``block`` for several subsets).
+
+    Examples
+    --------
+    >>> d = generalized_subset_design(
+    ...     {"cat": ["A", "B", "C"], "solvent": ["w", "x", "y", "z"], "T": [300, 350]},
+    ...     reduction=2,
+    ... )
+    >>> len(d)  # half of the 24-run full factorial
+    12
+    """
+    if not levels:
+        raise ValueError("at least one factor required")
+    if replicates < 1:
+        raise ValueError(f"replicates must be >= 1, got {replicates}")
+    names = tuple(levels.keys())
+    lv: list[tuple[object, ...]] = []
+    for n in names:
+        vals = tuple(levels[n])
+        if len(vals) < 2:
+            raise ValueError(f"factor {n!r}: need at least 2 levels, got {len(vals)}")
+        if len(set(vals)) != len(vals):
+            raise ValueError(f"factor {n!r}: levels must be distinct")
+        lv.append(vals)
+    all_subsets = generalized_subset_indices([len(v) for v in lv], reduction)
+    chosen: tuple[int, ...] = (
+        (subset,) if isinstance(subset, (int, np.integer)) else tuple(subset)  # type: ignore[arg-type]
+    )
+    if not chosen:
+        raise ValueError("subset must name at least one subset")
+    for s in chosen:
+        if isinstance(s, bool) or int(s) != s or not 0 <= s < reduction:
+            raise ValueError(f"subset must be in 0..{reduction - 1}, got {s!r}")
+    if len(set(chosen)) != len(chosen):
+        raise ValueError(f"subsets must be distinct, got {list(chosen)}")
+    chosen = tuple(int(s) for s in chosen)
+    multi = len(chosen) > 1
+    rows: list[dict[str, object]] = []
+    for block_idx, s in enumerate(chosen):
+        block: list[dict[str, object]] = []
+        for r in range(replicates):
+            for idx in all_subsets[s]:
+                row: dict[str, object] = {n: lv[i][int(idx[i])] for i, n in enumerate(names)}
+                row["replicate"] = r
+                if multi:
+                    row["block"] = s
+                block.append(row)
+        _randomize(block, None if seed is None else seed + block_idx)
+        for row in block:
+            row["run_order"] = cast(int, row["run_order"]) + len(rows)
+        rows.extend(block)
+    return GeneralizedSubsetDesign(
+        factors=names, levels=tuple(lv), rows=rows, reduction=int(reduction), subsets=chosen
+    )
+
+
 # --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------
@@ -413,9 +608,12 @@ def _is_numeric(v: object) -> bool:
 
 __all__ = [
     "GeneralFactorialDesign",
+    "GeneralizedSubsetDesign",
     "conference_matrix",
     "definitive_screening_design",
     "fold_over",
     "full_factorial_design",
+    "generalized_subset_design",
+    "generalized_subset_indices",
     "plackett_burman_design",
 ]

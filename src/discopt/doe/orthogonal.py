@@ -1,0 +1,906 @@
+"""Orthogonal arrays and Taguchi robust-parameter designs.
+
+An **orthogonal array** of strength 2, written :math:`L_N(s_1^{k_1} s_2^{k_2}\\cdots)`,
+has :math:`N` runs and columns whose levels appear equally often, and *every
+pair* of columns shows every combination of levels equally often. Assigning one
+factor per column gives a main-effects design in which each main effect is
+estimated independently of the others (Hedayat, Sloane & Stufken 1999).
+
+* :func:`orthogonal_array` returns a catalogued array by its Taguchi name
+  (``"L8"``, ``"L9"``, ``"L18"`` ...); :func:`orthogonal_array_catalog` lists
+  them. :func:`is_orthogonal_array` checks the defining property.
+* :func:`orthogonal_array_design` assigns named factors and their levels to the
+  columns of an array and randomizes the runs, like the other generators here.
+* :func:`taguchi_design` crosses an *inner* (control-factor) array with an
+  *outer* (noise-factor) array, Taguchi's product array for robust design.
+* :func:`signal_to_noise` and :func:`taguchi_analysis` reduce the replicated or
+  noise-crossed responses to signal-to-noise ratios and the response table of
+  level means, deltas, ranks and the best level of each control factor.
+
+Construction
+------------
+The symmetric arrays :math:`L_{s^n}(s^{(s^n-1)/(s-1)})` (L4, L8, L16, L32, L64,
+L9, L27, L81, L16b, L64b, L25, L49) are the Rao-Hamming arrays over the Galois
+field GF(:math:`s`): the rows are every vector :math:`u \\in GF(s)^n`, the
+columns every non-zero vector :math:`v` up to scalar multiples, and the entry is
+:math:`u \\cdot v`. Columns follow Taguchi's standard numbering for the
+two-level arrays and L9/L27 (column 3 of L8 is the A x B interaction column,
+column 7 is A x B x C, and so on); every array records the defining contrast of
+each column in :attr:`OrthogonalArrayInfo.generators`, so interaction columns
+can be located without linear graphs. L12 is the 12-run Plackett-Burman array
+and L18 (:math:`2^1 3^7`) is Taguchi's mixed-level table.
+
+Levels are coded ``0 .. s-1`` in the raw arrays (Taguchi tables print ``1 .. s``).
+"""
+
+from __future__ import annotations
+
+import functools
+import itertools
+import math
+import random
+from dataclasses import dataclass, field
+from typing import Mapping, Sequence, cast
+
+import numpy as np
+
+from discopt.doe.latin import _find_irreducible, _prime_power
+from discopt.doe.screening_designs import GeneralFactorialDesign, _pb_matrix
+
+# Rao-Hamming arrays: name -> (s, n). Runs s**n, (s**n - 1)/(s - 1) columns.
+_RAO_HAMMING: dict[str, tuple[int, int]] = {
+    "L4": (2, 2),
+    "L8": (2, 3),
+    "L16": (2, 4),
+    "L32": (2, 5),
+    "L64": (2, 6),
+    "L9": (3, 2),
+    "L27": (3, 3),
+    "L81": (3, 4),
+    "L16b": (4, 2),
+    "L64b": (4, 3),
+    "L25": (5, 2),
+    "L49": (7, 2),
+}
+
+# Taguchi's L18 (2^1 x 3^7), printed 1-based as in the standard tables.
+_L18 = """
+1 1 1 1 1 1 1 1
+1 1 2 2 2 2 2 2
+1 1 3 3 3 3 3 3
+1 2 1 1 2 2 3 3
+1 2 2 2 3 3 1 1
+1 2 3 3 1 1 2 2
+1 3 1 2 1 3 2 3
+1 3 2 3 2 1 3 1
+1 3 3 1 3 2 1 2
+2 1 1 3 3 2 2 1
+2 1 2 1 1 3 3 2
+2 1 3 2 2 1 1 3
+2 2 1 2 3 1 3 2
+2 2 2 3 1 2 1 3
+2 2 3 1 2 3 2 1
+2 3 1 3 2 3 1 2
+2 3 2 1 3 1 2 3
+2 3 3 2 1 2 3 1
+"""
+
+_SN_KINDS = ("larger", "smaller", "nominal", "nominal_variance")
+
+
+# --------------------------------------------------------------------------
+# Catalogue
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OrthogonalArrayInfo:
+    """Description of a catalogued orthogonal array.
+
+    Attributes
+    ----------
+    name : str
+        Taguchi name, e.g. ``"L18"``.
+    runs : int
+        Number of rows.
+    levels : tuple of int
+        Number of levels of each column, in column order.
+    strength : int
+        Every ``strength`` columns contain each level combination equally
+        often (2 for every catalogued array).
+    generators : tuple of str or None
+        For the Rao-Hamming arrays, the defining contrast of each column in
+        terms of the basic columns ``A, B, C, ...`` (``"AB"`` is ``A + B``,
+        ``"A^2B"`` is ``2A + B`` over GF(s)). ``None`` for L12 and L18, which
+        are nonregular.
+    """
+
+    name: str
+    runs: int
+    levels: tuple[int, ...]
+    strength: int = 2
+    generators: tuple[str, ...] | None = None
+
+    @property
+    def signature(self) -> str:
+        """Level signature such as ``"2^1 3^7"``."""
+        counts: dict[int, int] = {}
+        for s in self.levels:
+            counts[s] = counts.get(s, 0) + 1
+        return " ".join(f"{s}^{c}" for s, c in sorted(counts.items()))
+
+    def __str__(self) -> str:
+        return f"{self.name}({self.signature})"
+
+
+def orthogonal_array_catalog() -> list[OrthogonalArrayInfo]:
+    """Every catalogued orthogonal array, smallest first.
+
+    Returns
+    -------
+    list of OrthogonalArrayInfo
+        Sorted by number of runs, then by name.
+    """
+    infos = [_info(name) for name in [*_RAO_HAMMING, "L12", "L18"]]
+    return sorted(infos, key=lambda i: (i.runs, i.name))
+
+
+def orthogonal_array(name: str) -> np.ndarray:
+    """A catalogued orthogonal array by its Taguchi name.
+
+    Parameters
+    ----------
+    name : str
+        One of ``L4, L8, L9, L12, L16, L16b, L18, L25, L27, L32, L49, L64,
+        L64b, L81`` (case-insensitive). ``L16b`` is :math:`4^5` and ``L64b``
+        is :math:`4^{21}`.
+
+    Returns
+    -------
+    ndarray of int, shape (runs, columns)
+        Levels coded ``0 .. s-1``. Rows are in standard (unrandomized) order.
+    """
+    key = _canonical_name(name)
+    if key in _RAO_HAMMING:
+        return _rao_hamming(*_RAO_HAMMING[key])[0].copy()
+    if key == "L12":
+        A = (_pb_matrix(12) > 0).astype(int)
+        # Standard order: the all-low run first.
+        return np.vstack([A[-1:], A[:-1]])
+    if key == "L18":
+        return np.array([[int(c) for c in line.split()] for line in _L18.strip().splitlines()]) - 1
+    raise AssertionError(key)  # pragma: no cover - _canonical_name guards this
+
+
+def is_orthogonal_array(array: np.ndarray | Sequence[Sequence[int]], strength: int = 2) -> bool:
+    """Whether every ``strength`` columns show each level combination equally often.
+
+    Parameters
+    ----------
+    array : array-like, shape (runs, columns)
+        Any symbols; each column's levels are its distinct values.
+    strength : int, default 2
+        The strength to check (1 means every column is balanced).
+    """
+    A = np.asarray(array)
+    if A.ndim != 2 or A.shape[0] == 0:
+        raise ValueError("array must be a non-empty 2-D array")
+    if strength < 1:
+        raise ValueError(f"strength must be >= 1, got {strength}")
+    n, k = A.shape
+    if strength > k:
+        return False
+    codes = [np.unique(A[:, j], return_inverse=True) for j in range(k)]
+    for cols in itertools.combinations(range(k), strength):
+        sizes = [len(codes[j][0]) for j in cols]
+        cells = math.prod(sizes)
+        if n % cells:
+            return False
+        flat = np.zeros(n, dtype=np.int64)
+        for j in cols:
+            flat = flat * len(codes[j][0]) + codes[j][1].ravel()
+        counts = np.bincount(flat, minlength=cells)
+        if not np.all(counts == n // cells):
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# Designs
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OrthogonalArrayDesign(GeneralFactorialDesign):
+    """Named factors assigned to the columns of an orthogonal array.
+
+    Attributes
+    ----------
+    factors, levels, rows
+        As for :class:`~discopt.doe.GeneralFactorialDesign`; rows carry each
+        factor's level, ``replicate`` and ``run_order``.
+    array : str
+        Name of the array used.
+    columns : tuple of int
+        The **1-based** column (Taguchi numbering) each factor sits in.
+    """
+
+    array: str
+    columns: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class TaguchiDesign(GeneralFactorialDesign):
+    """A Taguchi product (crossed) array: inner control array x outer noise array.
+
+    Attributes
+    ----------
+    factors, levels, rows
+        All factors, control first then noise. Every row holds one control
+        setting (an inner-array run) at one noise setting (an outer-array
+        run), plus ``replicate`` and ``run_order``.
+    control_factors, noise_factors : tuple of str
+        The two groups of factors. Pass ``control_factors`` to
+        :func:`taguchi_analysis`.
+    inner, outer : OrthogonalArrayDesign or None
+        The two arrays before crossing (``outer`` is ``None`` without noise
+        factors, when the repeats are plain replicates).
+    """
+
+    control_factors: tuple[str, ...]
+    noise_factors: tuple[str, ...]
+    inner: OrthogonalArrayDesign
+    outer: OrthogonalArrayDesign | None = None
+
+
+def orthogonal_array_design(
+    levels: Mapping[str, Sequence[object]],
+    *,
+    array: str | None = None,
+    columns: Mapping[str, int] | Sequence[int] | None = None,
+    replicates: int = 1,
+    seed: int | None = None,
+) -> OrthogonalArrayDesign:
+    """Assign factors to the columns of an orthogonal array.
+
+    Every main effect is estimable and orthogonal to every other; interactions
+    are aliased with main effects or with each other, so this is a
+    main-effects design. Put a factor whose interaction matters on a column
+    whose interaction column (see :attr:`OrthogonalArrayInfo.generators`) is
+    left empty, or check the result with
+    :func:`~discopt.doe.aliasing.alias_structure` for two-level arrays.
+
+    Parameters
+    ----------
+    levels : mapping name -> sequence of levels
+        The levels of each factor, numeric or categorical. A factor with
+        ``s`` levels needs an ``s``-level column.
+    array : str, optional
+        Taguchi name of the array (see :func:`orthogonal_array_catalog`).
+        Defaults to the smallest catalogued array with enough columns of each
+        level count.
+    columns : mapping name -> int, or sequence of int, optional
+        The **1-based** column of each factor, as numbered in Taguchi's
+        tables. By default the basic (independent) columns are filled first
+        and then the highest-order interaction columns, which for two-level
+        arrays gives the classical high-resolution assignment for a few
+        factors (three factors in L8 make a full factorial, four a resolution
+        IV half fraction).
+    replicates : int, default 1
+        Number of replications of the whole array.
+    seed : int, optional
+        Reproducible randomization seed.
+
+    Returns
+    -------
+    OrthogonalArrayDesign
+    """
+    names, lv = _validate_levels(levels)
+    if replicates < 1:
+        raise ValueError(f"replicates must be >= 1, got {replicates}")
+    sizes = [len(v) for v in lv]
+    info = _info(array) if array is not None else _smallest_array(sizes)
+    A = orthogonal_array(info.name)
+    cols0 = _assign_columns(names, sizes, info, columns)
+    rows: list[dict[str, object]] = []
+    for r in range(replicates):
+        for code in A:
+            row: dict[str, object] = {
+                n: lv[i][int(code[c])] for i, (n, c) in enumerate(zip(names, cols0))
+            }
+            row["replicate"] = r
+            rows.append(row)
+    _randomize(rows, seed)
+    return OrthogonalArrayDesign(
+        factors=names,
+        levels=tuple(lv),
+        rows=rows,
+        array=info.name,
+        columns=tuple(c + 1 for c in cols0),
+    )
+
+
+def taguchi_design(
+    control: Mapping[str, Sequence[object]],
+    noise: Mapping[str, Sequence[object]] | None = None,
+    *,
+    inner: str | None = None,
+    outer: str | None = None,
+    inner_columns: Mapping[str, int] | Sequence[int] | None = None,
+    outer_columns: Mapping[str, int] | Sequence[int] | None = None,
+    replicates: int = 1,
+    seed: int | None = None,
+) -> TaguchiDesign:
+    """A Taguchi robust-parameter design: control array crossed with noise array.
+
+    The control factors are the settings you will choose; the noise factors
+    are conditions you can vary in the experiment but not in production (raw
+    material lot, ambient humidity, operator). Every control run (a row of the
+    *inner* array) is tested at every noise run (a row of the *outer* array),
+    so each control setting gets a spread of responses from which
+    :func:`taguchi_analysis` computes a signal-to-noise ratio: the settings
+    with the best S/N are the ones least sensitive to the noise
+    (Taguchi 1987; Phadke 1989).
+
+    Parameters
+    ----------
+    control : mapping name -> sequence of levels
+        Control factors and their levels.
+    noise : mapping name -> sequence of levels, optional
+        Noise factors. Without them each control run is repeated
+        ``replicates`` times and the S/N reflects plain replication error.
+    inner, outer : str, optional
+        Taguchi names of the inner and outer arrays; default the smallest that
+        fit (see :func:`orthogonal_array_design`).
+    inner_columns, outer_columns : optional
+        **1-based** column assignments, as in :func:`orthogonal_array_design`.
+    replicates : int, default 1
+        Repeats of every (control, noise) cell. Without noise factors this is
+        the number of measurements per control run, and must be at least 2
+        for a nominal-the-best S/N.
+    seed : int, optional
+        Reproducible randomization seed. The whole product array is
+        randomized; restrict the order yourself if the noise conditions are
+        hard to change.
+
+    Returns
+    -------
+    TaguchiDesign
+    """
+    if replicates < 1:
+        raise ValueError(f"replicates must be >= 1, got {replicates}")
+    inner_d = orthogonal_array_design(control, array=inner, columns=inner_columns)
+    outer_d = orthogonal_array_design(noise, array=outer, columns=outer_columns) if noise else None
+    if outer is not None and not noise:
+        raise ValueError("outer array given but no noise factors")
+    clash = set(inner_d.factors) & set(outer_d.factors if outer_d else ())
+    if clash:
+        raise ValueError(f"factor(s) {sorted(clash)} are both control and noise factors")
+    reserved = {"replicate", "run_order"}
+    bad = reserved & (set(inner_d.factors) | set(outer_d.factors if outer_d else ()))
+    if bad:
+        raise ValueError(f"factor names {sorted(bad)} are reserved")
+
+    def strip(d: OrthogonalArrayDesign) -> list[dict[str, object]]:
+        order = sorted(d.rows, key=lambda r: cast(int, r["run_order"]))
+        return [{f: r[f] for f in d.factors} for r in order]
+
+    inner_rows = strip(inner_d)
+    outer_rows = strip(outer_d) if outer_d else [{}]
+    rows: list[dict[str, object]] = []
+    for rep in range(replicates):
+        for ir in inner_rows:
+            for orow in outer_rows:
+                rows.append({**ir, **orow, "replicate": rep})
+    _randomize(rows, seed)
+    noise_names = outer_d.factors if outer_d else ()
+    return TaguchiDesign(
+        factors=inner_d.factors + noise_names,
+        levels=inner_d.levels + (outer_d.levels if outer_d else ()),
+        rows=rows,
+        control_factors=inner_d.factors,
+        noise_factors=noise_names,
+        inner=inner_d,
+        outer=outer_d,
+    )
+
+
+# --------------------------------------------------------------------------
+# Analysis
+# --------------------------------------------------------------------------
+
+
+def signal_to_noise(y: Sequence[float] | np.ndarray, kind: str) -> float:
+    """Taguchi's signal-to-noise ratio of repeated responses, in decibels.
+
+    Larger is always better, whatever the goal for the response itself.
+
+    Parameters
+    ----------
+    y : sequence of float
+        The responses observed for one control setting (across noise
+        conditions and/or replicates).
+    kind : {"larger", "smaller", "nominal", "nominal_variance"}
+        * ``"larger"`` (larger-the-better): :math:`-10\\log_{10}\\overline{1/y^2}`.
+          Responses must be non-zero.
+        * ``"smaller"`` (smaller-the-better): :math:`-10\\log_{10}\\overline{y^2}`.
+        * ``"nominal"`` (nominal-the-best): :math:`10\\log_{10}(\\bar y^2/s^2)`, for
+          a response hit on target by a scaling (adjustment) factor. Needs
+          two or more non-identical values.
+        * ``"nominal_variance"``: :math:`-10\\log_{10} s^2`, nominal-the-best
+          when the mean is adjusted by shifting, or can be zero or negative.
+    """
+    if kind not in _SN_KINDS:
+        raise ValueError(f"kind must be one of {_SN_KINDS}, got {kind!r}")
+    arr = np.asarray(y, dtype=float).ravel()
+    if arr.size == 0:
+        raise ValueError("at least one response value is required")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("responses must be finite")
+    if kind == "smaller":
+        msd = float(np.mean(arr**2))
+        return math.inf if msd == 0 else -10.0 * math.log10(msd)
+    if kind == "larger":
+        if np.any(arr == 0):
+            raise ValueError("larger-the-better S/N needs non-zero responses")
+        return -10.0 * math.log10(float(np.mean(1.0 / arr**2)))
+    if arr.size < 2:
+        raise ValueError(f"{kind!r} S/N needs at least 2 responses per control setting")
+    var = float(np.var(arr, ddof=1))
+    if var == 0:
+        return math.inf
+    if kind == "nominal_variance":
+        return -10.0 * math.log10(var)
+    mean = float(np.mean(arr))
+    if mean == 0:
+        raise ValueError("nominal-the-best S/N needs a non-zero mean; use 'nominal_variance'")
+    return 10.0 * math.log10(mean**2 / var)
+
+
+@dataclass
+class TaguchiAnalysis:
+    """Result of :func:`taguchi_analysis`.
+
+    Attributes
+    ----------
+    response : str
+    kind : str
+        The S/N type used.
+    factors : tuple of str
+        The control factors analysed.
+    runs : list of dict
+        One entry per control setting: the factor levels, ``n`` (number of
+        responses), ``mean``, ``std`` and ``sn``.
+    level_sn, level_mean : dict factor -> dict level -> float
+        Average S/N and average response at each level of each factor (the
+        two Taguchi response tables).
+    delta_sn, delta_mean : dict factor -> float
+        Range (max - min) of the level averages.
+    rank : dict factor -> int
+        1 for the factor with the largest S/N delta.
+    best_levels : dict factor -> level
+        The level with the highest average S/N.
+    grand_sn, grand_mean : float
+        Averages over all control runs.
+    """
+
+    response: str
+    kind: str
+    factors: tuple[str, ...]
+    runs: list[dict[str, object]]
+    level_sn: dict[str, dict[object, float]]
+    level_mean: dict[str, dict[object, float]]
+    delta_sn: dict[str, float]
+    delta_mean: dict[str, float]
+    rank: dict[str, int]
+    best_levels: dict[str, object]
+    grand_sn: float
+    grand_mean: float
+    _orders: dict[str, list[object]] = field(default_factory=dict, repr=False)
+
+    def predict_sn(self, settings: Mapping[str, object] | None = None) -> float:
+        """Additive (main-effects) prediction of the S/N at ``settings``.
+
+        :math:`\\hat\\eta = \\bar\\eta + \\sum_f (\\bar\\eta_{f,\\ell_f} - \\bar\\eta)`.
+        Defaults to :attr:`best_levels`. A confirmation run at the predicted
+        best setting checks the additivity this assumes.
+        """
+        return self._predict(self.level_sn, self.grand_sn, settings)
+
+    def predict_mean(self, settings: Mapping[str, object] | None = None) -> float:
+        """Additive prediction of the mean response at ``settings``."""
+        return self._predict(self.level_mean, self.grand_mean, settings)
+
+    def _predict(
+        self,
+        table: dict[str, dict[object, float]],
+        grand: float,
+        settings: Mapping[str, object] | None,
+    ) -> float:
+        settings = self.best_levels if settings is None else settings
+        missing = [f for f in self.factors if f not in settings]
+        if missing:
+            raise ValueError(f"settings missing factor(s) {missing}")
+        total = grand
+        for f in self.factors:
+            lvl = settings[f]
+            if lvl not in table[f]:
+                raise ValueError(f"factor {f!r}: level {lvl!r} was not in the design")
+            total += table[f][lvl] - grand
+        return total
+
+    def summary(self) -> str:
+        """The S/N and mean response tables, with deltas, ranks and best levels."""
+        out: list[str] = []
+        for title, table, delta in (
+            (f"Response table for S/N ratio ({self.kind})", self.level_sn, self.delta_sn),
+            (f"Response table for mean of {self.response!r}", self.level_mean, self.delta_mean),
+        ):
+            n_lv = max(len(table[f]) for f in self.factors)
+            width = max(10, *(len(f) for f in self.factors)) + 2
+            out.append(title)
+            out.append("Level".ljust(8) + "".join(f.rjust(width) for f in self.factors))
+            for i in range(n_lv):
+                cells = []
+                for f in self.factors:
+                    order = self._orders[f]
+                    cells.append(
+                        f"{table[f][order[i]]:.4g}".rjust(width) if i < len(order) else " " * width
+                    )
+                out.append(f"{i + 1}".ljust(8) + "".join(cells))
+            out.append(
+                "Delta".ljust(8) + "".join(f"{delta[f]:.4g}".rjust(width) for f in self.factors)
+            )
+            if table is self.level_sn:
+                out.append(
+                    "Rank".ljust(8) + "".join(str(self.rank[f]).rjust(width) for f in self.factors)
+                )
+            out.append("")
+        out.append("Levels:")
+        for f in self.factors:
+            legend = ", ".join(f"{i + 1}={lv!r}" for i, lv in enumerate(self._orders[f]))
+            out.append(f"  {f}: {legend}")
+        best = ", ".join(f"{f}={self.best_levels[f]!r}" for f in self.factors)
+        out.append(f"Best S/N levels: {best}")
+        out.append(
+            f"Predicted S/N there: {self.predict_sn():.4g} dB (grand mean {self.grand_sn:.4g})"
+        )
+        return "\n".join(out)
+
+    def __str__(self) -> str:
+        return self.summary()
+
+
+def taguchi_analysis(
+    rows: Sequence[Mapping[str, object]],
+    response: str,
+    *,
+    factors: Sequence[str],
+    kind: str,
+    levels: Mapping[str, Sequence[object]] | None = None,
+) -> TaguchiAnalysis:
+    """Signal-to-noise analysis of a Taguchi (or any replicated) design.
+
+    Rows are grouped by their control-factor setting; each group's responses
+    (across the outer array and/or replicates) give one S/N ratio and one
+    mean. Averaging those per factor level gives Taguchi's response tables.
+    Rows whose response is missing or ``None`` are skipped.
+
+    Parameters
+    ----------
+    rows : sequence of dict-like
+        Completed runs, e.g. ``TaguchiDesign.rows`` with the response filled in.
+    response : str
+        Response column.
+    factors : sequence of str
+        Control factors to group by (``TaguchiDesign.control_factors``).
+        Noise factors must *not* be included: they are what the S/N averages
+        over.
+    kind : {"larger", "smaller", "nominal", "nominal_variance"}
+        S/N type; see :func:`signal_to_noise`.
+    levels : mapping name -> sequence of levels, optional
+        The order in which to list each factor's levels in the response
+        tables (pass the ``control`` mapping given to :func:`taguchi_design`).
+        By default numeric levels are sorted and other levels keep the order
+        they first appear in ``rows``.
+
+    Returns
+    -------
+    TaguchiAnalysis
+    """
+    if kind not in _SN_KINDS:
+        raise ValueError(f"kind must be one of {_SN_KINDS}, got {kind!r}")
+    factors = tuple(factors)
+    if not factors:
+        raise ValueError("at least one control factor required")
+    groups: dict[tuple[object, ...], list[float]] = {}
+    for r in rows:
+        missing = [f for f in factors if f not in r]
+        if missing:
+            raise ValueError(f"row is missing factor column(s) {missing}")
+        val = r.get(response)
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            continue
+        try:
+            y = float(cast(float, val))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"response value {val!r} is not numeric") from e
+        groups.setdefault(tuple(r[f] for f in factors), []).append(y)
+    if len(groups) < 2:
+        raise ValueError("need responses for at least 2 control settings")
+
+    runs: list[dict[str, object]] = []
+    for key, ys in groups.items():
+        arr = np.asarray(ys)
+        run: dict[str, object] = dict(zip(factors, key))
+        run.update(
+            n=len(ys),
+            mean=float(arr.mean()),
+            std=float(arr.std(ddof=1)) if len(ys) > 1 else math.nan,
+            sn=signal_to_noise(arr, kind),
+        )
+        runs.append(run)
+    sn = np.array([cast(float, r["sn"]) for r in runs])
+    if not np.all(np.isfinite(sn)):
+        raise ValueError(
+            "a control setting has an infinite S/N (zero spread or all-zero responses); "
+            "the response tables would be meaningless"
+        )
+    means = np.array([cast(float, r["mean"]) for r in runs])
+
+    orders: dict[str, list[object]] = {}
+    level_sn: dict[str, dict[object, float]] = {}
+    level_mean: dict[str, dict[object, float]] = {}
+    for i, f in enumerate(factors):
+        seen: list[object] = []
+        for key in groups:
+            if key[i] not in seen:
+                seen.append(key[i])
+        if levels is not None and f in levels:
+            given = list(levels[f])
+            extra = [v for v in seen if v not in given]
+            if extra:
+                raise ValueError(f"factor {f!r}: levels {extra} are not in levels[{f!r}]")
+            order = [v for v in given if v in seen]
+        elif all(_is_number(v) for v in seen):
+            order = sorted(seen, key=lambda v: float(cast(float, v)))
+        else:
+            order = seen
+        orders[f] = order
+        col = [key[i] for key in groups]
+        level_sn[f] = {lv: float(sn[[c == lv for c in col]].mean()) for lv in order}
+        level_mean[f] = {lv: float(means[[c == lv for c in col]].mean()) for lv in order}
+    delta_sn = {f: max(level_sn[f].values()) - min(level_sn[f].values()) for f in factors}
+    delta_mean = {f: max(level_mean[f].values()) - min(level_mean[f].values()) for f in factors}
+    by_delta = sorted(factors, key=lambda f: (-delta_sn[f], factors.index(f)))
+    rank = {f: i + 1 for i, f in enumerate(by_delta)}
+    best = {f: max(orders[f], key=lambda lv: level_sn[f][lv]) for f in factors}
+    return TaguchiAnalysis(
+        response=response,
+        kind=kind,
+        factors=factors,
+        runs=runs,
+        level_sn=level_sn,
+        level_mean=level_mean,
+        delta_sn=delta_sn,
+        delta_mean=delta_mean,
+        rank=rank,
+        best_levels=best,
+        grand_sn=float(sn.mean()),
+        grand_mean=float(means.mean()),
+        _orders=orders,
+    )
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+
+def _is_number(v: object) -> bool:
+    return isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool)
+
+
+def _canonical_name(name: str) -> str:
+    known = {k.lower(): k for k in [*_RAO_HAMMING, "L12", "L18"]}
+    key = str(name).strip().lower()
+    if key not in known:
+        raise ValueError(f"unknown orthogonal array {name!r}; known: {sorted(known.values())}")
+    return known[key]
+
+
+def _info(name: str) -> OrthogonalArrayInfo:
+    key = _canonical_name(name)
+    if key in _RAO_HAMMING:
+        s, n = _RAO_HAMMING[key]
+        A, gens = _rao_hamming(s, n)
+        return OrthogonalArrayInfo(key, A.shape[0], (s,) * A.shape[1], 2, gens)
+    if key == "L12":
+        return OrthogonalArrayInfo(key, 12, (2,) * 11)
+    return OrthogonalArrayInfo(key, 18, (2,) + (3,) * 7)
+
+
+@functools.lru_cache(maxsize=None)
+def _gf(q: int) -> tuple[np.ndarray, np.ndarray]:
+    """Addition and multiplication tables of GF(q), elements coded 0..q-1."""
+    pp = _prime_power(q)
+    if pp is None or pp[1] > 3:
+        raise ValueError(f"GF({q}) is not supported")
+    p, m = pp
+    if m == 1:
+        e = np.arange(q)
+        return (e[:, None] + e[None, :]) % q, (e[:, None] * e[None, :]) % q
+    irr = _find_irreducible(p, m)
+    digits = [[(x // p**i) % p for i in range(m)] for x in range(q)]
+
+    def to_int(c: list[int]) -> int:
+        return sum((c[i] % p) * p**i for i in range(m))
+
+    add = np.array([[to_int([a + b for a, b in zip(da, db)]) for db in digits] for da in digits])
+    mul = np.zeros((q, q), dtype=int)
+    for x, dx in enumerate(digits):
+        for y, dy in enumerate(digits):
+            prod = [0] * (2 * m)
+            for i in range(m):
+                for j in range(m):
+                    prod[i + j] = (prod[i + j] + dx[i] * dy[j]) % p
+            for d in range(2 * m - 1, m - 1, -1):  # reduce mod the irreducible
+                c = prod[d]
+                if c:
+                    prod[d] = 0
+                    for i in range(m):
+                        prod[d - m + i] = (prod[d - m + i] - c * irr[i]) % p
+            mul[x, y] = to_int(prod[:m])
+    return add, mul
+
+
+@functools.lru_cache(maxsize=None)
+def _rao_hamming(s: int, n: int) -> tuple[np.ndarray, tuple[str, ...]]:
+    """Rao-Hamming OA(s^n, (s^n-1)/(s-1), s, 2) in Taguchi column order.
+
+    Rows: every u in GF(s)^n, lexicographic with the first basic factor most
+    significant. Columns: v with its last non-zero coordinate equal to 1,
+    grouped by that coordinate (the basic factor introduced) and, within a
+    group, the lower coordinates counted with the first factor fastest --
+    Yates order for s = 2, and Taguchi's L9/L27 order for s = 3.
+    """
+    add, mul = _gf(s)
+    vs: list[tuple[int, ...]] = []
+    for h in range(n):
+        for t in range(s**h):
+            v = [(t // s**i) % s for i in range(h)] + [1] + [0] * (n - h - 1)
+            vs.append(tuple(v))
+    us = list(itertools.product(range(s), repeat=n))
+    A = np.zeros((len(us), len(vs)), dtype=int)
+    for r, u in enumerate(us):
+        for c, v in enumerate(vs):
+            acc = 0
+            for ui, vi in zip(u, v):
+                acc = int(add[acc, mul[ui, vi]])
+            A[r, c] = acc
+    letters = "ABCDEFGH"
+    gens = tuple(
+        "".join(letters[i] + (f"^{c}" if c > 1 else "") for i, c in enumerate(v) if c) for v in vs
+    )
+    return A, gens
+
+
+def _validate_levels(
+    levels: Mapping[str, Sequence[object]],
+) -> tuple[tuple[str, ...], list[tuple[object, ...]]]:
+    if not levels:
+        raise ValueError("at least one factor required")
+    names = tuple(levels.keys())
+    lv: list[tuple[object, ...]] = []
+    for n in names:
+        vals = tuple(levels[n])
+        if len(vals) < 2:
+            raise ValueError(f"factor {n!r}: need at least 2 levels, got {len(vals)}")
+        if len(set(vals)) != len(vals):
+            raise ValueError(f"factor {n!r}: levels must be distinct")
+        lv.append(vals)
+    return names, lv
+
+
+def _fits(sizes: Sequence[int], info: OrthogonalArrayInfo) -> bool:
+    need: dict[int, int] = {}
+    for s in sizes:
+        need[s] = need.get(s, 0) + 1
+    return all(info.levels.count(s) >= c for s, c in need.items())
+
+
+def _smallest_array(sizes: Sequence[int]) -> OrthogonalArrayInfo:
+    for info in orthogonal_array_catalog():
+        if _fits(sizes, info):
+            return info
+    counts = ", ".join(f"{sizes.count(s)} factor(s) at {s} levels" for s in sorted(set(sizes)))
+    raise ValueError(
+        f"no catalogued orthogonal array holds {counts}; catalogued: "
+        + ", ".join(str(i) for i in orthogonal_array_catalog())
+    )
+
+
+def _default_order(info: OrthogonalArrayInfo) -> list[int]:
+    """Column preference: basic columns, then highest-order interactions first."""
+    if info.generators is None:
+        return list(range(len(info.levels)))
+
+    def weight(g: str) -> int:
+        return sum(ch.isalpha() for ch in g)
+
+    idx = list(range(len(info.levels)))
+    basic = [j for j in idx if weight(info.generators[j]) == 1]
+    rest = sorted(
+        (j for j in idx if j not in basic), key=lambda j: (-weight(info.generators[j]), j)
+    )
+    return basic + rest
+
+
+def _assign_columns(
+    names: tuple[str, ...],
+    sizes: Sequence[int],
+    info: OrthogonalArrayInfo,
+    columns: Mapping[str, int] | Sequence[int] | None,
+) -> list[int]:
+    k = len(info.levels)
+    if columns is None:
+        if not _fits(sizes, info):
+            raise ValueError(
+                f"{info} cannot hold factors with levels {list(sizes)}: "
+                "not enough columns with those numbers of levels"
+            )
+        free = _default_order(info)
+        out: list[int] = []
+        for s in sizes:
+            j = next(j for j in free if info.levels[j] == s)
+            free.remove(j)
+            out.append(j)
+        return out
+    if isinstance(columns, Mapping):
+        unknown = set(columns) - set(names)
+        if unknown:
+            raise ValueError(f"columns names unknown factor(s) {sorted(unknown)}")
+        missing = [n for n in names if n not in columns]
+        if missing:
+            raise ValueError(f"columns is missing factor(s) {missing}")
+        one_based = [columns[n] for n in names]
+    else:
+        one_based = list(columns)
+        if len(one_based) != len(names):
+            raise ValueError(f"need {len(names)} columns, got {len(one_based)}")
+    out = []
+    for n, s, c in zip(names, sizes, one_based):
+        if isinstance(c, bool) or int(c) != c or not 1 <= c <= k:
+            raise ValueError(f"factor {n!r}: column must be in 1..{k} (1-based), got {c!r}")
+        if info.levels[int(c) - 1] != s:
+            raise ValueError(
+                f"factor {n!r} has {s} levels but column {c} of {info.name} has "
+                f"{info.levels[int(c) - 1]}"
+            )
+        out.append(int(c) - 1)
+    if len(set(out)) != len(out):
+        raise ValueError(f"each factor needs its own column, got {one_based}")
+    return out
+
+
+def _randomize(rows: list[dict[str, object]], seed: int | None) -> None:
+    order = list(range(len(rows)))
+    random.Random(seed).shuffle(order)
+    for new_idx, original_idx in enumerate(order):
+        rows[original_idx]["run_order"] = new_idx
+    rows.sort(key=lambda d: cast(int, d["run_order"]))
+
+
+__all__ = [
+    "OrthogonalArrayDesign",
+    "OrthogonalArrayInfo",
+    "TaguchiAnalysis",
+    "TaguchiDesign",
+    "is_orthogonal_array",
+    "orthogonal_array",
+    "orthogonal_array_catalog",
+    "orthogonal_array_design",
+    "signal_to_noise",
+    "taguchi_analysis",
+    "taguchi_design",
+]

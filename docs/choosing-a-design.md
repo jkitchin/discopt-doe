@@ -17,8 +17,10 @@ the CLI takes as `discopt doe new --template NAME`.
 | Which of these factors actually matter? | 2-level factorial | `factorial-2level` |
 | …and there are too many of them for every combination | Fractional factorial, Plackett-Burman | `fractional-factorial`, `plackett-burman` |
 | …and some may act through curvature | Definitive screening | `definitive-screening` |
+| …and they have three or more levels (catalysts, solvents, …) | Generalized subset, orthogonal array | Python: `generalized_subset_design`, `orthogonal_array_design` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
+| Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | Python: `taguchi_design`, `taguchi_analysis` |
 | Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken | `central-composite`, `box-behnken` |
 | Nothing yet — I want coverage before I commit to a model | Latin hypercube | `latin-hypercube` |
 | How precisely can I pin down *this* model's coefficients? | Model-based optimal | `linear`, `polynomial-1d`, `response-surface-2d`, `response-surface-3d` |
@@ -84,6 +86,39 @@ A design with as many effects as runs leaves no residual degrees of freedom and
 so no ANOVA. `discopt doe anova` then reports the effects against Lenth's
 pseudo standard error {cite:p}`lenth1989`, which assumes most effects are inert.
 `lenth_pse` and `half_normal_scores` give the same numbers in Python.
+
+### Factors with more than two levels
+
+Squeezing a four-solvent factor into a low/high pair throws away the
+question you wanted answered. Two designs fraction a *mixed-level* factorial
+instead.
+
+**`generalized_subset_design(levels, reduction)`** cuts the full factorial
+by an integer `reduction` {cite:p}`Surowiec2017`. Every level of every factor
+stays in the design in near-equal numbers. The `reduction` complementary
+subsets together make up the full factorial, so you can run subset 0 and add
+subset 1 later if you need to (`subset=[0, 1]` returns them as blocks). It is
+not orthogonal in general, so use it for main effects.
+
+**`orthogonal_array_design(levels)`** assigns factors to the columns of a
+catalogued orthogonal array: L4–L64 for two levels, L9/L27/L81 for three,
+L16b/L64b for four, L25 and L49, and the mixed L12 and L18 ($2^1 3^7$)
+{cite:p}`Hedayat1999`. Main effects are exactly orthogonal. Interactions are
+aliased with main effects, and each column's generator label shows which.
+Columns use Taguchi's 1-based numbering, so a textbook column assignment
+carries over directly.
+
+### Robust settings — Taguchi designs
+
+When the goal is settings that work *despite* noise you cannot control in
+production (raw-material lot, humidity, operator), **`taguchi_design(control,
+noise)`** crosses an inner array of control factors with an outer array of
+noise factors. **`taguchi_analysis`** reduces each control setting's responses
+to a signal-to-noise ratio and reports the response tables, ranks and best
+levels {cite:p}`Taguchi1987,Phadke1989`. A combined-array response-surface
+model is the common alternative when runs are expensive {cite:p}`Myers2016`.
+
+All three are worked through in {doc}`notebooks/mixed-level-designs`.
 
 ## Something else is varying — blocking
 

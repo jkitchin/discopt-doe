@@ -17,7 +17,8 @@ Three complementary entry points:
    acquisition function (EI, UCB, steepest ascent), track everything in an
    Excel workbook.
 2. **"Does this factor matter?"** — classical designs: 2-level full/fractional
-   factorials, mixture designs, Latin/Graeco-Latin squares, main-effect
+   factorials, generalized subset designs, orthogonal arrays and Taguchi
+   robust designs, mixture designs, Latin/Graeco-Latin squares, main-effect
    estimates, ANOVA.
 3. **"How precisely can I estimate the model parameters?"** — model-based DoE:
    exact D/A/E-optimal design from the Fisher Information Matrix (JAX
