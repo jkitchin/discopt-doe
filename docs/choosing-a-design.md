@@ -206,7 +206,7 @@ for 2–4 factors is as few as a central composite or Box-Behnken design, or
 fewer. Two properties set it apart:
 
 - **The factors get different numbers of levels.** The first factor gets 5, the
-  last gets 3, and any factor between them gets 7. List the factor that is
+  last gets 3, and any factor between them gets 7 {cite:p}`DoehlertKlee1972`. List the factor that is
   hardest or costliest to change last.
 - **The design is a regular lattice.** A follow-up design can reuse runs you
   have already done, in two ways (below).
@@ -216,7 +216,7 @@ rotatable either. Each factor is scaled to its own bounds, so every run stays
 inside the ranges you typed.
 
 **Moving the design.** When the best run is on the edge of the region, the
-optimum is probably outside it. Move the centre onto that run and the new
+optimum is probably outside it {cite:p}`Ferreira2004`. Move the centre onto that run and the new
 design shares `2k` runs with the old one: the old centre, the new centre, and
 the runs next to both. With two factors only 3 runs are new; with three
 factors, 7. The step sizes stay the same, so the new region is the old one
@@ -226,15 +226,18 @@ centre, the optimum is inside the region: fit the quadratic and locate it with
 canonical analysis instead.
 
 **Adding a factor.** A `k`-factor Doehlert design is the slice of the
-`(k + 1)`-factor design where the new factor sits at its centre. So a factor you
+`(k + 1)`-factor design where the new factor sits at its centre
+{cite:p}`Ferreira2004`. So a factor you
 held fixed can be brought in later, and every run already made is reused: only
 `2(k + 1)` runs are new (6 going from two factors to three). The old runs count
 as made at the midpoint of the range you give the new factor, so centre that
 range on the value it was held at. The new factor gets 3 levels.
 
 Both write a **new** campaign workbook. The shared runs are copied into batch 1
-with their measurements; the new runs are batch 2. The source workbook is not
-changed.
+with their measurements, every replicate included; the new runs are batch 2. The
+source workbook is not changed. Runs are matched to the new design within 5% of
+a level step, so values rounded in a spreadsheet (1.67 for 1.6667) still count as
+done; old runs outside the new design are listed, not silently dropped.
 
 ```bash
 discopt doe shift dhl.xlsx -o dhl2.xlsx --to-best max          # or --center T=400 --center P=3

@@ -216,6 +216,19 @@ await scenario(
 );
 
 await scenario(
+  "with several responses the Doehlert block asks which one to rank by",
+  {
+    inspect_workbook: () => {
+      const out = inspected([1, 2, 3, 4], "doehlert")();
+      out.status.response_names = ["y", "purity"];
+      return out;
+    },
+    run_fit: () => FIT,
+  },
+  { contains: ["Next Doehlert design", "value of", "purity"], absent: ["highest y"] },
+);
+
+await scenario(
   "other designs get no Doehlert follow-up",
   { inspect_workbook: inspected([1, 2, 3, 4]), run_fit: () => FIT },
   { absent: ["Next Doehlert design"], download: true },

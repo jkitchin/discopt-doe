@@ -422,3 +422,156 @@ def test_fit_matrix_is_well_conditioned_after_shift(measured_hex, tmp_path) -> N
     x = (x - x.mean(axis=0)) / x.std(axis=0)
     m = np.column_stack([np.ones(len(x)), x, x**2, x[:, 0] * x[:, 1]])
     assert np.linalg.matrix_rank(m) == 6
+
+
+# ─────────────── review of #75: edge cases in the follow-ups ───────────────
+
+BOX3 = [("T", 300.0, 400.0), ("P", 1.0, 5.0), ("F", 0.0, 2.0)]
+
+
+def _set_cells(path: Path, fn) -> None:
+    """Rewrite run rows in place: ``fn(row_dict) -> {column: value}``."""
+    book = openpyxl.load_workbook(path)
+    sheet = book["runs"]
+    head = [c.value for c in sheet[1]]
+    for row in sheet.iter_rows(min_row=2):
+        vals = dict(zip(head, [c.value for c in row]))
+        if vals.get("run_id") is None:
+            continue
+        for col, value in fn(vals).items():
+            row[head.index(col)].value = value
+    book.save(path)
+
+
+def test_cli_rejects_a_non_finite_centre(measured_hex, tmp_path) -> None:
+    with pytest.raises(DoEError, match="must be finite"):
+        do_shift(
+            DoehlertShiftParams(
+                workbook=measured_hex,
+                output=tmp_path / "x.xlsx",
+                center={"T": float("nan"), "P": 3.0},
+            )
+        )
+    assert not (tmp_path / "x.xlsx").exists()
+
+
+def test_cli_rejects_non_finite_factor_values_in_the_source(measured_hex, tmp_path) -> None:
+    _set_cells(measured_hex, lambda r: {"T": "nan"} if r["run_id"] == 2 else {})
+    with pytest.raises(DoEError, match="run 2 of .*must be finite"):
+        do_shift(
+            DoehlertShiftParams(workbook=measured_hex, output=tmp_path / "x.xlsx", to_best="max")
+        )
+
+
+def test_add_factor_carries_every_measured_centre_replicate(tmp_path) -> None:
+    path = _new(tmp_path / "a.xlsx", center_points=3)
+    _measure(path, _peak)
+    out = do_add_factor(
+        DoehlertAddFactorParams(
+            workbook=path, output=tmp_path / "c.xlsx", factor=("F", 0.0, 2.0), center_points=1
+        )
+    )
+    assert out["reused_measured"] == len(out["reused_run_ids"]) == 9
+    wb = Workbook.open(out["workbook_path"])
+    assert len(wb.all_runs()) == 9 + 6
+    assert wb.template_args()["center_points"] == 3
+
+
+def test_shift_carries_every_old_centre_replicate_and_lists_the_rest(tmp_path) -> None:
+    path = _new(tmp_path / "a.xlsx", center_points=3)
+    _measure(path, _peak)
+    out = do_shift(
+        DoehlertShiftParams(
+            workbook=path, output=tmp_path / "b.xlsx", center={"T": 400.0, "P": 3.0}
+        )
+    )
+    assert out["reused_measured"] == 4 + 2  # 2k shared points + 2 extra old centre runs
+    # The three old runs on the far side of the move are reported, not silently gone.
+    assert len(out["left_out_run_ids"]) == 3
+    src = {r["run_id"]: r for r in Workbook.open(path).all_runs()}
+    assert all(src[i]["T"] < 350.0 for i in out["left_out_run_ids"])
+
+
+def test_values_rounded_in_excel_still_count_as_done(tmp_path) -> None:
+    """P typed as 1.67 instead of 1.6667 must not re-plan runs already made."""
+    path = _new(tmp_path / "r.xlsx", inputs=BOX3, center_points=1)
+    _set_cells(path, lambda r: {"P": round(r["P"], 2)})
+    _measure(path, lambda r: _peak(r) + r["F"])
+    out = do_shift(DoehlertShiftParams(workbook=path, output=tmp_path / "rr.xlsx", to_best="max"))
+    assert out["reused_measured"] == 6  # 2k for k = 3
+    assert len(out["new_run_ids"]) == 7
+    # The centre typed as the sheet shows it snaps onto the lattice.
+    typed = do_shift(
+        DoehlertShiftParams(
+            workbook=path,
+            output=tmp_path / "rr2.xlsx",
+            center={"T": 350.0, "P": 4.33, "F": 0.0},
+        )
+    )
+    assert typed["new_center"]["P"] == pytest.approx(13.0 / 3.0)
+    assert typed["reused_measured"] == 6
+    # Reused runs keep the value as it was typed.
+    reused = Workbook.open(typed["workbook_path"]).all_runs()[: typed["reused_measured"]]
+    assert any(r["P"] == 4.33 for r in reused)
+
+
+def test_a_bad_source_cell_names_the_source_run_and_leaves_no_file(measured_hex, tmp_path) -> None:
+    _set_cells(measured_hex, lambda r: {"y": "nan"} if (r["T"], r["P"]) == (375.0, 1.0) else {})
+    bad_id = next(
+        r["run_id"]
+        for r in Workbook.open(measured_hex).all_runs()
+        if (r["T"], r["P"]) == (375.0, 1.0)
+    )
+    out = tmp_path / "tt.xlsx"
+    with pytest.raises(DoEError, match=rf"run {bad_id} of .*'nan', not a finite number"):
+        do_shift(
+            DoehlertShiftParams(workbook=measured_hex, output=out, center={"T": 400.0, "P": 3.0})
+        )
+    assert not out.exists()
+    assert not list(tmp_path.glob(".*tmp*"))
+
+
+def test_to_best_names_a_run_with_text_in_its_response(measured_hex, tmp_path) -> None:
+    _set_cells(measured_hex, lambda r: {"y": "n/a"} if r["run_id"] == 3 else {})
+    with pytest.raises(DoEError, match=r"run 3 of .*'n/a'"):
+        do_shift(
+            DoehlertShiftParams(workbook=measured_hex, output=tmp_path / "x.xlsx", to_best="max")
+        )
+
+
+def test_to_best_explains_a_best_run_added_off_the_lattice(measured_hex, tmp_path) -> None:
+    wb = Workbook.open(measured_hex)
+    (rid,) = wb.append_runs(2, [{"T": 391.0, "P": 3.3}])
+    wb.record_responses({rid: 1e6})
+    wb.save()
+    with pytest.raises(DoEError, match=rf"best run \(#{rid}\) is not on the Doehlert lattice"):
+        do_shift(
+            DoehlertShiftParams(workbook=measured_hex, output=tmp_path / "x.xlsx", to_best="max")
+        )
+
+
+def test_add_factor_warns_about_runs_off_the_lattice(measured_hex, tmp_path) -> None:
+    wb = Workbook.open(measured_hex)
+    (rid,) = wb.append_runs(2, [{"T": 391.0, "P": 3.3}])
+    wb.save()
+    out = do_add_factor(
+        DoehlertAddFactorParams(
+            workbook=measured_hex, output=tmp_path / "c.xlsx", factor=("F", 0, 1)
+        )
+    )
+    assert out["left_out_run_ids"] == [rid]
+    assert any("not on the Doehlert lattice" in w for w in out["warnings"])
+
+
+def test_an_existing_output_survives_a_failed_overwrite(measured_hex, tmp_path) -> None:
+    out = tmp_path / "keep.xlsx"
+    out.write_bytes(b"precious")
+    # (375, 5) is shared by the old design and the one centred on (400, 3).
+    _set_cells(measured_hex, lambda r: {"y": "oops"} if (r["T"], r["P"]) == (375.0, 5.0) else {})
+    with pytest.raises(DoEError, match="'oops', not a finite number"):
+        do_shift(
+            DoehlertShiftParams(
+                workbook=measured_hex, output=out, center={"T": 400.0, "P": 3.0}, force=True
+            )
+        )
+    assert out.read_bytes() == b"precious"

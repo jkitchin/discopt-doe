@@ -2634,7 +2634,12 @@ def _doehlert_panel(path: str, status: dict[str, Any]) -> None:
     _flash(
         f"Wrote {out['workbook_path']}: {len(out['reused_run_ids'])} run(s) carried over "
         f"({out['reused_measured']} measured), {len(out['new_run_ids'])} new run(s) to do. "
-        "It is now the open workbook."
+        + (
+            f"Old run(s) {out['left_out_run_ids']} lie outside the new design and stay behind. "
+            if out["operation"] == "shift" and out.get("left_out_run_ids")
+            else ""
+        )
+        + "It is now the open workbook."
     )
     _set_workbook(out["workbook_path"])
     st.rerun()

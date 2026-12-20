@@ -358,10 +358,10 @@ def test_doehlert_supports_a_full_quadratic(k: int) -> None:
     assert np.linalg.matrix_rank(model) == model.shape[1]
 
 
-@pytest.mark.parametrize("k", [1, 11])
-def test_doehlert_rejects_unsupported_factor_counts(k: int) -> None:
+@pytest.mark.parametrize("k, why", [(1, "One factor needs no"), (11, "Beyond 10")])
+def test_doehlert_rejects_unsupported_factor_counts(k: int, why: str) -> None:
     factors = {f"x{i}": (0.0, 1.0) for i in range(k)}
-    with pytest.raises(ValueError, match="2 to 10 factors"):
+    with pytest.raises(ValueError, match=f"2 to 10 factors, got {k}. {why}"):
         doehlert_design(factors)
 
 
@@ -495,19 +495,91 @@ def test_shift_reports_the_source_row_of_each_reused_run() -> None:
             assert row["source"] is None
 
 
-def test_shift_reuses_each_previous_run_once() -> None:
-    """No previous row stands in for two points of the new design.
+def test_shift_carries_every_replicate_of_a_shared_point() -> None:
+    """Replicates of a point the new design keeps are all carried, once each.
 
-    s1 has three centre runs at T=400. Shifting back makes T=400 a single
-    shell point, so only one of them may be matched to it.
+    s1 has three centre runs at T=400. Shifting back makes T=400 a shell
+    point; all three measured runs stay (review of #75: replicates were
+    dropped), and no previous row is used twice.
     """
     d = doehlert_design(HEX, center_points=3, seed=0)
     s1 = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=3)
     back = shift_doehlert(s1.design, {"T": 350.0, "P": 3.0}, center_points=3)
     at_400 = [r for r in back.design.rows if r["T"] == 400.0 and r["P"] == 3.0]
-    assert len(at_400) == 1 and at_400[0]["reused"]
+    assert len(at_400) == 3 and all(r["reused"] for r in at_400)
     sources = [r["source"] for r in back.design.rows if r["source"] is not None]
     assert len(sources) == len(set(sources))
+    # Runs of s1 that are not points of the shifted-back design are reported.
+    kept = set(sources)
+    assert back.left_out == [i for i in range(len(s1.design)) if i not in kept]
+
+
+def test_shift_keeps_all_old_centre_replicates_when_fewer_are_requested() -> None:
+    d = doehlert_design(HEX, center_points=3, seed=0)
+    s = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=1)
+    at_old_centre = [r for r in s.design.rows if (r["T"], r["P"]) == (350.0, 3.0)]
+    assert len(at_old_centre) == 3 and all(r["reused"] for r in at_old_centre)
+
+
+def test_add_factor_keeps_every_centre_replicate() -> None:
+    """Review of #75: center_points=1 dropped two measured centre runs."""
+    d = doehlert_design(HEX, center_points=3, seed=0)
+    a = add_doehlert_factor(d, "F", (0.0, 2.0), center_points=1)
+    assert len(a.reused_runs) == len(d) == 9
+    assert sum(r["is_center"] for r in a.design.rows) == 3
+    assert a.left_out == []
+
+
+def test_shift_rejects_a_non_finite_centre() -> None:
+    d = doehlert_design(HEX, seed=0)
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="must be finite"):
+            shift_doehlert(d, {"T": bad, "P": 3.0})
+    with pytest.raises(ValueError, match="must be numbers"):
+        shift_doehlert(d, {"T": "hot", "P": 3.0})
+
+
+def _rounded(design: ClassicalDesign, places: int) -> ClassicalDesign:
+    rows = [
+        {**{n: round(float(r[n]), places) for n in design.factors}, "is_center": r["is_center"]}
+        for r in design.rows
+    ]
+    return ClassicalDesign(design.kind, design.factors, design.bounds, rows)
+
+
+def test_shift_matches_values_rounded_in_a_spreadsheet() -> None:
+    """Review of #75: P = 1.67 for 1.6667 lost its reuse."""
+    d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.0, 2.0)}, seed=0)
+    exact = [shift_doehlert(d, r, center_points=1) for r in _shell_rows(d)]
+    rounded = _rounded(d, 2)
+    for row, want in zip(_shell_rows(rounded), exact):
+        got = shift_doehlert(rounded, row, center_points=1)
+        assert len(got.reused_runs) == len(want.reused_runs)
+        assert got.center == pytest.approx(want.center)
+
+
+def test_shift_snaps_a_typed_centre_but_not_a_different_point() -> None:
+    d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.0, 2.0)}, seed=0)
+    # (350, 4.3333, 0) is a run of this design, typed as it shows in Excel.
+    s = shift_doehlert(d, {"T": 350.0, "P": 4.33, "F": 0.0}, center_points=1)
+    assert s.center["P"] == pytest.approx(4.0 + 1.0 / 3.0)
+    # 2k = 6 shared points, plus the two extra replicates of the old centre.
+    assert len(s.reused_runs) == 8
+    with pytest.raises(ValueError, match="not a point of the design's lattice"):
+        shift_doehlert(d, {"T": 380.0, "P": 3.0, "F": 1.0})
+
+
+def test_add_factor_matches_rounded_values() -> None:
+    d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.0, 2.0)}, seed=0)
+    a = add_doehlert_factor(_rounded(d, 2), "S", (10.0, 30.0), center_points=3)
+    assert len(a.reused_runs) == len(d)
+    assert len(a.new_runs) == 8
+
+
+def test_limits_must_be_ordered() -> None:
+    d = doehlert_design(HEX, seed=0)
+    with pytest.raises(ValueError, match="finite lo < hi"):
+        shift_doehlert(d, {"T": 400.0, "P": 3.0}, limits={"T": (420.0, 300.0)})
 
 
 def test_shift_rejects_limits_on_unknown_factors() -> None:

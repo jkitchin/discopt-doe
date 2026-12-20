@@ -4549,9 +4549,15 @@ def _doehlert_source(path: Path) -> tuple[Workbook, Any, list[dict[str, Any]]]:
     rows: list[dict[str, object]] = []
     for r in runs:
         try:
-            rows.append({n: float(r[n]) for n in names})
+            row = {n: float(r[n]) for n in names}
         except (TypeError, ValueError) as e:
-            raise DoEError(f"run {r.get('run_id')}: factor values must be numbers ({e})") from e
+            raise DoEError(
+                f"run {r.get('run_id')} of {path}: factor values must be numbers ({e})"
+            ) from e
+        bad = [n for n, v in row.items() if not math.isfinite(v)]
+        if bad:
+            raise DoEError(f"run {r.get('run_id')} of {path}: {bad} must be finite numbers")
+        rows.append(row)
     design = ClassicalDesign(
         kind="doehlert",
         factors=names,
@@ -4559,6 +4565,27 @@ def _doehlert_source(path: Path) -> tuple[Workbook, Any, list[dict[str, Any]]]:
         rows=rows,
     )
     return wb, design, runs
+
+
+def _response_value(run: Mapping[str, Any], name: str, path: Path | str) -> float | None:
+    """A run's response as a finite float, None when blank.
+
+    Anything else (text such as ``"n/a"``, or ``nan``) is refused, naming the
+    run and the workbook it is in, so the user knows which cell to fix.
+    """
+    raw = run.get(name)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = math.nan
+    if not math.isfinite(value):
+        raise DoEError(
+            f"run {run.get('run_id')} of {path}: response {name!r} is {raw!r}, not a finite "
+            "number. Fix or clear that cell and try again."
+        )
+    return value
 
 
 def _doehlert_center_points(wb: Workbook, requested: int | None) -> int:
@@ -4584,13 +4611,63 @@ def _write_doehlert_followup(
     responses, ``measured_at`` and bookkeeping columns; batch 2 holds the runs
     still to do. ``source`` itself is not modified.
     """
-    from discopt.doe.linear_design import basis_parameter_names
+
+    import os
 
     output = Path(output)
     if output.resolve() == Path(source.path).resolve():
         raise DoEError("write the new design to a new workbook (-o), not over its source")
     if output.exists() and not force:
         raise DoEError(f"{output} already exists. Pass --force to overwrite.")
+
+    design = update.design
+    response_names = source.response_names()
+    reused_rows = [r for r in design.rows if r["reused"]]
+    # Read every value to be copied before writing anything, so a bad cell in
+    # the source fails here, naming the source run, and leaves no file behind.
+    copied_values: list[dict[str, float]] = []
+    for r in reused_rows:
+        old = source_runs[int(r["source"])]
+        values = {n: _response_value(old, n, source.path) for n in response_names}
+        copied_values.append({n: v for n, v in values.items() if v is not None})
+
+    # Build the new workbook beside the target and move it into place only
+    # once it is complete: a failure part way leaves nothing to --force over.
+    tmp = output.with_name(f".{output.name}.{os.getpid()}.tmp.xlsx")
+    try:
+        out = _build_doehlert_followup(
+            source,
+            source_runs,
+            update,
+            reused_rows,
+            copied_values,
+            path=tmp,
+            seed=seed,
+            operation=operation,
+            details=details,
+        )
+        os.replace(tmp, output)
+    finally:
+        tmp.unlink(missing_ok=True)
+    out["workbook_path"] = str(output)
+    out["next_command"] = f"discopt doe status {output}"
+    return out
+
+
+def _build_doehlert_followup(
+    source: Workbook,
+    source_runs: list[dict[str, Any]],
+    update: Any,
+    reused_rows: list[dict[str, Any]],
+    copied_values: list[dict[str, float]],
+    *,
+    path: Path,
+    seed: int,
+    operation: str,
+    details: dict[str, Any],
+) -> dict[str, Any]:
+    """Write the follow-up workbook to ``path``; see :func:`_write_doehlert_followup`."""
+    from discopt.doe.linear_design import basis_parameter_names
 
     design = update.design
     names = list(design.factors)
@@ -4612,7 +4689,7 @@ def _write_doehlert_followup(
         **details,
     }
     wb = Workbook.create(
-        output,
+        path,
         template="doehlert",
         template_args=template_args,
         input_specs=[InputSpec(n, lo, hi) for n, (lo, hi) in zip(names, design.bounds)],
@@ -4624,7 +4701,6 @@ def _write_doehlert_followup(
         extra_columns=extra_columns,
     )
 
-    reused_rows = [r for r in design.rows if r["reused"]]
     new_rows = [r for r in design.rows if not r["reused"]]
     copied: list[dict[str, Any]] = []
     for r in reused_rows:
@@ -4642,9 +4718,8 @@ def _write_doehlert_followup(
     measured = {}
     stamps = {}
     pending_reused: list[int] = []
-    for rid, r in zip(reused_ids, reused_rows):
+    for rid, r, values in zip(reused_ids, reused_rows, copied_values):
         old = source_runs[int(r["source"])]
-        values = {n: old.get(n) for n in response_names if old.get(n) is not None}
         if values:
             measured[rid] = values
             if old.get("measured_at") is not None:
@@ -4684,6 +4759,12 @@ def _write_doehlert_followup(
             f"the new region goes beyond the old bounds of {outside}; check that "
             "those settings are reachable (pass --limit NAME:LO:HI to enforce one)."
         )
+    left_out_ids = [int(source_runs[i]["run_id"]) for i in update.left_out]
+    if left_out_ids and operation == "add-factor":
+        warnings.append(
+            f"run(s) {left_out_ids} of {source.path} are not on the Doehlert lattice "
+            "(added by `extend`?) and were not carried over."
+        )
     parameter_names = basis_parameter_names(basis, len(names))
     return {
         "workbook_path": str(wb.path),
@@ -4698,6 +4779,7 @@ def _write_doehlert_followup(
         ],
         "reused_run_ids": reused_ids,
         "reused_measured": len(measured),
+        "left_out_run_ids": left_out_ids,
         "new_run_ids": new_ids,
         "batch": batch,
         "designs": [{"run_id": rid, **pt} for rid, pt in zip(new_ids, new_points)],
@@ -4717,11 +4799,12 @@ def _best_run(
         raise DoEError(f"unknown response {resp!r}; responses are {names}")
     if direction not in ("max", "min"):
         raise DoEError(f"--to-best must be 'max' or 'min', got {direction!r}")
-    scored = [r for r in runs if r.get(resp) is not None]
+    scored = [(r, _response_value(r, resp, wb.path)) for r in runs]
+    scored = [(r, v) for r, v in scored if v is not None]
     if not scored:
         raise DoEError(f"no run has a measured {resp!r} yet; measure the design first")
     pick = max if direction == "max" else min
-    return pick(scored, key=lambda r: float(r[resp]))
+    return pick(scored, key=lambda rv: rv[1])[0]
 
 
 def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
@@ -4743,15 +4826,6 @@ def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
         resp = params.response or wb.response_names()[0]
         details["best_run_id"] = int(best["run_id"])
         details["best_value"] = float(best[resp])
-        if all(
-            math.isclose(center[n], (lo + hi) / 2.0, rel_tol=0, abs_tol=1e-9 * (hi - lo))
-            for n, (lo, hi) in zip(design.factors, design.bounds)
-        ):
-            raise DoEError(
-                f"the best run (#{best['run_id']}) is the centre: the optimum looks to be "
-                f"inside this region. Fit the quadratic (`discopt doe fit {wb.path}`) "
-                "and locate it with canonical analysis instead of moving."
-            )
     else:
         center = dict(params.center or {})
         unknown = sorted(set(center) - set(design.factors))
@@ -4770,8 +4844,22 @@ def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
             seed=seed,
         )
     except ValueError as e:
-        raise DoEError(str(e)) from e
-    details["new_center"] = center
+        msg = str(e)
+        if params.to_best is not None and "nothing to shift" in msg:
+            msg = (
+                f"the best run (#{details['best_run_id']}) is the centre: the optimum looks "
+                f"to be inside this region. Fit the quadratic (`discopt doe fit {wb.path}`) "
+                "and locate it with canonical analysis instead of moving."
+            )
+        elif params.to_best is not None and "lattice" in msg:
+            msg = (
+                f"the best run (#{details['best_run_id']}) is not on the Doehlert lattice "
+                "(added by `extend`?), so the design cannot be centred on it. Pass "
+                "--center with the nearest design point instead."
+            )
+        raise DoEError(msg) from e
+    # The centre actually used: the request snapped onto the lattice.
+    details["new_center"] = update.center
     details["offset"] = update.offset
     return _write_doehlert_followup(
         wb,
@@ -4838,6 +4926,9 @@ def _print_doehlert_followup(out: dict[str, Any]) -> None:
         f"  reused:        {n_reused} run(s) copied from the old workbook "
         f"({out['reused_measured']} already measured)"
     )
+    if out.get("left_out_run_ids") and out["operation"] == "shift":
+        left = out["left_out_run_ids"]
+        print(f"  left behind:   {len(left)} old run(s) outside the new design (run_ids {left})")
     if out["designs"]:
         new_ids = out["new_run_ids"]
         print(f"  new runs:      batch {out['batch']} (run_ids {min(new_ids)}-{max(new_ids)})")

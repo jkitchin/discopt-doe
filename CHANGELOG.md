@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ones. Both return a `DoehlertUpdate` with `new_runs`, `reused_runs` and the
   full `.design` (whose rows record which old run each reused point came from),
   take `limits=` to refuse new runs past a hard limit, and can be chained.
+  Previous runs are matched within 5% of each factor's level step, so values
+  rounded in a spreadsheet still count as done, and a requested centre snaps
+  onto the lattice. Every previous run that is a point of the new design is
+  carried, replicates included (`center_points` is a minimum); the rest are
+  listed in `left_out`.
 - **`discopt doe shift` and `discopt doe add-factor`** do the same for a
   campaign workbook. Each writes a new workbook: the shared runs are copied into
   batch 1 with their responses, `measured_at` and bookkeeping columns, and the
@@ -33,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--center NAME=VALUE ...` or `--to-best max|min [--response NAME]`; it refuses
   to move when the best run is already the centre, and suggests fitting the
   quadratic instead. Both take `--center-points`, `--limit NAME:LO:HI` and
-  `--seed`.
+  `--seed`. Every value to be copied is checked first, and the workbook is
+  written to a temporary file and moved into place, so a bad source cell names
+  its source run and leaves no file behind.
 - **The GUI and the browser app** offer both moves. The GUI shows a *Next
   Doehlert design* panel for an open Doehlert workbook and switches to the new
   workbook. The browser app shows the same block after analyzing a dropped

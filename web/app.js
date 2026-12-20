@@ -1337,22 +1337,34 @@ function doehlertNextBlock(out) {
       error.setAttribute("role", "alert");
       error.hidden = true;
 
-      const direction = document.createElement("select");
-      for (const [value, text] of [
-        ["max", `highest ${out.response}`],
-        ["min", `lowest ${out.response}`],
-      ]) {
-        const o = document.createElement("option");
-        o.value = value;
-        o.textContent = text;
-        direction.appendChild(o);
-      }
+      const select = (pairs) => {
+        const el = document.createElement("select");
+        for (const [value, text] of pairs) {
+          const o = document.createElement("option");
+          o.value = value;
+          o.textContent = text;
+          el.appendChild(o);
+        }
+        return el;
+      };
+      // A campaign with several responses ranks by the one chosen here.
+      const names = out.status?.response_names?.length
+        ? out.status.response_names
+        : [out.response];
+      const single = names.length === 1;
+      const direction = select([
+        ["max", single ? `highest ${names[0]}` : "highest"],
+        ["min", single ? `lowest ${names[0]}` : "lowest"],
+      ]);
+      const response = select(names.map((n) => [n, n]));
       const shiftBtn = document.createElement("button");
       shiftBtn.type = "button";
       shiftBtn.textContent = "Move the design";
       const shiftRow = document.createElement("div");
       shiftRow.className = "inline-form";
-      shiftRow.append(labelled("Centre on the run with the", direction), shiftBtn);
+      shiftRow.appendChild(labelled("Centre on the run with the", direction));
+      if (!single) shiftRow.appendChild(labelled("value of", response));
+      shiftRow.appendChild(shiftBtn);
 
       const fname = inputEl("text", "", "name");
       const flow = inputEl("number", "", "low");
@@ -1392,7 +1404,11 @@ function doehlertNextBlock(out) {
         }
       };
       shiftBtn.addEventListener("click", () =>
-        run({ operation: "shift", to_best: direction.value }),
+        run({
+          operation: "shift",
+          to_best: direction.value,
+          response: single ? names[0] : response.value,
+        }),
       );
       addBtn.addEventListener("click", () =>
         run({
@@ -1418,7 +1434,10 @@ function showDoehlertNext(el, next) {
         `${num(next.added_factor.high)}`;
   p.textContent =
     `${what}. ${next.reused_run_ids.length} runs carried over ` +
-    `(${next.reused_measured} already measured); ${next.new_run_ids.length} new runs to do.`;
+    `(${next.reused_measured} already measured); ${next.new_run_ids.length} new runs to do.` +
+    (next.operation === "shift" && next.left_out_run_ids?.length
+      ? ` Runs ${next.left_out_run_ids.join(", ")} lie outside the new design and stay behind.`
+      : "");
   el.appendChild(p);
   if (next.designs.length) {
     const names = Object.keys(next.designs[0]).filter((k) => k !== "run_id");

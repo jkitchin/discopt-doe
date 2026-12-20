@@ -57,7 +57,7 @@ from __future__ import annotations
 import itertools
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -670,7 +670,12 @@ def doehlert_design(
     """
     names, lbs, ubs = _validate_factors(factors)
     k = len(names)
-    if not 2 <= k <= 10:
+    if k < 2:
+        raise ValueError(
+            f"Doehlert designs support 2 to 10 factors, got {k}. One factor needs no "
+            "special design: three or more levels along its range fit a quadratic."
+        )
+    if k > 10:
         raise ValueError(
             f"Doehlert designs support 2 to 10 factors, got {k}. Beyond 10 the "
             "k**2 + k runs grow faster than the quadratic needs; use an optimal "
@@ -724,12 +729,22 @@ class DoehlertUpdate:
     offset : dict
         How far the centre moved, per factor, in natural units. All zeros for
         :func:`add_doehlert_factor`.
+    center : dict
+        The new design's centre, per factor, in natural units. For
+        :func:`shift_doehlert` this is ``new_center`` snapped onto the lattice.
+    left_out : list of int
+        Indices into the previous design's ``rows`` of the runs that are not a
+        point of the new design, so are not carried. Empty for
+        :func:`add_doehlert_factor` (unless a previous run was off the
+        lattice); for a shift, the runs the move leaves behind.
     """
 
     design: ClassicalDesign
     new_runs: list[dict[str, float]]
     reused_runs: list[dict[str, float]]
     offset: dict[str, float]
+    center: dict[str, float] = field(default_factory=dict)
+    left_out: list[int] = field(default_factory=list)
 
 
 def _doehlert_frame(design: ClassicalDesign) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -748,8 +763,27 @@ def _check_doehlert(design: ClassicalDesign, center_points: int, caller: str) ->
         raise ValueError(f"center_points must be >= 1, got {center_points}")
 
 
-def _lattice_key(point: np.ndarray) -> tuple[float, ...]:
-    return tuple(np.round(point, 8) + 0.0)
+# Runs match a lattice point, and a requested centre snaps onto one, when every
+# coordinate is within this fraction of that factor's lattice step. The step is
+# the smallest gap between two levels of the factor, so 5% can never confuse two
+# lattice points, yet it absorbs the rounding of a value typed or formatted in a
+# spreadsheet (1.67 for 1.6667) for any sensible range.
+_LATTICE_TOL = 0.05
+
+
+def _doehlert_tolerance(k: int) -> np.ndarray:
+    """Per-factor matching tolerance in coded units for a ``k``-factor lattice.
+
+    Every coded coordinate of factor ``j`` on the lattice is an integer
+    multiple of the smallest non-zero ``|v_i[j]|`` over the simplex vertices,
+    so that is the factor's level step.
+    """
+    verts = np.abs(_doehlert_simplex(k))
+    steps = np.array(
+        [np.min(col[col > 1e-12]) for col in verts.T],
+        dtype=np.float64,
+    )
+    return _LATTICE_TOL * steps
 
 
 def _assemble_update(
@@ -763,6 +797,7 @@ def _assemble_update(
     offset: np.ndarray,
     lbs: np.ndarray,
     ubs: np.ndarray,
+    tol: np.ndarray,
     *,
     limits: Mapping[str, tuple[float, float]] | None,
     seed: int | None,
@@ -770,17 +805,45 @@ def _assemble_update(
     """Match the new coded points against the previous runs and build the result.
 
     ``coded`` and ``previous`` are in the same coded frame (the new design's
-    frame before the shift). Each previous run is reused at most once, so
-    replicated centre runs are matched one for one.
+    frame before the shift). A previous run matches a point when every
+    coordinate is within ``tol``. Each previous run is used once. Previous
+    runs left over that still match a point of the new design (replicates,
+    usually of the centre) are carried too, as extra rows: a measured run is
+    never dropped while it is part of the new design.
     """
     k = len(names)
-    available: dict[tuple[float, ...], list[int]] = {}
-    for idx, point in enumerate(previous):
-        available.setdefault(_lattice_key(point), []).append(idx)
+    if limits:
+        unknown = sorted(set(limits) - set(names))
+        if unknown:
+            raise ValueError(f"limits name unknown factor(s) {unknown}")
+        for name, pair in limits.items():
+            lo, hi = (float(pair[0]), float(pair[1]))
+            if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+                raise ValueError(f"limits for {name!r}: need finite lo < hi, got ({lo}, {hi})")
+
+    def matches(a: np.ndarray, b: np.ndarray) -> bool:
+        return bool(np.all(np.abs(a - b) <= tol))
+
+    unused = list(range(len(previous)))
     sources: list[int | None] = []
     for point in coded:
-        pool = available.get(_lattice_key(point))
-        sources.append(pool.pop(0) if pool else None)
+        hit = next((idx for idx in unused if matches(previous[idx], point)), None)
+        if hit is not None:
+            unused.remove(hit)
+        sources.append(hit)
+
+    extra_points: list[np.ndarray] = []
+    extra_center: list[bool] = []
+    for idx in list(unused):
+        twin = next((i for i, point in enumerate(coded) if matches(previous[idx], point)), None)
+        if twin is not None:
+            extra_points.append(coded[twin])
+            extra_center.append(bool(is_center[twin]))
+            sources.append(idx)
+            unused.remove(idx)
+    if extra_points:
+        coded = np.vstack([coded, np.array(extra_points)])
+        is_center = [*is_center, *extra_center]
 
     values = mid + coded / extent * half
     # From the bounds, not mid +- half, so an unshifted factor keeps its
@@ -791,9 +854,6 @@ def _assemble_update(
     values = np.where(np.abs(values - new_ubs) <= _BOUND_TOL, new_ubs, values)
 
     if limits:
-        unknown = sorted(set(limits) - set(names))
-        if unknown:
-            raise ValueError(f"limits name unknown factor(s) {unknown}")
         bad = []
         for j, name in enumerate(names):
             if name not in limits:
@@ -833,6 +893,8 @@ def _assemble_update(
         new_runs=[f for f, r in zip(factor_only, rows) if not r["reused"]],
         reused_runs=[f for f, r in zip(factor_only, rows) if r["reused"]],
         offset={n: float(offset[j]) for j, n in enumerate(names)},
+        center={n: float(mid[j] + offset[j]) for j, n in enumerate(names)},
+        left_out=sorted(unused),
     )
 
 
@@ -858,6 +920,11 @@ def shift_doehlert(
     some new runs fall outside the old bounds. That is the point of the move,
     but pass ``limits`` if a factor cannot go past some value.
 
+    Previous runs are matched to the new design's points within 5% of each
+    factor's level step, so values rounded in a spreadsheet (1.67 for 1.6667)
+    still count as done. Every previous run that is a point of the new design
+    is carried, replicates included; the rest are listed in ``left_out``.
+
     Parameters
     ----------
     design : ClassicalDesign
@@ -871,8 +938,9 @@ def shift_doehlert(
         of the design is. A point two or more steps away is allowed, but then
         few or no runs are shared.
     center_points : int, default 3
-        Centre replicates in the new design. Centre runs already done count
-        towards them.
+        Centre replicates in the new design, at least. Centre runs already done
+        count towards them, and all of them are carried even when there are
+        more than this: a measured replicate is never dropped.
     limits : mapping name -> (lo, hi), optional
         Hard limits per factor. A ``ValueError`` names every new run that
         falls outside them. Factors not listed are unlimited.
@@ -898,19 +966,29 @@ def shift_doehlert(
         raise ValueError(f"new_center is missing factor(s) {missing}")
 
     mid, half, extent = _doehlert_frame(design)
-    target = np.array([float(new_center[n]) for n in names], dtype=np.float64)  # type: ignore[arg-type]
+    try:
+        target = np.array([float(new_center[n]) for n in names], dtype=np.float64)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"new_center values must be numbers ({e})") from e
+    bad = [n for n, v in zip(names, target) if not math.isfinite(v)]
+    if bad:
+        raise ValueError(f"new_center must be finite; got {dict(zip(names, target.tolist()))}")
     shift = (target - mid) / half * extent  # coded, in the old frame
 
     # The lattice is spanned by the simplex vertices v_1..v_k (v_0 is the
-    # origin, and every shell point is a difference of two vertices).
+    # origin, and every shell point is a difference of two vertices). Snap to
+    # the nearest lattice point when the request is within a small fraction of
+    # a level step of it: values rounded in a spreadsheet still count.
+    tol = _doehlert_tolerance(k)
     basis = _doehlert_simplex(k)[1:]
     coef = np.linalg.solve(basis.T, shift)
-    if np.max(np.abs(coef - np.round(coef))) > 1e-6:
+    snapped = np.round(coef) @ basis
+    if np.any(np.abs(snapped - shift) > tol):
         raise ValueError(
             "new_center is not a point of the design's lattice; pick one of the "
             "design's runs (usually the best one)"
         )
-    shift = np.round(coef) @ basis
+    shift = snapped
     if np.allclose(shift, 0.0, atol=1e-9):
         raise ValueError("new_center is the current centre; there is nothing to shift")
 
@@ -929,6 +1007,7 @@ def shift_doehlert(
         shift / extent * half,
         np.array([lo for lo, _ in design.bounds], dtype=np.float64),
         np.array([hi for _, hi in design.bounds], dtype=np.float64),
+        tol,
         limits=limits,
         seed=seed,
     )
@@ -954,7 +1033,8 @@ def add_doehlert_factor(
     The old runs must have been made with the new factor held at the midpoint
     of ``bounds``. The new factor becomes the last one and gets 3 levels; the
     factor that was last goes from 3 levels to 7. The old factors keep their
-    step sizes.
+    step sizes. Previous runs are matched as in :func:`shift_doehlert`, so
+    every replicate is carried.
 
     Parameters
     ----------
@@ -968,8 +1048,9 @@ def add_doehlert_factor(
         The new factor's range. Its midpoint must be the value the old runs
         were made at.
     center_points : int, default 3
-        Centre replicates in the new design. Centre runs already done count
-        towards them.
+        Centre replicates in the new design, at least. Centre runs already done
+        count towards them, and all of them are carried even when there are
+        more than this: a measured replicate is never dropped.
     limits : mapping name -> (lo, hi), optional
         Hard limits per factor, checked on the new runs only.
     seed : int, optional
@@ -1021,6 +1102,7 @@ def add_doehlert_factor(
         np.zeros(k + 1),
         np.array([lo for lo, _ in design.bounds] + [new_lb[0]], dtype=np.float64),
         np.array([hi for _, hi in design.bounds] + [new_ub[0]], dtype=np.float64),
+        _doehlert_tolerance(k + 1),
         limits=limits,
         seed=seed,
     )
