@@ -46,6 +46,9 @@ Changelog = "https://github.com/jkitchin/discopt-doe/blob/main/CHANGELOG.md"
 # element API (string width literals, ~1.49); older versions crash at startup.
 gui = ["streamlit>=1.49", "pandas>=2.0", "matplotlib>=3.5", "scikit-learn>=1.0"]
 ml = ["scikit-learn>=1.0"]                 # surrogate.py sklearn estimators
+# Adaptive, error-controlled ODE solvers for ode_experiment(method="diffrax").
+# 0.7 moved jump_ts onto ClipStepSizeController.
+diffrax = ["diffrax>=0.7"]
 
 [project.scripts]
 discopt-doe-install-skill = "discopt.doe.install:main"

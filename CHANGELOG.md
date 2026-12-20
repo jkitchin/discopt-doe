@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Adaptive ODE integration through diffrax** (prototype):
+  `ode_experiment(..., method="diffrax")`, new optional extra
+  `pip install 'discopt-doe[diffrax]'`. It uses an error-controlled adaptive
+  solver (`solver="kvaerno5"` by default, an L-stable implicit method for stiff
+  systems, or `"tsit5"`, `"dopri5"`, `"dopri8"`, `"kvaerno3"`, `"kvaerno4"`),
+  with options `rtol`, `atol` and `max_steps`. Exact sensitivities come from
+  differentiating through the solver (`DirectAdjoint`, so forward and reverse
+  mode both work). All sampling times come from one solve that steps exactly
+  onto each of them, so designed sampling times stay differentiable.
+  `breakpoints` become the controller's `jump_ts`. A failed solve returns NaN
+  responses *and* NaN sensitivities, never a silently zero FIM.
+  `check_accuracy` compares against tolerances 100x tighter. On Robertson
+  kinetics, where RK4 and the trapezoid rule give NaN even at 400 steps, the
+  sensitivities match a Radau plus central-difference reference to about 1e-9.
 - **Generalized subset designs** (Surowiec et al. 2017). The new
   `generalized_subset_design(levels, reduction, subset=...)` fractions any
   mixed-level factorial by an integer `reduction`, keeping every level of every
