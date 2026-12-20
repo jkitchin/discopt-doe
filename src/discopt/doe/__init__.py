@@ -287,6 +287,12 @@ _SUBMODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "full_factorial_design",
         "plackett_burman_design",
     ),
+    "supersaturated": (
+        "SupersaturatedMetrics",
+        "supersaturated_design",
+        "supersaturated_matrix",
+        "supersaturated_metrics",
+    ),
     "spacefilling": (
         "quasi_random_design",
         "space_filling_metrics",
@@ -426,6 +432,10 @@ __all__ = [
     "fold_over",
     "full_factorial_design",
     "plackett_burman_design",
+    "SupersaturatedMetrics",
+    "supersaturated_design",
+    "supersaturated_matrix",
+    "supersaturated_metrics",
     "quasi_random_design",
     "space_filling_metrics",
     "HalfNormalScores",

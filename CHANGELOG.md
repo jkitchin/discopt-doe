@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Supersaturated screening designs** (`discopt.doe.supersaturated`).
+  `supersaturated_design(factors, n_runs)` builds a balanced two-level design with
+  fewer runs than factors that minimizes E(s²) (Booth & Cox 1962). It starts from
+  Lin's (1993) half-fraction of a cyclic Plackett-Burman matrix where that fits, then
+  runs a balanced coordinate exchange with random restarts. Designs with fully
+  aliased columns are rejected. `supersaturated_metrics` reports E(s²),
+  `max |s_ij|` and the efficiency against the Nguyen / Tang & Wu lower bound.
+
 ## [0.8.0] - 2026-12-19
 
 ### Added
