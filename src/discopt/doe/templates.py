@@ -666,6 +666,7 @@ TEMPLATE_NAMES = (
     "uniform",
     "central-composite",
     "box-behnken",
+    "doehlert",
     "symbolic",
     "optimize",
 )
@@ -703,6 +704,7 @@ CLASSICAL_TEMPLATES = frozenset(
         "uniform",
         "central-composite",
         "box-behnken",
+        "doehlert",
         "definitive-screening",
     }
 )

@@ -231,6 +231,41 @@ await scenario(
 );
 
 await scenario(
+  "a Doehlert campaign offers the next design: move it, or add a factor",
+  { inspect_workbook: inspected([1, 2, 3, 4], "doehlert"), run_fit: () => FIT },
+  {
+    contains: [
+      "Next Doehlert design",
+      "Move the design",
+      "Add the factor",
+      "highest y",
+      "midpoint of low and high",
+    ],
+    absent: ["ANOVA over factor levels"],
+    download: true,
+  },
+);
+
+await scenario(
+  "with several responses the Doehlert block asks which one to rank by",
+  {
+    inspect_workbook: () => {
+      const out = inspected([1, 2, 3, 4], "doehlert")();
+      out.status.response_names = ["y", "purity"];
+      return out;
+    },
+    run_fit: () => FIT,
+  },
+  { contains: ["Next Doehlert design", "value of", "purity"], absent: ["highest y"] },
+);
+
+await scenario(
+  "other designs get no Doehlert follow-up",
+  { inspect_workbook: inspected([1, 2, 3, 4]), run_fit: () => FIT },
+  { absent: ["Next Doehlert design"], download: true },
+);
+
+await scenario(
   "a level-based design gets the factor ANOVA, since that is its analysis",
   {
     inspect_workbook: inspected([1, 2, 3, 4], "latin-square"),

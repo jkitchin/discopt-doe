@@ -84,6 +84,7 @@ def test_templates_lists_all():
         "uniform",
         "central-composite",
         "box-behnken",
+        "doehlert",
         "symbolic",
         "optimize",
     ]

@@ -22,7 +22,7 @@ the CLI takes as `discopt doe new --template NAME`.
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
 | Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | Python: `taguchi_design`, `taguchi_analysis` |
-| Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken | `central-composite`, `box-behnken` |
+| Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken, Doehlert | `central-composite`, `box-behnken`, `doehlert` |
 | Nothing yet — I want coverage before I commit to a model | Latin hypercube | `latin-hypercube` |
 | …and probably only a few of the factors will matter | MaxPro | `maxpro` |
 | …and each factor can only be set to a few values | Uniform design | `uniform` |
@@ -223,6 +223,58 @@ edge midpoint, so no single run combines the extreme level of *every* factor
 {cite:p}`BoxBehnken1960`. Choose it when the corners are dangerous, infeasible,
 or simply outside what the equipment will do. It needs 3–5 factors (a central
 composite handles 2–6).
+
+**`doehlert`** spreads its runs evenly over a sphere: every run is the same
+distance from its nearest neighbours {cite:p}`Doehlert1970`. With two factors it
+is a hexagon around the centre. It needs `k² + k` runs plus centre points, which
+for 2–4 factors is as few as a central composite or Box-Behnken design, or
+fewer. Two properties set it apart:
+
+- **The factors get different numbers of levels.** The first factor gets 5, the
+  last gets 3, and any factor between them gets 7 {cite:p}`DoehlertKlee1972`. List the factor that is
+  hardest or costliest to change last.
+- **The design is a regular lattice.** A follow-up design can reuse runs you
+  have already done, in two ways (below).
+
+What you give up is orthogonality. Beyond two factors the design is not
+rotatable either. Each factor is scaled to its own bounds, so every run stays
+inside the ranges you typed.
+
+**Moving the design.** When the best run is on the edge of the region, the
+optimum is probably outside it {cite:p}`Ferreira2004`. Move the centre onto that run and the new
+design shares `2k` runs with the old one: the old centre, the new centre, and
+the runs next to both. With two factors only 3 runs are new; with three
+factors, 7. The step sizes stay the same, so the new region is the old one
+translated, and some new runs fall outside the bounds you first typed. Give a
+hard limit for any factor that cannot go further. If the best run is the
+centre, the optimum is inside the region: fit the quadratic and locate it with
+canonical analysis instead.
+
+**Adding a factor.** A `k`-factor Doehlert design is the slice of the
+`(k + 1)`-factor design where the new factor sits at its centre
+{cite:p}`Ferreira2004`. So a factor you
+held fixed can be brought in later, and every run already made is reused: only
+`2(k + 1)` runs are new (6 going from two factors to three). The old runs count
+as made at the midpoint of the range you give the new factor, so centre that
+range on the value it was held at. The new factor gets 3 levels.
+
+Both write a **new** campaign workbook. The shared runs are copied into batch 1
+with their measurements, every replicate included; the new runs are batch 2. The
+source workbook is not changed. Runs are matched to the new design within 5% of
+a level step, so values rounded in a spreadsheet (1.67 for 1.6667) still count as
+done; old runs outside the new design are listed, not silently dropped.
+
+```bash
+discopt doe shift dhl.xlsx -o dhl2.xlsx --to-best max          # or --center T=400 --center P=3
+discopt doe shift dhl.xlsx -o dhl2.xlsx --to-best max --limit T:300:430
+discopt doe add-factor dhl.xlsx -o dhl3.xlsx --input S:10:30     # old runs were at S = 20
+```
+
+The browser app offers both under **Next Doehlert design** once a Doehlert
+workbook is analyzed, and so does the GUI (`discopt doe gui`). In Python,
+`shift_doehlert(design, new_center)` and `add_doehlert_factor(design, name,
+bounds)` return a `DoehlertUpdate` with `new_runs`, `reused_runs` and the full
+`.design`, which can be moved or enlarged again.
 
 After the fit, `canonical_analysis` locates the stationary point and says
 whether it is a maximum, minimum, saddle or ridge. `stationary_point_ci` puts a

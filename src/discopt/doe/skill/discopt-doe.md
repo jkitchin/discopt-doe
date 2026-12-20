@@ -32,6 +32,8 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   discopt doe fit c.xlsx                       # estimate params from completed runs
   discopt doe extend c.xlsx --n 4              # append optimal runs (cumulative FIM; classical designs via their basis)
   discopt doe foldover c.xlsx                  # mirror a 2-level screening design to de-alias it
+  discopt doe shift c.xlsx -o d.xlsx --to-best max         # move a Doehlert design onto its best run
+  discopt doe add-factor c.xlsx -o d.xlsx --input S:10:30  # add a factor to a Doehlert design
   discopt doe anova c.xlsx                     # ANOVA for Latin-family designs
   discopt doe screen c.xlsx                    # Lasso factor selection (supersaturated designs)
   discopt doe optimize c.xlsx --batch-size 4  # one active-learning round (surrogate + acquisition)
