@@ -138,15 +138,26 @@ LINEAR_TEMPLATES = frozenset(
         # records the basis it is meant to be analysed with in
         # ``template_args["basis"]``.
         "latin-hypercube",
+        "maxpro",
+        "uniform",
         "central-composite",
         "box-behnken",
+        "doehlert",
         "definitive-screening",
     }
 )
 
 # Templates whose fitted model comes from template_args["basis"].
 CLASSICAL_TEMPLATES = frozenset(
-    {"latin-hypercube", "central-composite", "box-behnken", "definitive-screening"}
+    {
+        "latin-hypercube",
+        "maxpro",
+        "uniform",
+        "central-composite",
+        "box-behnken",
+        "doehlert",
+        "definitive-screening",
+    }
 )
 
 # Bases a classical design can be analysed with.

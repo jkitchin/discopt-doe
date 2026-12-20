@@ -24,14 +24,18 @@ import streamlit as st
 
 from discopt.doe.cli import (
     DoEError,
+    DoehlertAddFactorParams,
+    DoehlertShiftParams,
     ExtendParams,
     NewParams,
     OptimizeParams,
     _design_row,
+    do_add_factor,
     do_extend,
     do_fit,
     do_new,
     do_optimize,
+    do_shift,
     do_status,
 )
 from discopt.doe.templates import COMBINATORIAL_TEMPLATES
@@ -116,7 +120,15 @@ def _runs_df(path: str) -> pd.DataFrame:
 _RESERVED_COLUMN_NAMES = frozenset({"run_id", "batch", "measured_at"})
 # Templates whose `extend` augments a regression basis greedily (no strategy).
 _CLASSICAL_FOR_EXTEND = frozenset(
-    {"latin-hypercube", "central-composite", "box-behnken", "definitive-screening"}
+    {
+        "latin-hypercube",
+        "maxpro",
+        "uniform",
+        "central-composite",
+        "box-behnken",
+        "doehlert",
+        "definitive-screening",
+    }
 )
 
 
@@ -1508,6 +1520,8 @@ def _main_pane() -> None:
         _fit_panel(path, status)
         _target_panel(status)
         _extend_panel(path, status)
+        if template == "doehlert":
+            _doehlert_panel(path, status)
     _history_panel(path)
     _download_panel(path)
 
@@ -2555,6 +2569,148 @@ def _extend_panel(path: str, status: dict[str, Any]) -> None:
             st.error(str(e))
             return
         st.rerun()
+
+
+def _parse_limits(text: str) -> dict[str, tuple[float, float]] | None:
+    """``"T:300:420, P:0:6"`` -> ``{"T": (300, 420), "P": (0, 6)}``."""
+    limits: dict[str, tuple[float, float]] = {}
+    for part in [p.strip() for p in text.replace(";", ",").split(",") if p.strip()]:
+        bits = part.split(":")
+        if len(bits) != 3:
+            raise DoEError(f"limit {part!r}: write NAME:LOW:HIGH")
+        try:
+            lo, hi = float(bits[1]), float(bits[2])
+        except ValueError as e:
+            raise DoEError(f"limit {part!r}: LOW and HIGH must be numbers") from e
+        if not hi > lo:
+            raise DoEError(f"limit {part!r}: HIGH must exceed LOW")
+        limits[bits[0].strip()] = (lo, hi)
+    return limits or None
+
+
+def _doehlert_panel(path: str, status: dict[str, Any]) -> None:
+    """Move a Doehlert design, or add a factor to it, as a new workbook."""
+    st.markdown("### Next Doehlert design")
+    st.caption(
+        "Writes a **new** workbook. The runs the two designs share are copied over with "
+        "their measurements, so only the new runs are left to do. This workbook is not changed."
+    )
+    wb = Workbook.open(path)
+    runs = wb.all_runs()
+    factors = [sp.name for sp in wb.input_specs()]
+    responses = wb.response_names()
+    mode = st.radio(
+        "What to do",
+        ["Move the centre", "Add a factor"],
+        horizontal=True,
+        key="doehlert_mode",
+    )
+
+    shift_kwargs: dict[str, Any] = {}
+    add_factor: tuple[str, float, float] | None = None
+    if mode == "Move the centre":
+        how = st.radio(
+            "New centre",
+            ["Best run (highest response)", "Best run (lowest response)", "A run I choose"],
+            key="doehlert_how",
+        )
+        if how.startswith("Best run"):
+            response = (
+                st.selectbox("Response to rank by", responses, key="doehlert_resp")
+                if len(responses) > 1
+                else responses[0]
+            )
+            shift_kwargs = {
+                "to_best": "max" if "highest" in how else "min",
+                "response": response,
+            }
+        else:
+            labels = {
+                f"run {r['run_id']}: " + ", ".join(f"{n}={float(r[n]):g}" for n in factors): r
+                for r in runs
+            }
+            if not labels:
+                st.info("This workbook has no runs to move to.")
+                return
+            choice = st.selectbox("Run", list(labels), key="doehlert_run")
+            shift_kwargs = {"center": {n: float(labels[choice][n]) for n in factors}}
+    else:
+        c1, c2, c3 = st.columns(3)
+        name = c1.text_input("New factor", value="", key="doehlert_new_name")
+        low = c2.number_input("Low", value=0.0, format="%g", key="doehlert_new_low")
+        high = c3.number_input("High", value=1.0, format="%g", key="doehlert_new_high")
+        st.caption(
+            "The runs already made count as made at the midpoint of Low and High, so "
+            "centre the range on the value the new factor was held at."
+        )
+        add_factor = (name.strip(), float(low), float(high))
+
+    c1, c2 = st.columns(2)
+    default_cp = int((status.get("template_args") or {}).get("center_points") or 3)
+    center_points = c1.number_input("Centre runs", min_value=1, value=default_cp, key="doehlert_cp")
+    limits_text = c2.text_input(
+        "Hard limits (optional)",
+        value="",
+        key="doehlert_limits",
+        help="NAME:LOW:HIGH, comma-separated. New runs outside a limit are refused.",
+    )
+    stem = Path(path).stem
+    suffix = "shifted" if add_factor is None else f"plus-{add_factor[0] or 'factor'}"
+    out_path = st.text_input(
+        "New workbook",
+        value=str(Path(path).with_name(f"{stem}-{suffix}.xlsx")),
+        key=f"doehlert_out_{suffix}",
+    )
+    overwrite = st.checkbox("Overwrite if it exists", value=False, key="doehlert_force")
+
+    label = "Move the design" if add_factor is None else "Add the factor"
+    if not st.button(label, type="primary", key="doehlert_btn"):
+        return
+    try:
+        limits = _parse_limits(limits_text)
+        if add_factor is None:
+            out = do_shift(
+                DoehlertShiftParams(
+                    workbook=Path(path),
+                    output=Path(out_path),
+                    center_points=int(center_points),
+                    limits=limits,
+                    force=overwrite,
+                    **shift_kwargs,
+                )
+            )
+        else:
+            if not add_factor[0]:
+                raise DoEError("name the new factor")
+            if not add_factor[2] > add_factor[1]:
+                raise DoEError("High must exceed Low")
+            out = do_add_factor(
+                DoehlertAddFactorParams(
+                    workbook=Path(path),
+                    output=Path(out_path),
+                    factor=add_factor,
+                    center_points=int(center_points),
+                    limits=limits,
+                    force=overwrite,
+                )
+            )
+    except (DoEError, ValueError, OSError) as e:
+        st.error(str(e))
+        return
+    for w in out.get("warnings", []):
+        _flash(w, "warning")
+    _flash(
+        f"Wrote {out['workbook_path']}: {len(out['reused_run_ids'])} run(s) carried over "
+        f"({out['reused_measured']} measured), {len(out['new_run_ids'])} new run(s) to do. "
+        + (
+            f"Old run(s) {out['left_out_run_ids']} lie outside the new design and stay behind. "
+            if out["operation"] == "shift" and out.get("left_out_run_ids")
+            else ""
+        )
+        + "It is now the open workbook."
+    )
+    _set_workbook(out["workbook_path"])
+    st.rerun()
 
 
 def _history_panel(path: str) -> None:

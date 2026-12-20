@@ -21,8 +21,10 @@ the CLI takes as `discopt doe new --template NAME`.
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
 | Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | `taguchi` |
-| Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken | `central-composite`, `box-behnken` |
+| Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken, Doehlert | `central-composite`, `box-behnken`, `doehlert` |
 | Nothing yet — I want coverage before I commit to a model | Latin hypercube | `latin-hypercube` |
+| …and probably only a few of the factors will matter | MaxPro | `maxpro` |
+| …and each factor can only be set to a few values | Uniform design | `uniform` |
 | How precisely can I pin down *this* model's coefficients? | Model-based optimal | `linear`, `polynomial-1d`, `response-surface-2d`, `response-surface-3d` |
 | Same, but my factors are proportions of a blend | Scheffé mixture | `scheffe-linear`, `scheffe-quadratic`, `scheffe-special-cubic` |
 | Same, but my model is not in that list | Symbolic | `symbolic` |
@@ -213,6 +215,58 @@ edge midpoint, so no single run combines the extreme level of *every* factor
 or simply outside what the equipment will do. It needs 3–5 factors (a central
 composite handles 2–6).
 
+**`doehlert`** spreads its runs evenly over a sphere: every run is the same
+distance from its nearest neighbours {cite:p}`Doehlert1970`. With two factors it
+is a hexagon around the centre. It needs `k² + k` runs plus centre points, which
+for 2–4 factors is as few as a central composite or Box-Behnken design, or
+fewer. Two properties set it apart:
+
+- **The factors get different numbers of levels.** The first factor gets 5, the
+  last gets 3, and any factor between them gets 7 {cite:p}`DoehlertKlee1972`. List the factor that is
+  hardest or costliest to change last.
+- **The design is a regular lattice.** A follow-up design can reuse runs you
+  have already done, in two ways (below).
+
+What you give up is orthogonality. Beyond two factors the design is not
+rotatable either. Each factor is scaled to its own bounds, so every run stays
+inside the ranges you typed.
+
+**Moving the design.** When the best run is on the edge of the region, the
+optimum is probably outside it {cite:p}`Ferreira2004`. Move the centre onto that run and the new
+design shares `2k` runs with the old one: the old centre, the new centre, and
+the runs next to both. With two factors only 3 runs are new; with three
+factors, 7. The step sizes stay the same, so the new region is the old one
+translated, and some new runs fall outside the bounds you first typed. Give a
+hard limit for any factor that cannot go further. If the best run is the
+centre, the optimum is inside the region: fit the quadratic and locate it with
+canonical analysis instead.
+
+**Adding a factor.** A `k`-factor Doehlert design is the slice of the
+`(k + 1)`-factor design where the new factor sits at its centre
+{cite:p}`Ferreira2004`. So a factor you
+held fixed can be brought in later, and every run already made is reused: only
+`2(k + 1)` runs are new (6 going from two factors to three). The old runs count
+as made at the midpoint of the range you give the new factor, so centre that
+range on the value it was held at. The new factor gets 3 levels.
+
+Both write a **new** campaign workbook. The shared runs are copied into batch 1
+with their measurements, every replicate included; the new runs are batch 2. The
+source workbook is not changed. Runs are matched to the new design within 5% of
+a level step, so values rounded in a spreadsheet (1.67 for 1.6667) still count as
+done; old runs outside the new design are listed, not silently dropped.
+
+```bash
+discopt doe shift dhl.xlsx -o dhl2.xlsx --to-best max          # or --center T=400 --center P=3
+discopt doe shift dhl.xlsx -o dhl2.xlsx --to-best max --limit T:300:430
+discopt doe add-factor dhl.xlsx -o dhl3.xlsx --input S:10:30     # old runs were at S = 20
+```
+
+The browser app offers both under **Next Doehlert design** once a Doehlert
+workbook is analyzed, and so does the GUI (`discopt doe gui`). In Python,
+`shift_doehlert(design, new_center)` and `add_doehlert_factor(design, name,
+bounds)` return a `DoehlertUpdate` with `new_runs`, `reused_runs` and the full
+`.design`, which can be moved or enlarged again.
+
 After the fit, `canonical_analysis` locates the stationary point and says
 whether it is a maximum, minimum, saddle or ridge. `stationary_point_ci` puts a
 confidence interval on its location {cite:p}`delcastillo2001`. A flat optimum
@@ -241,9 +295,41 @@ sample.
 The **space-filling criterion** chooses among the many Latin hypercubes of the
 same size. `discrepancy` (the default) makes the points uniform. `maximin`
 pushes the closest pair of points as far apart as possible, which suits fitting
-a Gaussian-process surrogate {cite:p}`morris1995`. `space_filling_metrics` scores
-any design on both criteria, and `quasi_random_design` gives Sobol and Halton
-sequences for comparison.
+a Gaussian-process surrogate {cite:p}`morris1995`. `maxpro` keeps the points
+apart in every projection onto a subset of the factors (next paragraph).
+`space_filling_metrics` scores any design on all of these criteria, and
+`quasi_random_design` gives Sobol and Halton sequences for comparison; a Sobol
+sequence is the one to use if you will add runs later, because it can be
+extended without losing its balance.
+
+**`maxpro`.** A maximin design spreads runs out in the full space, but two runs
+can be far apart there and still share nearly the same value of one factor. If
+only a few factors turn out to matter, which is common, the design that counts
+is the projection onto those factors, and a maximin design can have
+near-duplicate runs in it. The maximum projection criterion
+{cite:p}`joseph2015` penalizes any pair of runs that nearly agree in *any*
+factor, so a MaxPro design stays space-filling in every subset of the factors.
+By default the design is polished continuously and runs may leave the Latin
+strata; **Keep it a Latin hypercube** (`--latin`) keeps one run per stratum.
+The polish costs $O(n^2 k)$ per iteration, so above 200 runs it is skipped
+unless you ask for it (`polish_iter=`, `--polish-iter`).
+Choose it over `latin-hypercube` when you expect effect sparsity, for example
+before a Gaussian-process surrogate with a length scale per factor. See
+{doc}`notebooks/maxpro-designs`.
+
+**`uniform`.** A uniform design {cite:p}`fang2000` puts each factor on
+**Levels per factor** equally spaced values, each used equally often, and
+chooses how to combine them so that the runs cover the box as evenly as
+possible, measured by a **discrepancy**: `centered` or `wrap-around`
+{cite:p}`hickernell1998`, or `mixture` {cite:p}`zhou2013`, the current
+recommendation. Use
+it when a factor can only be set to a few values (oven set points, fixed dosing
+steps) and you still want even coverage rather than a factorial grid, or when
+you want a design that does not bet on a model form. The level count must divide
+the run count; leaving it blank gives one level per run. A quadratic fit model
+needs at least 3 levels (with 2, $x^2$ is a combination of $x$ and the
+intercept), and the app refuses a design whose runs cannot estimate the fit
+model. See {doc}`notebooks/uniform-designs`.
 
 ## Estimate a known model precisely — optimal design
 
@@ -387,8 +473,9 @@ templates, because there the factor box is mostly blends that cannot be made.
   count.
 - **Response surface**: set by the template ($2^k + 2k +$ centres for a central
   composite).
-- **Latin hypercube**: your call. A common starting point for surrogate work is
-  10 runs per factor.
+- **Latin hypercube, MaxPro, uniform**: your call. A common starting point for
+  surrogate work is 10 runs per factor. A uniform design's run count must be a
+  multiple of its level count.
 - **Optimal designs**: at least the coefficient count from the tables above, and
   more if you want to test lack of fit rather than only estimate coefficients.
 

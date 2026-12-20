@@ -146,7 +146,20 @@ const CASES = [
     { factors: bounds(["a", 0, 1], ["b", 0, 1]), center_points: 4, alpha: "rotatable" },
     12,
   ],
+  [
+    "doehlert",
+    { factors: bounds(["T", 300, 400], ["P", 1, 5]), center_points: 3, basis: "quadratic" },
+    9,
+  ],
   ["latin-hypercube", { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 12, basis: "linear" }, 12],
+  ["latin-hypercube", { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 9, optimize: "maxpro" }, 9],
+  ["maxpro", { factors: bounds(["x", 0, 10], ["z", 0, 10], ["w", 1, 2]), n: 10 }, 10],
+  ["maxpro", { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 8, latin: true }, 8],
+  [
+    "uniform",
+    { factors: bounds(["x", 0, 10], ["z", 0, 10]), n: 12, n_levels: 4, discrepancy: "mixture" },
+    12,
+  ],
   [
     "response-surface-2d",
     { factors: bounds(["a", 0, 1], ["b", 0, 1]), n: 8, criterion: "determinant" },
@@ -602,6 +615,71 @@ check("failures come back as JSON, not as thrown exceptions", () => {
   py.destroy();
   if (out.ok) throw new Error("a 2-factor Box-Behnken should have been rejected");
   if (!/3 to 5 factors/.test(out.error)) throw new Error(`unexpected message: ${out.error}`);
+});
+
+say("\n── Doehlert: move the design, add a factor ──");
+check("a Doehlert campaign moves onto its best run and carries the shared runs over", () => {
+  call(
+    "create_design",
+    JSON.stringify({
+      template: "doehlert",
+      factors: bounds(["T", 300, 400], ["P", 1, 5]),
+      center_points: 1,
+      response: "y",
+      seed: 0,
+    }),
+  );
+  pyodide.runPython(`
+import shutil, openpyxl
+shutil.copy("/work/design.xlsx", "/work/doehlert.xlsx")
+book = openpyxl.load_workbook("/work/doehlert.xlsx")
+sheet = book["runs"]
+head = [c.value for c in sheet[1]]
+ycol = head.index("y") + 1
+for row in sheet.iter_rows(min_row=2):
+    vals = dict(zip(head, [c.value for c in row]))
+    if vals.get("run_id") is None:
+        continue
+    row[ycol - 1].value = 100 - (vals["T"] - 420) ** 2 / 100 - (vals["P"] - 3) ** 2
+book.save("/work/doehlert.xlsx")
+`);
+  const out = call(
+    "doehlert_next",
+    "/work/doehlert.xlsx",
+    JSON.stringify({ operation: "shift", to_best: "max", source_name: "my run.xlsx" }),
+  );
+  if (out.new_center.T !== 400 || out.new_center.P !== 3) {
+    throw new Error(`moved to ${JSON.stringify(out.new_center)}`);
+  }
+  if (out.reused_measured !== 4 || out.new_run_ids.length !== 3) {
+    throw new Error(`reused ${out.reused_measured}, new ${out.new_run_ids.length}`);
+  }
+  if (out.download_name !== "my_run-shifted.xlsx") throw new Error(out.download_name);
+  const s = call("inspect_workbook", out.file_path).status;
+  if (s.n_completed !== 4 || s.n_total !== 7) throw new Error(JSON.stringify(s));
+});
+
+check("a factor is added with every old run reused", () => {
+  const out = call(
+    "doehlert_next",
+    "/work/doehlert.xlsx",
+    JSON.stringify({ operation: "add-factor", factor: { name: "F", low: 0.1, high: 2 } }),
+  );
+  if (out.reused_measured !== 7 || out.new_run_ids.length !== 6) {
+    throw new Error(`reused ${out.reused_measured}, new ${out.new_run_ids.length}`);
+  }
+  if (out.n_parameters !== 10) throw new Error(`n_parameters ${out.n_parameters}`);
+});
+
+check("a follow-up that cannot be built says why", () => {
+  const py = pyodide.globals.get("doehlert_next");
+  const raw = py(
+    "/work/doehlert.xlsx",
+    JSON.stringify({ operation: "add-factor", factor: { name: "T", low: 0, high: 1 } }),
+  );
+  py.destroy();
+  const out = JSON.parse(raw);
+  if (out.ok || !/already in the design/.test(out.error)) throw new Error(raw);
 });
 
 server.close();

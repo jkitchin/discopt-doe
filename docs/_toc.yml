@@ -13,6 +13,8 @@ parts:
       - file: notebooks/factor-screening
       - file: notebooks/mixture-designs
       - file: notebooks/latin-designs
+      - file: notebooks/maxpro-designs
+      - file: notebooks/uniform-designs
       - file: notebooks/mixed-level-designs
   - caption: Model-Based & Sequential DoE
     chapters:

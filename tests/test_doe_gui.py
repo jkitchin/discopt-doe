@@ -351,6 +351,108 @@ def test_target_text_parsing() -> None:
         target_spec_from_text("y@T", "")
 
 
+def _doehlert_workbook(tmp_path: Path) -> Path:
+    from discopt.doe.cli import NewParams, do_new
+    from discopt.doe.workbook import Workbook
+
+    path = tmp_path / "hex.xlsx"
+    do_new(
+        NewParams(
+            output=path,
+            n=8,
+            inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+            response_name="y",
+            measurement_error=1.0,
+            criterion="determinant",
+            seed=0,
+            n_starts=1,
+            template="doehlert",
+            center_points=1,
+        )
+    )
+    wb = Workbook.open(path)
+    wb.record_responses(
+        {r["run_id"]: 100 - (r["T"] - 420) ** 2 / 100 - (r["P"] - 3) ** 2 for r in wb.all_runs()}
+    )
+    wb.save()
+    return path
+
+
+def _app(monkeypatch, path: Path):
+    pytest.importorskip("streamlit.testing.v1")
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("DISCOPT_DOE_WORKBOOK", str(path))
+    app_path = importlib.util.find_spec("discopt.doe.gui.app").origin
+    at = AppTest.from_file(str(app_path), default_timeout=60)
+    at.run()
+    assert not at.exception, [str(e) for e in at.exception]
+    return at
+
+
+def _button(at, label: str):
+    return next(b for b in at.button if b.label == label)
+
+
+def test_gui_moves_a_doehlert_design_to_its_best_run(monkeypatch, tmp_path: Path) -> None:
+    from discopt.doe.workbook import Workbook
+
+    path = _doehlert_workbook(tmp_path)
+    at = _app(monkeypatch, path)
+    assert any("Next Doehlert design" in m.value for m in at.markdown)
+
+    _button(at, "Move the design").click().run()
+    assert not at.exception, [str(e) for e in at.exception]
+    assert not at.error, [e.value for e in at.error]
+
+    new = tmp_path / "hex-shifted.xlsx"
+    assert new.exists()
+    assert at.session_state["workbook_path"] == str(new)
+    wb = Workbook.open(new)
+    assert [(s.lb, s.ub) for s in wb.input_specs()] == [(350.0, 450.0), (1.0, 5.0)]
+    assert len(wb.completed_runs()) == 4 and len(wb.pending_runs()) == 3
+    assert any("carried over" in s.value for s in at.success)
+
+
+def test_gui_adds_a_factor_to_a_doehlert_design(monkeypatch, tmp_path: Path) -> None:
+    from discopt.doe.workbook import Workbook
+
+    path = _doehlert_workbook(tmp_path)
+    at = _app(monkeypatch, path)
+    at.radio(key="doehlert_mode").set_value("Add a factor").run()
+    at.text_input(key="doehlert_new_name").set_value("F").run()
+    at.number_input(key="doehlert_new_low").set_value(0.1).run()
+    at.number_input(key="doehlert_new_high").set_value(2.0).run()
+    _button(at, "Add the factor").click().run()
+    assert not at.exception, [str(e) for e in at.exception]
+    assert not at.error, [e.value for e in at.error]
+
+    wb = Workbook.open(tmp_path / "hex-plus-F.xlsx")
+    assert [s.name for s in wb.input_specs()] == ["T", "P", "F"]
+    assert len(wb.completed_runs()) == 7 and len(wb.pending_runs()) == 6
+
+
+def test_gui_doehlert_panel_reports_bad_limits(monkeypatch, tmp_path: Path) -> None:
+    path = _doehlert_workbook(tmp_path)
+    at = _app(monkeypatch, path)
+    at.text_input(key="doehlert_limits").set_value("T:300:420").run()
+    _button(at, "Move the design").click().run()
+    assert any("T=450" in e.value for e in at.error)
+    assert not (tmp_path / "hex-shifted.xlsx").exists()
+
+
+def test_gui_parse_limits() -> None:
+    from discopt.doe.cli import DoEError
+    from discopt.doe.gui.app import _parse_limits
+
+    assert _parse_limits("") is None
+    assert _parse_limits("T:300:420; P:0:6") == {"T": (300.0, 420.0), "P": (0.0, 6.0)}
+    with pytest.raises(DoEError, match="NAME:LOW:HIGH"):
+        _parse_limits("T:300")
+    with pytest.raises(DoEError, match="HIGH must exceed"):
+        _parse_limits("T:3:1")
+
+
 @pytest.mark.parametrize("template", ["taguchi", "orthogonal-array", "generalized-subset"])
 def test_app_analyses_a_mixed_level_workbook(monkeypatch, tmp_path: Path, template) -> None:
     """A mixed-level workbook made on the CLI opens on the ANOVA panel (not the

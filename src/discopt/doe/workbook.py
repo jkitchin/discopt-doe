@@ -697,6 +697,7 @@ class Workbook:
         *,
         extra: Mapping[int, Mapping[str, Any]] | None = None,
         timestamp: bool = True,
+        measured_at: Mapping[int, Any] | None = None,
     ) -> None:
         """Write measured responses into the runs sheet.
 
@@ -713,6 +714,10 @@ class Workbook:
         timestamp : bool, default True
             Stamp ``measured_at`` with the current local time for each run
             given a value.
+        measured_at : mapping run_id -> value, optional
+            An explicit ``measured_at`` per run, written instead of the
+            current time. Used when copying measurements from another
+            workbook, so the original time travels with the value.
 
         Call :meth:`save` afterwards to write the file.
         """
@@ -732,7 +737,7 @@ class Workbook:
                     continue
         extra = dict(extra or {})
         unknown = [rid for rid, _ in pairs if int(rid) not in rows_by_id] + [
-            rid for rid in extra if int(rid) not in rows_by_id
+            rid for rid in [*extra, *(measured_at or {})] if int(rid) not in rows_by_id
         ]
         if unknown:
             raise ValueError(f"no run(s) with run_id {sorted(set(unknown))} in {self.path}")
@@ -770,6 +775,9 @@ class Workbook:
                 sheet.cell(row=r_i, column=col[name]).value = f
             if timestamp and "measured_at" in col and any(f is not None for f in clean.values()):
                 sheet.cell(row=r_i, column=col["measured_at"]).value = stamp
+        if measured_at and "measured_at" in col:
+            for rid, when in measured_at.items():
+                sheet.cell(row=rows_by_id[int(rid)], column=col["measured_at"]).value = when
         for rid, fields in extra.items():
             for c, v in fields.items():
                 sheet.cell(row=rows_by_id[int(rid)], column=col[c]).value = v

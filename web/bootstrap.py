@@ -43,7 +43,14 @@ TEMPLATE_GROUPS = [
     {
         "label": "Space-filling & response surface",
         "hint": "Closed-form classical designs. No model assumed up front.",
-        "templates": ["latin-hypercube", "central-composite", "box-behnken"],
+        "templates": [
+            "latin-hypercube",
+            "maxpro",
+            "uniform",
+            "central-composite",
+            "box-behnken",
+            "doehlert",
+        ],
     },
     {
         "label": "Screening & blocking",
@@ -110,6 +117,18 @@ TEMPLATE_UI: dict[str, dict[str, Any]] = {
         "min": 1,
         "max": 12,
     },
+    "maxpro": {
+        "factors": "bounds",
+        "options": ["n", "latin", "basis"],
+        "min": 1,
+        "max": 12,
+    },
+    "uniform": {
+        "factors": "bounds",
+        "options": ["n", "n_levels", "discrepancy", "basis"],
+        "min": 1,
+        "max": 12,
+    },
     "central-composite": {
         "factors": "bounds",
         "options": ["center_points", "alpha", "outside_bounds"],
@@ -117,6 +136,7 @@ TEMPLATE_UI: dict[str, dict[str, Any]] = {
         "max": 6,
     },
     "box-behnken": {"factors": "bounds", "options": ["center_points"], "min": 3, "max": 5},
+    "doehlert": {"factors": "bounds", "options": ["center_points"], "min": 2, "max": 10},
     "factorial-2level": {
         "factors": "levels2",
         "options": ["center_points", "replicates"],
@@ -210,6 +230,11 @@ TEMPLATE_UI: dict[str, dict[str, Any]] = {
 
 DESIGN_PATH = WORK_DIR / "design.xlsx"
 UPLOAD_PATH = WORK_DIR / "upload.xlsx"
+# A Doehlert follow-up (shift / add-factor) is written here; its source is
+# copied under its own file name first, so the new workbook's provenance names
+# the file the user dropped rather than this page's scratch path.
+NEXT_PATH = WORK_DIR / "next.xlsx"
+SOURCE_DIR = WORK_DIR / "source"
 
 
 def _sanitize(obj: Any) -> Any:
@@ -360,6 +385,9 @@ def create_design(spec_json: str) -> str:
         runs=int(spec["runs"]) if spec.get("runs") not in (None, "") else None,
         fake_factors=int(spec.get("fake_factors") or 0),
         lhs_optimize=str(spec.get("optimize") or "discrepancy"),
+        maxpro_latin=bool(spec.get("latin")),
+        ud_levels=int(spec["n_levels"]) if spec.get("n_levels") not in (None, "") else None,
+        ud_discrepancy=str(spec.get("discrepancy") or "centered"),
         # The autodiff path cannot run here; the closed form is exact for every
         # one of these templates, so route the parametric family through it.
         use_linear_design=template in LINEAR_TEMPLATES,
@@ -781,6 +809,74 @@ def run_anova(path: str = str(UPLOAD_PATH), interactions_json: str = "[]") -> st
     return _ok(
         {"anova": do_anova({"workbook": path, "interactions": pairs, "include_replicate": False})}
     )
+
+
+@_guard
+def doehlert_next(path: str = str(UPLOAD_PATH), spec_json: str = "{}") -> str:
+    """Move a Doehlert campaign or add a factor to it, as a new workbook.
+
+    ``spec`` is ``{"operation": "shift", "to_best": "max"|"min"}`` or
+    ``{"operation": "add-factor", "factor": {"name", "low", "high"}}``, with
+    optional ``center_points``, ``response`` and ``source_name`` (the dropped
+    file's name). Writes :data:`NEXT_PATH`.
+    """
+    import re
+    import shutil
+
+    from discopt.doe.cli import (
+        DoehlertAddFactorParams,
+        DoehlertShiftParams,
+        do_add_factor,
+        do_shift,
+    )
+
+    spec = json.loads(spec_json or "{}")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(spec.get("source_name") or "campaign.xlsx"))
+    if not name.lower().endswith(".xlsx"):
+        name += ".xlsx"
+    SOURCE_DIR.mkdir(parents=True, exist_ok=True)
+    source = SOURCE_DIR / name
+    shutil.copyfile(path, source)
+
+    cp = spec.get("center_points")
+    center_points = int(cp) if cp not in (None, "") else None
+    operation = spec.get("operation")
+    if operation == "shift":
+        out = do_shift(
+            DoehlertShiftParams(
+                workbook=source,
+                output=NEXT_PATH,
+                to_best=str(spec.get("to_best") or "max"),
+                response=spec.get("response") or None,
+                center_points=center_points,
+                force=True,
+            )
+        )
+        suffix = "shifted"
+    elif operation == "add-factor":
+        factor = spec.get("factor") or {}
+        fname = str(factor.get("name") or "").strip()
+        if not fname:
+            raise ValueError("name the new factor")
+        low, high = float(factor.get("low")), float(factor.get("high"))
+        if not high > low:
+            raise ValueError(f"factor {fname!r}: high must exceed low")
+        out = do_add_factor(
+            DoehlertAddFactorParams(
+                workbook=source,
+                output=NEXT_PATH,
+                factor=(fname, low, high),
+                center_points=center_points,
+                force=True,
+            )
+        )
+        suffix = f"plus-{re.sub(r'[^A-Za-z0-9_-]+', '_', fname)}"
+    else:
+        raise ValueError(f"operation must be 'shift' or 'add-factor', got {operation!r}")
+
+    out["file_path"] = str(NEXT_PATH)
+    out["download_name"] = f"{Path(name).stem}-{suffix}.xlsx"
+    return _ok(out)
 
 
 @_guard

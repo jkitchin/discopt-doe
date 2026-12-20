@@ -79,8 +79,11 @@ def test_templates_lists_all():
         "plackett-burman",
         "definitive-screening",
         "latin-hypercube",
+        "maxpro",
+        "uniform",
         "central-composite",
         "box-behnken",
+        "doehlert",
         "symbolic",
         "optimize",
     ]
@@ -1052,6 +1055,241 @@ def test_latin_hypercube_maximin_option(tmp_path):
     )
     assert len(out["new_run_ids"]) == 12
     assert Workbook.open(tmp_path / "latin-hypercube.xlsx").template_args()["optimize"] == "maximin"
+
+
+def test_latin_hypercube_maxpro_option(tmp_path):
+    from discopt.doe import maxpro_criterion
+
+    out = do_new(
+        _screen_params(
+            tmp_path,
+            "latin-hypercube",
+            n=10,
+            inputs=[("a", 0.0, 1.0), ("b", 0.0, 1.0)],
+            criterion="classical",
+            basis="linear",
+            lhs_optimize="maxpro",
+        )
+    )
+    wb = Workbook.open(tmp_path / "latin-hypercube.xlsx")
+    assert wb.template_args()["optimize"] == "maxpro"
+    x = np.array([[r["a"], r["b"]] for r in out["designs"]])
+    assert np.isfinite(maxpro_criterion(x))
+
+
+def test_maxpro_template_builds_a_classical_workbook(tmp_path):
+    out = do_new(
+        _screen_params(
+            tmp_path,
+            "maxpro",
+            n=9,
+            inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0), ("F", 0.1, 2.0)],
+            criterion="classical",
+            basis="linear",
+        )
+    )
+    assert len(out["new_run_ids"]) == 9
+    assert out["criterion"] == "classical"
+    assert out["parameter_names"] == ["b0", "b1", "b2", "b3"]
+    wb = Workbook.open(tmp_path / "maxpro.xlsx")
+    assert wb.template_name() == "maxpro"
+    assert "latin" not in wb.template_args()
+    for d in out["designs"]:
+        assert 300.0 <= d["T"] <= 400.0 and 1.0 <= d["P"] <= 5.0
+
+
+def test_maxpro_template_latin_flag_is_recorded(tmp_path):
+    out = do_new(
+        _screen_params(
+            tmp_path,
+            "maxpro",
+            n=8,
+            inputs=[("a", 0.0, 8.0), ("b", 0.0, 8.0)],
+            criterion="classical",
+            basis="linear",
+            maxpro_latin=True,
+        )
+    )
+    a = sorted(d["a"] for d in out["designs"])
+    np.testing.assert_allclose(a, np.arange(8) + 0.5)
+    assert Workbook.open(tmp_path / "maxpro.xlsx").template_args()["latin"] is True
+
+
+def test_uniform_template_builds_a_balanced_workbook(tmp_path):
+    out = do_new(
+        _screen_params(
+            tmp_path,
+            "uniform",
+            n=12,
+            inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+            criterion="classical",
+            basis="quadratic",
+            ud_levels=4,
+            ud_discrepancy="mixture",
+        )
+    )
+    assert len(out["new_run_ids"]) == 12
+    temps = sorted(d["T"] for d in out["designs"])
+    assert temps == [312.5] * 3 + [337.5] * 3 + [362.5] * 3 + [387.5] * 3
+    args = Workbook.open(tmp_path / "uniform.xlsx").template_args()
+    assert args["levels"] == 4 and args["discrepancy"] == "mixture"
+    assert args["basis"] == "quadratic"
+
+
+def test_uniform_template_rejects_levels_that_do_not_divide_n(tmp_path):
+    with pytest.raises(DoEError, match="divide"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                "uniform",
+                n=10,
+                inputs=[("T", 300.0, 400.0)],
+                criterion="classical",
+                basis="linear",
+                ud_levels=4,
+            )
+        )
+
+
+def test_uniform_template_refuses_two_levels_with_a_quadratic_basis(tmp_path):
+    with pytest.raises(DoEError, match="at least 3 levels"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                "uniform",
+                n=12,
+                inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+                criterion="classical",
+                basis="quadratic",
+                ud_levels=2,
+            )
+        )
+    # Three levels estimate the quadratic.
+    out = do_new(
+        _screen_params(
+            tmp_path,
+            "uniform",
+            n=12,
+            inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+            criterion="classical",
+            basis="quadratic",
+            ud_levels=3,
+        )
+    )
+    assert len(out["parameter_names"]) == 6
+
+
+def test_uniform_template_names_the_flags_when_levels_do_not_divide_runs(tmp_path):
+    with pytest.raises(DoEError, match="--n-levels must be at least 2 and divide --n"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                "uniform",
+                n=12,
+                inputs=[("T", 300.0, 400.0)],
+                criterion="classical",
+                basis="linear",
+                ud_levels=5,
+            )
+        )
+
+
+@pytest.mark.parametrize("template", ["maxpro", "latin-hypercube", "uniform"])
+def test_classical_design_with_fewer_runs_than_coefficients_is_refused(tmp_path, template):
+    with pytest.raises(DoEError, match="6 coefficients but the design has only 3 runs"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                template,
+                n=3,
+                inputs=[("T", 300.0, 400.0), ("P", 1.0, 5.0)],
+                criterion="classical",
+                basis="quadratic",
+            )
+        )
+
+
+def test_space_filling_template_flags_parse(tmp_path, capsys):
+    import argparse
+
+    from discopt.doe.cli import add_subparser
+
+    top = argparse.ArgumentParser()
+    add_subparser(top.add_subparsers(dest="cmd"))
+    ud = top.parse_args(
+        [
+            "doe",
+            "new",
+            "uniform",
+            "-o",
+            str(tmp_path / "u.xlsx"),
+            "--input",
+            "T:0:1",
+            "--input",
+            "P:0:1",
+            "--n",
+            "6",
+            "--n-levels",
+            "3",
+            "--discrepancy",
+            "wrap-around",
+        ]
+    )
+    assert (ud.ud_levels, ud.ud_discrepancy, ud.basis) == (3, "wrap-around", "linear")
+    assert ud.doe_func(ud) == 0
+    args = Workbook.open(tmp_path / "u.xlsx").template_args()
+    assert args["levels"] == 3 and args["discrepancy"] == "wrap-around"
+
+    mp = top.parse_args(
+        [
+            "doe",
+            "new",
+            "maxpro",
+            "-o",
+            str(tmp_path / "m.xlsx"),
+            "--input",
+            "T:0:1",
+            "--input",
+            "P:0:1",
+            "--latin",
+        ]
+    )
+    assert mp.maxpro_latin is True and mp.n == 8 and mp.maxpro_polish_iter is None
+    capped = top.parse_args(
+        [
+            "doe",
+            "new",
+            "maxpro",
+            "-o",
+            str(tmp_path / "c.xlsx"),
+            "--input",
+            "T:0:1",
+            "--input",
+            "P:0:1",
+            "--polish-iter",
+            "0",
+        ]
+    )
+    assert capped.maxpro_polish_iter == 0
+    assert capped.doe_func(capped) == 0
+    assert mp.doe_func(mp) == 0
+    assert len(Workbook.open(tmp_path / "m.xlsx").all_runs()) == 8
+
+    lhs = top.parse_args(
+        [
+            "doe",
+            "new",
+            "latin-hypercube",
+            "-o",
+            str(tmp_path / "l.xlsx"),
+            "--input",
+            "T:0:1",
+            "--optimize",
+            "maxpro",
+        ]
+    )
+    assert lhs.lhs_optimize == "maxpro"
+    capsys.readouterr()
 
 
 def test_scheffe_rejects_infeasible_component_bounds(tmp_path):

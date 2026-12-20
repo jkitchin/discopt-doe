@@ -206,7 +206,15 @@ class DoEError(Exception):
 # the hot paths that only need the membership test don't import the templates
 # module (which reaches discopt.modeling) just to branch on a name.
 _CLASSICAL_TEMPLATE_NAMES = frozenset(
-    {"latin-hypercube", "central-composite", "box-behnken", "definitive-screening"}
+    {
+        "latin-hypercube",
+        "maxpro",
+        "uniform",
+        "central-composite",
+        "box-behnken",
+        "doehlert",
+        "definitive-screening",
+    }
 )
 # Mirrors discopt.doe.templates.TWO_LEVEL_TEMPLATES, for the same reason.
 _TWO_LEVEL_TEMPLATE_NAMES = frozenset(
@@ -606,7 +614,7 @@ class NewParams:
     factor_pairs: dict[str, tuple[object, object]] | None = None
     center_points: int = 0
     # Classical design template options (latin-hypercube / central-composite /
-    # box-behnken). `basis` is the regression model the design is meant to be
+    # box-behnken / doehlert). `basis` is the regression model the design is meant to be
     # analysed with, and travels in the workbook metadata for `fit`.
     basis: str = "quadratic"
     alpha: str = "rotatable"
@@ -618,6 +626,14 @@ class NewParams:
     resolution: int = 3
     fake_factors: int = 0
     lhs_optimize: str = "discrepancy"
+    # MaxPro: keep the Latin structure instead of polishing continuously.
+    maxpro_latin: bool = False
+    # MaxPro: L-BFGS-B iterations of the continuous polish (None = automatic).
+    maxpro_polish_iter: int | None = None
+    # Uniform design: levels per factor (None = one per run) and the
+    # discrepancy it minimizes.
+    ud_levels: int | None = None
+    ud_discrepancy: str = "centered"
     within_bounds: bool = True
     # Build parametric designs from the closed-form linear FIM instead of jax
     # autodiff. Identical results for every built-in template; exists for
@@ -705,6 +721,44 @@ class FoldoverParams:
 
     workbook: Path
     factor: str | None = None
+
+
+@dataclass
+class DoehlertShiftParams:
+    """Inputs to :func:`do_shift`.
+
+    Give exactly one of ``center`` (the new centre, natural units) and
+    ``to_best`` (``"max"`` or ``"min"``: centre on the best measured run of
+    ``response``, default the first response).
+    """
+
+    workbook: Path
+    output: Path
+    center: dict[str, float] | None = None
+    to_best: str | None = None
+    response: str | None = None
+    # None: keep the source workbook's centre-point count.
+    center_points: int | None = None
+    limits: dict[str, tuple[float, float]] | None = None
+    seed: int | None = None
+    force: bool = False
+
+
+@dataclass
+class DoehlertAddFactorParams:
+    """Inputs to :func:`do_add_factor`.
+
+    ``factor`` is ``(name, lb, ub)``; the runs already made held it at the
+    midpoint of ``(lb, ub)``.
+    """
+
+    workbook: Path
+    output: Path
+    factor: tuple[str, float, float]
+    center_points: int | None = None
+    limits: dict[str, tuple[float, float]] | None = None
+    seed: int | None = None
+    force: bool = False
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1056,9 +1110,26 @@ _TEMPLATE_DESCRIPTIONS = {
         "box, with the run count set by you rather than by the factor count. "
         "Inputs: --input NAME:LB:UB (repeatable), --n RUNS. Optional: "
         "--basis {linear,quadratic} (default linear here; the model `fit` "
-        "will estimate), --optimize {discrepancy,maximin,none} (default "
-        "discrepancy). Use this for surrogate fitting or when you want "
-        "coverage without assuming a model form."
+        "will estimate), --optimize {discrepancy,maximin,maxpro,none} "
+        "(default discrepancy). Use this for surrogate fitting or when you "
+        "want coverage without assuming a model form."
+    ),
+    "maxpro": (
+        "Maximum projection (MaxPro) design: space-filling in every subset "
+        "of the factors, not just the full box, so it stays good when only a "
+        "few factors turn out to matter. Inputs: --input NAME:LB:UB "
+        "(repeatable), --n RUNS. Optional: --latin (keep one run per "
+        "stratum per factor), --basis {linear,quadratic} (default linear). "
+        "Suits Gaussian-process surrogates."
+    ),
+    "uniform": (
+        "Uniform design (Fang-Wang): --n runs on a grid of --n-levels "
+        "equally spaced values per factor, each used equally often, with the "
+        "smallest discrepancy (most even spread). Inputs: --input NAME:LB:UB "
+        "(repeatable), --n RUNS. Optional: --n-levels Q (a divisor of --n; "
+        "default --n), --discrepancy {centered,wrap-around,mixture} (default "
+        "centered), --basis {linear,quadratic} (default linear). Use it when "
+        "each factor can only be set to a few values."
     ),
     "central-composite": (
         "Central composite design for a full quadratic response surface: "
@@ -1074,6 +1145,14 @@ _TEMPLATE_DESCRIPTIONS = {
         "midpoint, so no run combines the extreme level of every factor. "
         "Inputs: --input NAME:LB:UB (3-5 factors). Optional: "
         "--center-points N (default 3)."
+    ),
+    "doehlert": (
+        "Doehlert (uniform shell) design for a quadratic response surface: "
+        "k**2 + k runs spread evenly over a sphere plus centre replicates, in "
+        "close to the minimum number of runs. Factors get different numbers of "
+        "levels: the first --input gets 5, the last 3, any between 7, so list "
+        "the hardest-to-change factor last. Inputs: --input NAME:LB:UB (2-10 "
+        "factors). Optional: --center-points N (default 3)."
     ),
     "symbolic": (
         "Your own model, differentiated symbolically. Inputs: --expr "
@@ -2252,6 +2331,45 @@ def _do_new_linear(params: NewParams) -> dict[str, Any]:
     }
 
 
+def _require_estimable_basis(
+    template: str,
+    template_args: Mapping[str, Any],
+    parameter_names: list[str],
+    factors: Mapping[str, tuple[float, float]],
+    rows: list[dict[str, float]],
+) -> None:
+    """Refuse a classical design whose runs cannot estimate its recorded basis.
+
+    `fit` on such a workbook reports an infinite log-det and no standard
+    errors, so catch it at `new`, where the fix (more runs, more levels, or a
+    linear basis) is still cheap. Factors are coded to [-1, 1] first: a
+    polynomial basis has the same rank in any affine coding, and the coded one
+    is well scaled.
+    """
+    from discopt.doe.linear_design import design_row
+
+    names = list(factors)
+    p = len(parameter_names)
+    if len(rows) < p:
+        raise DoEError(
+            f"a {template_args.get('basis')} model in {len(names)} factors has {p} "
+            f"coefficients but the design has only {len(rows)} runs; use --n {p} or "
+            "more, or --basis linear"
+        )
+    coded = [
+        {n: 2.0 * (float(r[n]) - lo) / (hi - lo) - 1.0 for n, (lo, hi) in factors.items()}
+        for r in rows
+    ]
+    X = np.array([design_row(template, template_args, parameter_names, names, r) for r in coded])
+    rank = int(np.linalg.matrix_rank(X))
+    if rank < p:
+        raise DoEError(
+            f"these {len(rows)} runs cannot estimate all {p} coefficients of the "
+            f"{template_args.get('basis')} model (rank {rank}); add runs or levels, or "
+            "use --basis linear"
+        )
+
+
 def _do_new_classical(params: NewParams) -> dict[str, Any]:
     """Build a classical space-filling / response-surface design as a workbook.
 
@@ -2262,9 +2380,11 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
     from discopt.doe.classical import (
         box_behnken_design,
         central_composite_design,
+        doehlert_design,
         latin_hypercube_design,
     )
     from discopt.doe.linear_design import BASES, basis_parameter_names
+    from discopt.doe.spacefilling import maxpro_design, uniform_design
 
     template = params.template or ""
     if not params.inputs:
@@ -2289,6 +2409,42 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
             )
             if params.lhs_optimize != "discrepancy":
                 template_args["optimize"] = params.lhs_optimize
+        elif template == "maxpro":
+            if int(params.n) < 2:
+                raise DoEError("maxpro requires --n >= 2")
+            design = maxpro_design(
+                factors,
+                int(params.n),
+                latin=bool(params.maxpro_latin),
+                polish_iter=params.maxpro_polish_iter,
+                seed=params.seed,
+            )
+            if params.maxpro_latin:
+                template_args["latin"] = True
+        elif template == "uniform":
+            if int(params.n) < 2:
+                raise DoEError("uniform requires --n >= 2")
+            q = int(params.ud_levels or params.n)
+            if q < 2 or int(params.n) % q != 0:
+                raise DoEError(
+                    f"--n-levels must be at least 2 and divide --n, so every level is used "
+                    f"equally often; got --n-levels {q} with --n {int(params.n)}"
+                )
+            if q < 3 and params.basis == "quadratic":
+                raise DoEError(
+                    "a quadratic basis needs at least 3 levels per factor: with 2 levels "
+                    "x**2 is a combination of x and the intercept, so the squared terms "
+                    "cannot be estimated. Use --n-levels 3 or more, or --basis linear"
+                )
+            design = uniform_design(
+                factors,
+                int(params.n),
+                levels=params.ud_levels,
+                discrepancy=params.ud_discrepancy,
+                seed=params.seed,
+            )
+            template_args["levels"] = int(params.ud_levels or params.n)
+            template_args["discrepancy"] = params.ud_discrepancy
         elif template == "central-composite":
             alpha: float | str = params.alpha
             if params.alpha not in ("rotatable", "face"):
@@ -2310,6 +2466,13 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
             template_args["center_points"] = int(params.center_points or 4)
         elif template == "box-behnken":
             design = box_behnken_design(
+                factors,
+                center_points=params.center_points if params.center_points else 3,
+                seed=params.seed,
+            )
+            template_args["center_points"] = int(params.center_points or 3)
+        elif template == "doehlert":
+            design = doehlert_design(
                 factors,
                 center_points=params.center_points if params.center_points else 3,
                 seed=params.seed,
@@ -2345,6 +2508,14 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
         raise DoEError(str(e)) from e
 
     parameter_names = basis_parameter_names(params.basis, len(input_names))
+    designs = dsd_rows if template == "definitive-screening" else design.design_rows()
+    if template in ("latin-hypercube", "maxpro", "uniform"):
+        # The space-filling designs take --n and the basis independently, so a
+        # bad pair is easy to ask for. (A definitive screening design checks its
+        # run count above and is meant to be fitted to partly-estimable
+        # quadratics, which `fit` and `anova` report; a CCD or BBD is always
+        # estimable.)
+        _require_estimable_basis(template, template_args, parameter_names, factors, designs)
 
     wb = Workbook.create(
         params.output,
@@ -2360,7 +2531,6 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
         extra_columns=_extra_columns(params),
     )
 
-    designs = dsd_rows if template == "definitive-screening" else design.design_rows()
     new_ids = wb.append_runs(1, designs)
     wb.log(
         "new",
@@ -2916,6 +3086,10 @@ def _cmd_new(args) -> int:
         resolution=int(getattr(args, "resolution", 3) or 3),
         fake_factors=int(getattr(args, "fake_factors", 0) or 0),
         lhs_optimize=getattr(args, "lhs_optimize", "discrepancy") or "discrepancy",
+        maxpro_latin=bool(getattr(args, "maxpro_latin", False)),
+        maxpro_polish_iter=getattr(args, "maxpro_polish_iter", None),
+        ud_levels=getattr(args, "ud_levels", None),
+        ud_discrepancy=getattr(args, "ud_discrepancy", "centered") or "centered",
         extra_columns=list(getattr(args, "extra_column", None) or []),
         optimize_criterion=getattr(args, "optimize_criterion", "maximize") or "maximize",
         optimize_surrogate=getattr(args, "optimize_surrogate", "gp") or "gp",
@@ -4834,6 +5008,479 @@ def _cmd_foldover(args) -> int:
     return 0
 
 
+# ──────────────────────────────────────────────────────────────────
+# Doehlert follow-ups: shift / add-factor
+# ──────────────────────────────────────────────────────────────────
+
+
+def _doehlert_source(path: Path) -> tuple[Workbook, Any, list[dict[str, Any]]]:
+    """Open a Doehlert campaign and rebuild its design from the runs sheet.
+
+    Returns ``(workbook, design, runs)`` where ``design.rows[i]`` is
+    ``runs[i]``'s operating point. Every run counts, measured or not: a
+    pending run is still planned, and the new design should not plan it twice.
+    """
+    from discopt.doe.classical import ClassicalDesign
+
+    wb = Workbook.open(path)
+    template = wb.template_name() or ""
+    if template != "doehlert":
+        raise DoEError(
+            f"shift and add-factor apply to Doehlert designs (`discopt doe new "
+            f"doehlert`); this workbook uses {template!r}"
+        )
+    specs = wb.input_specs()
+    names = tuple(sp.name for sp in specs)
+    runs = wb.all_runs()
+    rows: list[dict[str, object]] = []
+    for r in runs:
+        try:
+            row = {n: float(r[n]) for n in names}
+        except (TypeError, ValueError) as e:
+            raise DoEError(
+                f"run {r.get('run_id')} of {path}: factor values must be numbers ({e})"
+            ) from e
+        bad = [n for n, v in row.items() if not math.isfinite(v)]
+        if bad:
+            raise DoEError(f"run {r.get('run_id')} of {path}: {bad} must be finite numbers")
+        rows.append(row)
+    design = ClassicalDesign(
+        kind="doehlert",
+        factors=names,
+        bounds=tuple((float(sp.lb), float(sp.ub)) for sp in specs),
+        rows=rows,
+    )
+    return wb, design, runs
+
+
+def _response_value(run: Mapping[str, Any], name: str, path: Path | str) -> float | None:
+    """A run's response as a finite float, None when blank.
+
+    Anything else (text such as ``"n/a"``, or ``nan``) is refused, naming the
+    run and the workbook it is in, so the user knows which cell to fix.
+    """
+    raw = run.get(name)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = math.nan
+    if not math.isfinite(value):
+        raise DoEError(
+            f"run {run.get('run_id')} of {path}: response {name!r} is {raw!r}, not a finite "
+            "number. Fix or clear that cell and try again."
+        )
+    return value
+
+
+def _doehlert_center_points(wb: Workbook, requested: int | None) -> int:
+    if requested is not None:
+        return int(requested)
+    return int(wb.template_args().get("center_points") or 3)
+
+
+def _write_doehlert_followup(
+    source: Workbook,
+    source_runs: list[dict[str, Any]],
+    update: Any,
+    *,
+    output: Path,
+    force: bool,
+    seed: int,
+    operation: str,
+    details: dict[str, Any],
+) -> dict[str, Any]:
+    """Write ``update`` as a new campaign workbook.
+
+    Batch 1 holds the reused runs, copied from ``source`` with their measured
+    responses, ``measured_at`` and bookkeeping columns; batch 2 holds the runs
+    still to do. ``source`` itself is not modified.
+    """
+
+    import os
+
+    output = Path(output)
+    if output.resolve() == Path(source.path).resolve():
+        raise DoEError("write the new design to a new workbook (-o), not over its source")
+    if output.exists() and not force:
+        raise DoEError(f"{output} already exists. Pass --force to overwrite.")
+
+    design = update.design
+    response_names = source.response_names()
+    reused_rows = [r for r in design.rows if r["reused"]]
+    # Read every value to be copied before writing anything, so a bad cell in
+    # the source fails here, naming the source run, and leaves no file behind.
+    copied_values: list[dict[str, float]] = []
+    for r in reused_rows:
+        old = source_runs[int(r["source"])]
+        values = {n: _response_value(old, n, source.path) for n in response_names}
+        copied_values.append({n: v for n, v in values.items() if v is not None})
+
+    # Build the new workbook beside the target and move it into place only
+    # once it is complete: a failure part way leaves nothing to --force over.
+    tmp = output.with_name(f".{output.name}.{os.getpid()}.tmp.xlsx")
+    try:
+        out = _build_doehlert_followup(
+            source,
+            source_runs,
+            update,
+            reused_rows,
+            copied_values,
+            path=tmp,
+            seed=seed,
+            operation=operation,
+            details=details,
+        )
+        os.replace(tmp, output)
+    finally:
+        tmp.unlink(missing_ok=True)
+    out["workbook_path"] = str(output)
+    out["next_command"] = f"discopt doe status {output}"
+    return out
+
+
+def _build_doehlert_followup(
+    source: Workbook,
+    source_runs: list[dict[str, Any]],
+    update: Any,
+    reused_rows: list[dict[str, Any]],
+    copied_values: list[dict[str, float]],
+    *,
+    path: Path,
+    seed: int,
+    operation: str,
+    details: dict[str, Any],
+) -> dict[str, Any]:
+    """Write the follow-up workbook to ``path``; see :func:`_write_doehlert_followup`."""
+    from discopt.doe.linear_design import basis_parameter_names
+
+    design = update.design
+    names = list(design.factors)
+    response_names = source.response_names()
+    headers = source._runs_headers()
+    automatic = {"run_id", "batch", *response_names, "measured_at", "run_order"}
+    inputs = set(source._input_column_names())
+    extra_columns = [h for h in headers if h not in automatic and h not in inputs]
+
+    old_args = source.template_args()
+    basis = str(old_args.get("basis") or "quadratic")
+    center_points = sum(1 for r in design.rows if r["is_center"])
+    template_args: dict[str, Any] = {
+        "basis": basis,
+        "family": "doehlert",
+        "center_points": center_points,
+        "previous_workbook": str(source.path),
+        "operation": operation,
+        **details,
+    }
+    wb = Workbook.create(
+        path,
+        template="doehlert",
+        template_args=template_args,
+        input_specs=[InputSpec(n, lo, hi) for n, (lo, hi) in zip(names, design.bounds)],
+        criterion="classical",
+        measurement_error=source.measurement_error(),
+        seed=seed,
+        response_name=source.response_name(),
+        responses=source.response_specs(),
+        extra_columns=extra_columns,
+    )
+
+    new_rows = [r for r in design.rows if not r["reused"]]
+    copied: list[dict[str, Any]] = []
+    for r in reused_rows:
+        old = source_runs[int(r["source"])]
+        point: dict[str, Any] = {}
+        for n in names:
+            # Keep the value exactly as it was run; only an added factor,
+            # absent from the old sheet, comes from the design.
+            point[n] = old[n] if n in old and old[n] is not None else float(r[n])
+        for c in extra_columns:
+            point[c] = old.get(c)
+        copied.append(point)
+    reused_ids = wb.append_runs(1, copied) if copied else []
+
+    measured = {}
+    stamps = {}
+    pending_reused: list[int] = []
+    for rid, r, values in zip(reused_ids, reused_rows, copied_values):
+        old = source_runs[int(r["source"])]
+        if values:
+            measured[rid] = values
+            if old.get("measured_at") is not None:
+                stamps[rid] = old["measured_at"]
+        else:
+            pending_reused.append(int(old["run_id"]))
+    if measured:
+        wb.record_responses(measured, timestamp=False, measured_at=stamps)
+
+    batch = 2 if copied else 1
+    new_points = [{n: float(r[n]) for n in names} for r in new_rows]
+    new_ids = wb.append_runs(batch, new_points)
+    wb.log(
+        operation,
+        {
+            "previous_workbook": str(source.path),
+            "reused": len(reused_ids),
+            "new": len(new_ids),
+            **details,
+        },
+    )
+    wb.save()
+
+    warnings: list[str] = []
+    if pending_reused:
+        warnings.append(
+            f"run(s) {sorted(pending_reused)} of {source.path} are reused here but not measured "
+            "yet; measure each once, in either workbook, and copy the value across."
+        )
+    outside = [
+        n
+        for n, (lo, hi), sp in zip(names, design.bounds, source.input_specs())
+        if lo < sp.lb or hi > sp.ub
+    ]
+    if outside:
+        warnings.append(
+            f"the new region goes beyond the old bounds of {outside}; check that "
+            "those settings are reachable (pass --limit NAME:LO:HI to enforce one)."
+        )
+    left_out_ids = [int(source_runs[i]["run_id"]) for i in update.left_out]
+    if left_out_ids and operation == "add-factor":
+        warnings.append(
+            f"run(s) {left_out_ids} of {source.path} are not on the Doehlert lattice "
+            "(added by `extend`?) and were not carried over."
+        )
+    parameter_names = basis_parameter_names(basis, len(names))
+    return {
+        "workbook_path": str(wb.path),
+        "previous_workbook": str(source.path),
+        "template": "doehlert",
+        "operation": operation,
+        **details,
+        "bounds": {n: [lo, hi] for n, (lo, hi) in zip(names, design.bounds)},
+        "reused": [
+            {"run_id": rid, "previous_run_id": int(source_runs[int(r["source"])]["run_id"])}
+            for rid, r in zip(reused_ids, reused_rows)
+        ],
+        "reused_run_ids": reused_ids,
+        "reused_measured": len(measured),
+        "left_out_run_ids": left_out_ids,
+        "new_run_ids": new_ids,
+        "batch": batch,
+        "designs": [{"run_id": rid, **pt} for rid, pt in zip(new_ids, new_points)],
+        "parameter_names": parameter_names,
+        "n_parameters": len(parameter_names),
+        "warnings": warnings,
+        "next_command": f"discopt doe status {wb.path}",
+    }
+
+
+def _best_run(
+    wb: Workbook, runs: list[dict[str, Any]], direction: str, response: str | None
+) -> dict[str, Any]:
+    names = wb.response_names()
+    resp = response or names[0]
+    if resp not in names:
+        raise DoEError(f"unknown response {resp!r}; responses are {names}")
+    if direction not in ("max", "min"):
+        raise DoEError(f"--to-best must be 'max' or 'min', got {direction!r}")
+    scored = [(r, _response_value(r, resp, wb.path)) for r in runs]
+    scored = [(r, v) for r, v in scored if v is not None]
+    if not scored:
+        raise DoEError(f"no run has a measured {resp!r} yet; measure the design first")
+    pick = max if direction == "max" else min
+    return pick(scored, key=lambda rv: rv[1])[0]
+
+
+def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
+    """Move a Doehlert campaign to a new centre, as a new workbook.
+
+    The workbook counterpart of :func:`discopt.doe.shift_doehlert`. The runs
+    the new design shares with the old one are copied, measurements and all,
+    so only the new runs are left to do.
+    """
+    if (params.center is None) == (params.to_best is None):
+        raise DoEError("give exactly one of --center NAME=VALUE ... or --to-best {max,min}")
+    from discopt.doe.classical import shift_doehlert
+
+    wb, design, runs = _doehlert_source(Path(params.workbook))
+    details: dict[str, Any] = {}
+    if params.to_best is not None:
+        best = _best_run(wb, runs, params.to_best, params.response)
+        center = {n: float(best[n]) for n in design.factors}
+        resp = params.response or wb.response_names()[0]
+        details["best_run_id"] = int(best["run_id"])
+        details["best_value"] = float(best[resp])
+    else:
+        center = dict(params.center or {})
+        unknown = sorted(set(center) - set(design.factors))
+        if unknown:
+            raise DoEError(
+                f"--center names unknown factor(s) {unknown}; known: {list(design.factors)}"
+            )
+
+    seed = wb.seed() + 1 if params.seed is None else int(params.seed)
+    try:
+        update = shift_doehlert(
+            design,
+            center,
+            center_points=_doehlert_center_points(wb, params.center_points),
+            limits=params.limits,
+            seed=seed,
+        )
+    except ValueError as e:
+        msg = str(e)
+        if params.to_best is not None and "nothing to shift" in msg:
+            msg = (
+                f"the best run (#{details['best_run_id']}) is the centre: the optimum looks "
+                f"to be inside this region. Fit the quadratic (`discopt doe fit {wb.path}`) "
+                "and locate it with canonical analysis instead of moving."
+            )
+        elif params.to_best is not None and "lattice" in msg:
+            msg = (
+                f"the best run (#{details['best_run_id']}) is not on the Doehlert lattice "
+                "(added by `extend`?), so the design cannot be centred on it. Pass "
+                "--center with the nearest design point instead."
+            )
+        raise DoEError(msg) from e
+    # The centre actually used: the request snapped onto the lattice.
+    details["new_center"] = update.center
+    details["offset"] = update.offset
+    return _write_doehlert_followup(
+        wb,
+        runs,
+        update,
+        output=Path(params.output),
+        force=params.force,
+        seed=seed,
+        operation="shift",
+        details=details,
+    )
+
+
+def do_add_factor(params: DoehlertAddFactorParams) -> dict[str, Any]:
+    """Add a factor to a Doehlert campaign, as a new workbook.
+
+    The workbook counterpart of :func:`discopt.doe.add_doehlert_factor`.
+    Every old run is reused, at the new factor's midpoint.
+    """
+    from discopt.doe.classical import add_doehlert_factor
+
+    wb, design, runs = _doehlert_source(Path(params.workbook))
+    name, lb, ub = params.factor
+    if name in wb.response_names() or name in ("run_id", "batch", "measured_at", "run_order"):
+        raise DoEError(f"{name!r} is already a column of this workbook; pick another name")
+    seed = wb.seed() + 1 if params.seed is None else int(params.seed)
+    try:
+        update = add_doehlert_factor(
+            design,
+            name,
+            (float(lb), float(ub)),
+            center_points=_doehlert_center_points(wb, params.center_points),
+            limits=params.limits,
+            seed=seed,
+        )
+    except ValueError as e:
+        raise DoEError(str(e)) from e
+    return _write_doehlert_followup(
+        wb,
+        runs,
+        update,
+        output=Path(params.output),
+        force=params.force,
+        seed=seed,
+        operation="add-factor",
+        details={"added_factor": {"name": name, "lb": float(lb), "ub": float(ub)}},
+    )
+
+
+def _print_doehlert_followup(out: dict[str, Any]) -> None:
+    print(f"created workbook: {out['workbook_path']}  (from {out['previous_workbook']})")
+    if out["operation"] == "shift":
+        centre = ", ".join(f"{k}={v:g}" for k, v in out["new_center"].items())
+        how = f"best run #{out['best_run_id']}" if "best_run_id" in out else "as given"
+        print(f"  moved to:      {centre}  ({how})")
+    else:
+        f = out["added_factor"]
+        print(f"  added factor:  {f['name']} {f['lb']:g}..{f['ub']:g} (old runs at its midpoint)")
+    bounds = ", ".join(f"{k} {lo:g}..{hi:g}" for k, (lo, hi) in out["bounds"].items())
+    print(f"  region:        {bounds}")
+    print(f"  parameters:    {out['n_parameters']} ({', '.join(out['parameter_names'])})")
+    n_reused = len(out["reused_run_ids"])
+    print(
+        f"  reused:        {n_reused} run(s) copied from the old workbook "
+        f"({out['reused_measured']} already measured)"
+    )
+    if out.get("left_out_run_ids") and out["operation"] == "shift":
+        left = out["left_out_run_ids"]
+        print(f"  left behind:   {len(left)} old run(s) outside the new design (run_ids {left})")
+    if out["designs"]:
+        new_ids = out["new_run_ids"]
+        print(f"  new runs:      batch {out['batch']} (run_ids {min(new_ids)}-{max(new_ids)})")
+        keys = [k for k in out["designs"][0].keys() if k != "run_id"]
+        print("    run_id  " + "  ".join(f"{k:>10s}" for k in keys))
+        for row in out["designs"]:
+            cells = "  ".join(f"{float(row[k]):>10.4f}" for k in keys)
+            print(f"    {row['run_id']:>6d}  {cells}")
+    print(f"  next:          {out['next_command']}")
+
+
+def _limits_from_args(args) -> dict[str, tuple[float, float]] | None:
+    pairs = getattr(args, "limit", None) or []
+    return {name: (lo, hi) for name, lo, hi in pairs} or None
+
+
+def _cmd_shift(args) -> int:
+    try:
+        out = do_shift(
+            DoehlertShiftParams(
+                workbook=Path(args.workbook),
+                output=Path(args.output),
+                center=dict(args.center) if args.center else None,
+                to_best=args.to_best,
+                response=args.response,
+                center_points=args.center_points,
+                limits=_limits_from_args(args),
+                seed=args.seed,
+                force=bool(args.force),
+            )
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError) as e:
+        return _fail(args, str(e), workbook_path=args.workbook)
+    for _w in out.get("warnings", []):
+        print(f"warning: {_w}", file=sys.stderr)
+    if args.json:
+        print(_dump_json(out, indent=2))
+    else:
+        _print_doehlert_followup(out)
+    return 0
+
+
+def _cmd_add_factor(args) -> int:
+    try:
+        out = do_add_factor(
+            DoehlertAddFactorParams(
+                workbook=Path(args.workbook),
+                output=Path(args.output),
+                factor=args.input,
+                center_points=args.center_points,
+                limits=_limits_from_args(args),
+                seed=args.seed,
+                force=bool(args.force),
+            )
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError) as e:
+        return _fail(args, str(e), workbook_path=args.workbook)
+    for _w in out.get("warnings", []):
+        print(f"warning: {_w}", file=sys.stderr)
+    if args.json:
+        print(_dump_json(out, indent=2))
+    else:
+        _print_doehlert_followup(out)
+    return 0
+
+
 def _cmd_extend(args) -> int:
     try:
         out = do_extend(
@@ -5183,13 +5830,16 @@ def add_subparser(subparsers) -> None:
             sp.add_argument(
                 "--basis",
                 default=(
-                    "linear" if tmpl in ("latin-hypercube", "definitive-screening") else "quadratic"
+                    "linear"
+                    if tmpl in ("latin-hypercube", "maxpro", "uniform", "definitive-screening")
+                    else "quadratic"
                 ),
                 choices=("linear", "quadratic"),
                 help=(
                     "Regression model `discopt doe fit` will estimate from the "
                     "completed runs. Defaults to 'quadratic' for the response-surface "
-                    "designs and 'linear' for a Latin hypercube or definitive screening."
+                    "designs and 'linear' for the space-filling designs and definitive "
+                    "screening."
                 ),
             )
         if tmpl == "latin-hypercube":
@@ -5197,11 +5847,52 @@ def add_subparser(subparsers) -> None:
                 "--optimize",
                 dest="lhs_optimize",
                 default="discrepancy",
-                choices=("discrepancy", "maximin", "none"),
+                choices=("discrepancy", "maximin", "maxpro", "none"),
                 help=(
                     "Space-filling criterion: centered discrepancy (default), maximin "
-                    "distance, or none (a plain random Latin hypercube)."
+                    "distance, maxpro (maximum projection), or none (a plain random "
+                    "Latin hypercube)."
                 ),
+            )
+        if tmpl == "maxpro":
+            sp.add_argument(
+                "--latin",
+                dest="maxpro_latin",
+                action="store_true",
+                help=(
+                    "Keep the design a Latin hypercube (one run per stratum per "
+                    "factor, at the stratum midpoints). By default the best Latin "
+                    "hypercube is polished continuously, which spreads it further."
+                ),
+            )
+            sp.add_argument(
+                "--polish-iter",
+                dest="maxpro_polish_iter",
+                type=int,
+                default=None,
+                help=(
+                    "Iterations of the continuous polish (0 skips it). Each costs "
+                    "O(n^2 k); by default it runs for up to 200 runs and is skipped, "
+                    "with a warning, above that."
+                ),
+            )
+        if tmpl == "uniform":
+            sp.add_argument(
+                "--n-levels",
+                dest="ud_levels",
+                type=int,
+                default=None,
+                help=(
+                    "Levels per factor; must divide --n so every level is used "
+                    "equally often (default: --n, one level per run)."
+                ),
+            )
+            sp.add_argument(
+                "--discrepancy",
+                dest="ud_discrepancy",
+                default="centered",
+                choices=("centered", "wrap-around", "mixture"),
+                help="Uniformity measure to minimize (default centered).",
             )
         if tmpl == "definitive-screening":
             sp.add_argument(
@@ -5216,14 +5907,14 @@ def add_subparser(subparsers) -> None:
                 default=0,
                 help="Centre runs (default 1).",
             )
-        if tmpl in ("central-composite", "box-behnken"):
+        if tmpl in ("central-composite", "box-behnken", "doehlert"):
             sp.add_argument(
                 "--center-points",
                 type=int,
                 default=0,
                 help=(
                     "Replicated centre runs, for the pure-error estimate "
-                    "(default 4 for central-composite, 3 for box-behnken)."
+                    "(default 4 for central-composite, 3 for box-behnken and doehlert)."
                 ),
             )
         if tmpl == "central-composite":
@@ -5270,16 +5961,22 @@ def add_subparser(subparsers) -> None:
         _add_common_new_options(sp)
         # --n applies to parametric + optimize (initial batch) + latin-hypercube,
         # not to combinatorial designs (run count = levels/factors x replicates)
-        # nor to central-composite / box-behnken, whose run count follows from
+        # nor to central-composite / box-behnken / doehlert, whose run count follows from
         # the factor count and centre points. The optimize template needs >= 2
         # seed points to fit a surrogate.
         if tmpl not in COMBINATORIAL_TEMPLATES and tmpl not in (
             "central-composite",
             "box-behnken",
+            "doehlert",
             "definitive-screening",
         ):
             _add_run_count_option(
-                sp, default=4 if tmpl == "optimize" else (8 if tmpl == "latin-hypercube" else 1)
+                sp,
+                default=(
+                    4
+                    if tmpl == "optimize"
+                    else (8 if tmpl in ("latin-hypercube", "maxpro", "uniform") else 1)
+                ),
             )
         # --criterion / --n-starts govern the parametric D-optimal search only.
         if (
@@ -5506,6 +6203,77 @@ def add_subparser(subparsers) -> None:
     )
     _add_json(p_fold)
     p_fold.set_defaults(doe_func=_cmd_foldover)
+
+    # --- shift / add-factor (Doehlert follow-ups) ---
+    def _doehlert_followup_options(sp) -> None:
+        sp.add_argument("workbook", help="Path to the Doehlert campaign workbook.")
+        sp.add_argument("-o", "--output", required=True, help="Path of the new workbook to write.")
+        sp.add_argument(
+            "--center-points",
+            type=int,
+            default=None,
+            help="Centre runs in the new design (default: as in the source workbook).",
+        )
+        sp.add_argument(
+            "--limit",
+            action="append",
+            type=_parse_input_spec,
+            metavar="NAME:LO:HI",
+            help="Hard limit on a factor; new runs outside it are refused (repeatable).",
+        )
+        sp.add_argument(
+            "--seed",
+            type=int,
+            default=None,
+            help="Run-order seed for the new runs (default: the source's seed + 1).",
+        )
+        sp.add_argument("--force", action="store_true", help="Overwrite the output file.")
+        _add_json(sp)
+
+    p_shift = doe_sub.add_parser(
+        "shift",
+        help=(
+            "Move a Doehlert design to a new centre (e.g. its best run), reusing the "
+            "runs the two designs share. Writes a new workbook."
+        ),
+    )
+    _doehlert_followup_options(p_shift)
+    where = p_shift.add_mutually_exclusive_group(required=True)
+    where.add_argument(
+        "--center",
+        action="append",
+        type=_parse_kv_float,
+        metavar="NAME=VALUE",
+        help="The new centre, one factor at a time (repeatable). Must be a design point.",
+    )
+    where.add_argument(
+        "--to-best",
+        choices=("max", "min"),
+        help="Centre on the measured run with the largest (max) or smallest (min) response.",
+    )
+    p_shift.add_argument(
+        "--response",
+        default=None,
+        help="Response that --to-best ranks by (default: the first response).",
+    )
+    p_shift.set_defaults(doe_func=_cmd_shift)
+
+    p_addf = doe_sub.add_parser(
+        "add-factor",
+        help=(
+            "Add a factor to a Doehlert design, reusing every run already made "
+            "(they held the new factor at its midpoint). Writes a new workbook."
+        ),
+    )
+    _doehlert_followup_options(p_addf)
+    p_addf.add_argument(
+        "--input",
+        required=True,
+        type=_parse_input_spec,
+        metavar="NAME:LB:UB",
+        help="The new factor and its range; the old runs were made at (LB+UB)/2.",
+    )
+    p_addf.set_defaults(doe_func=_cmd_add_factor)
 
     # --- gui ---
     p_gui = doe_sub.add_parser(

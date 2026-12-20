@@ -250,9 +250,7 @@ def test_taguchi_errors(tmp_path):
         do_new(_params(tmp_path / "b.xlsx", "taguchi", levels=CONTROL, outer_array="L4"))
     with pytest.raises(DoEError, match="duplicate"):
         do_new(
-            _params(
-                tmp_path / "d.xlsx", "taguchi", levels=CONTROL, noise_levels={"C": ["x", "y"]}
-            )
+            _params(tmp_path / "d.xlsx", "taguchi", levels=CONTROL, noise_levels={"C": ["x", "y"]})
         )
 
 
