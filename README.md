@@ -214,6 +214,8 @@ discopt doe fit run.xlsx              # fit parameters to completed rows
 discopt doe anova run.xlsx           # ANOVA F-table (latin/factorial designs)
 discopt doe extend run.xlsx --n 4     # design the next batch
 discopt doe foldover screen.xlsx      # de-alias a 2-level screening design
+discopt doe shift dhl.xlsx -o next.xlsx --to-best max   # move a Doehlert design
+discopt doe add-factor dhl.xlsx -o big.xlsx --input S:10:30  # add a factor to one
 discopt doe optimize run.xlsx        # one active-learning round (optimize template)
 discopt doe gui run.xlsx              # Streamlit GUI (needs [gui] extra)
 ```
@@ -227,6 +229,16 @@ discopt doe new maxpro            -o mp.xlsx  --input T:300:400 --input P:1:5 --
 discopt doe new uniform           -o ud.xlsx  --input T:300:400 --input P:1:5 --n 12 --n-levels 4
 discopt doe new central-composite -o ccd.xlsx --input T:300:400 --input P:1:5
 discopt doe new box-behnken       -o bbd.xlsx --input T:300:400 --input P:1:5 --input F:0.1:2
+discopt doe new doehlert          -o dhl.xlsx --input T:300:400 --input P:1:5 --input F:0.1:2
+```
+
+A Doehlert campaign can be moved toward its best run, or given another factor,
+reusing the runs the two designs share. Each command writes a new workbook with
+those runs already filled in:
+
+```bash
+discopt doe shift      dhl.xlsx -o dhl2.xlsx --to-best max
+discopt doe add-factor dhl.xlsx -o dhl3.xlsx --input S:10:30
 ```
 
 `fit` estimates the recorded basis (`--basis linear|quadratic`) by least

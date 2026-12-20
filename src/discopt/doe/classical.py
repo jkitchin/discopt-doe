@@ -7,7 +7,7 @@ designs in :mod:`discopt.doe.design` — you reach for these when you want a
 standard, defensible design without committing to a parametric model first,
 and for those you reach for :func:`~discopt.doe.design.optimal_experiment`.
 
-Three families live here:
+Four families live here:
 
 Latin hypercube
     :func:`latin_hypercube_design` — stratified random sampling that puts
@@ -34,6 +34,14 @@ Box-Behnken
     on a common sphere, and the designs are rotatable or near-rotatable
     depending on the factor count.
 
+Doehlert
+    :func:`doehlert_design` — a uniform shell design: ``k**2 + k`` points
+    spread evenly over a sphere, every point equidistant from its nearest
+    neighbours, plus the centre. It fits a quadratic surface in close to the
+    minimum number of runs, gives the factors different numbers of levels
+    (so the hard-to-vary factor can get only three), and its regular lattice
+    lets a later design reuse runs when the region moves or a factor is added.
+
 Dependency note
 ---------------
 This module is deliberately numpy-and-scipy only: no jax, no base ``discopt``.
@@ -49,7 +57,7 @@ from __future__ import annotations
 import itertools
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -69,8 +77,8 @@ class ClassicalDesign:
     ----------
     kind : str
         Which generator produced this design: ``"latin-hypercube"``,
-        ``"central-composite"``, ``"box-behnken"``, ``"sobol"``, ``"halton"``,
-        ``"maxpro"`` or ``"uniform"``.
+        ``"central-composite"``, ``"box-behnken"``, ``"doehlert"``, ``"sobol"``,
+        ``"halton"``, ``"maxpro"`` or ``"uniform"``.
     factors : tuple of str
         Factor names, in input order.
     bounds : tuple of (float, float)
@@ -577,9 +585,548 @@ def box_behnken_design(
     )
 
 
+def _doehlert_simplex(k: int) -> np.ndarray:
+    """Vertices of a regular unit-edge simplex in ``k`` dimensions, one at the origin.
+
+    Built one vertex at a time: vertex ``i`` sits above the centroid of the
+    ``i`` vertices before it, at height ``sqrt((i + 1) / (2 i))`` along the new
+    axis, which keeps every edge at length 1. This is Doehlert's orientation,
+    and it is what gives the published level counts (5, 7, ..., 7, 3).
+    """
+    verts = np.zeros((k + 1, k), dtype=np.float64)
+    for i in range(1, k + 1):
+        verts[i, : i - 1] = verts[:i, : i - 1].mean(axis=0)
+        verts[i, i - 1] = math.sqrt((i + 1) / (2.0 * i))
+    return verts
+
+
+def doehlert_coded(k: int) -> np.ndarray:
+    """Return the ``k**2 + k`` non-centre points of a Doehlert design, coded.
+
+    The points are every pairwise difference ``v_i - v_j`` (``i != j``) of a
+    regular unit-edge simplex (Doehlert 1970), so they lie on the unit sphere
+    and each is at distance 1 from its nearest neighbours. Rows are sorted
+    lexicographically, which reproduces the order-independent content of the
+    published tables: for ``k = 2`` the hexagon ``(±1, 0)``, ``(±0.5, ±0.866)``.
+
+    Counting the centre, factor ``0`` takes 5 levels, the last factor 3, and
+    every factor between them 7.
+    """
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    verts = _doehlert_simplex(k)
+    pts = [verts[i] - verts[j] for i in range(k + 1) for j in range(k + 1) if i != j]
+    arr = np.array(pts, dtype=np.float64)
+    # Exact zeros, so a level count does not depend on round-off.
+    arr[np.abs(arr) < 1e-14] = 0.0
+    order = np.lexsort(arr.T[::-1])
+    return arr[order]
+
+
+def doehlert_design(
+    factors: Mapping[str, tuple[float, float]],
+    *,
+    center_points: int = 3,
+    seed: int | None = None,
+) -> ClassicalDesign:
+    """Build a Doehlert (uniform shell) design for a quadratic response surface.
+
+    The ``k**2 + k`` non-centre runs are spread evenly over a sphere: every
+    run is the same distance from its nearest neighbours, so the region is
+    covered uniformly. With two factors this is a regular hexagon around the
+    centre; with three, a cuboctahedron.
+
+    Parameters
+    ----------
+    factors : mapping name -> (lb, ub)
+        Continuous range per factor, 2 to 10 factors. **Order matters**: the
+        first factor gets 5 levels, the last gets 3, and every factor between
+        them gets 7. Put the factor you most want resolved in the middle and
+        the one that is hardest or costliest to change last.
+    center_points : int, default 3
+        Replicates at the centre. One is part of the design itself; more give
+        a pure-error estimate.
+    seed : int, optional
+        Run-order randomization seed.
+
+    Returns
+    -------
+    ClassicalDesign
+        ``kind="doehlert"``. Every run lies within ``(lb, ub)``, and each
+        factor's extreme coded levels land exactly on its bounds.
+
+    Notes
+    -----
+    Total runs are ``k**2 + k + center_points``: 9 for k=2, 15 for k=3 and 23
+    for k=4 at the default 3 centre points. A full quadratic has
+    ``(k + 1)(k + 2) / 2`` coefficients, so for 2 to 4 factors this needs as
+    few runs as a central composite or Box-Behnken design, or fewer.
+
+    Each factor is scaled to its bounds separately (the usual convention:
+    factor ``j``'s largest coded level ``c_j`` maps to ``ub``), so the sphere
+    becomes an ellipsoid in natural units. The design is not orthogonal, and
+    beyond two factors it is not rotatable; what it offers instead is uniform
+    coverage and a lattice that can be shifted or extended reusing old runs.
+
+    References
+    ----------
+    Doehlert, D. H. (1970). Uniform shell designs. *Journal of the Royal
+    Statistical Society, Series C*, 19(3), 231–239.
+
+    Examples
+    --------
+    >>> d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0)}, center_points=1)
+    >>> len(d)
+    7
+    """
+    names, lbs, ubs = _validate_factors(factors)
+    k = len(names)
+    if k < 2:
+        raise ValueError(
+            f"Doehlert designs support 2 to 10 factors, got {k}. One factor needs no "
+            "special design: three or more levels along its range fit a quadratic."
+        )
+    if k > 10:
+        raise ValueError(
+            f"Doehlert designs support 2 to 10 factors, got {k}. Beyond 10 the "
+            "k**2 + k runs grow faster than the quadratic needs; use an optimal "
+            "design (discopt.doe.design.optimal_experiment)."
+        )
+    if center_points < 1:
+        raise ValueError(f"center_points must be >= 1, got {center_points}")
+
+    shell = doehlert_coded(k)
+    coded = np.vstack([shell, np.zeros((center_points, k), dtype=np.float64)])
+    is_center = [False] * len(shell) + [True] * center_points
+
+    # Scale each factor by its own largest coded level so both extremes hit
+    # the bounds (the shell is symmetric, so max == -min).
+    extent = np.max(np.abs(shell), axis=0)
+    mid = (lbs + ubs) / 2.0
+    half = (ubs - lbs) / 2.0
+    values = mid + coded / extent * half
+
+    return _finalize(
+        "doehlert",
+        names,
+        lbs,
+        ubs,
+        values,
+        is_center=is_center,
+        seed=seed,
+    )
+
+
+@dataclass(frozen=True)
+class DoehlertUpdate:
+    """A Doehlert design moved or enlarged, with the runs it can reuse.
+
+    Returned by :func:`shift_doehlert` and :func:`add_doehlert_factor`.
+
+    Attributes
+    ----------
+    design : ClassicalDesign
+        The complete new design, ``kind="doehlert"``. Every row carries
+        ``reused`` (True when the point was already run) and ``source``, the
+        index into the previous design's ``rows`` of the run it reuses, or
+        None. Reused rows have ``run_order`` None and come last; the new runs
+        are numbered from 0 in randomized order. The design can be shifted or
+        enlarged again.
+    new_runs : list of dict
+        Factor-only dicts for the runs still to do, in run order, ready for
+        ``Workbook.append_runs``.
+    reused_runs : list of dict
+        Factor-only dicts for the runs the previous design already did.
+    offset : dict
+        How far the centre moved, per factor, in natural units. All zeros for
+        :func:`add_doehlert_factor`.
+    center : dict
+        The new design's centre, per factor, in natural units. For
+        :func:`shift_doehlert` this is ``new_center`` snapped onto the lattice.
+    left_out : list of int
+        Indices into the previous design's ``rows`` of the runs that are not a
+        point of the new design, so are not carried. Empty for
+        :func:`add_doehlert_factor` (unless a previous run was off the
+        lattice); for a shift, the runs the move leaves behind.
+    """
+
+    design: ClassicalDesign
+    new_runs: list[dict[str, float]]
+    reused_runs: list[dict[str, float]]
+    offset: dict[str, float]
+    center: dict[str, float] = field(default_factory=dict)
+    left_out: list[int] = field(default_factory=list)
+
+
+def _doehlert_frame(design: ClassicalDesign) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(mid, half, extent)``: natural = mid + coded / extent * half."""
+    k = len(design.factors)
+    lbs = np.array([lo for lo, _ in design.bounds], dtype=np.float64)
+    ubs = np.array([hi for _, hi in design.bounds], dtype=np.float64)
+    extent = np.max(np.abs(doehlert_coded(k)), axis=0)
+    return (lbs + ubs) / 2.0, (ubs - lbs) / 2.0, extent
+
+
+def _check_doehlert(design: ClassicalDesign, center_points: int, caller: str) -> None:
+    if design.kind != "doehlert":
+        raise ValueError(f"{caller} needs a Doehlert design, got kind={design.kind!r}")
+    if center_points < 1:
+        raise ValueError(f"center_points must be >= 1, got {center_points}")
+
+
+# Runs match a lattice point, and a requested centre snaps onto one, when every
+# coordinate is within this fraction of that factor's lattice step. The step is
+# the smallest gap between two levels of the factor, so 5% can never confuse two
+# lattice points, yet it absorbs the rounding of a value typed or formatted in a
+# spreadsheet (1.67 for 1.6667) for any sensible range.
+_LATTICE_TOL = 0.05
+
+
+def _doehlert_tolerance(k: int) -> np.ndarray:
+    """Per-factor matching tolerance in coded units for a ``k``-factor lattice.
+
+    Every coded coordinate of factor ``j`` on the lattice is an integer
+    multiple of the smallest non-zero ``|v_i[j]|`` over the simplex vertices,
+    so that is the factor's level step.
+    """
+    verts = np.abs(_doehlert_simplex(k))
+    steps = np.array(
+        [np.min(col[col > 1e-12]) for col in verts.T],
+        dtype=np.float64,
+    )
+    return _LATTICE_TOL * steps
+
+
+def _assemble_update(
+    names: tuple[str, ...],
+    coded: np.ndarray,
+    is_center: Sequence[bool],
+    previous: np.ndarray,
+    mid: np.ndarray,
+    half: np.ndarray,
+    extent: np.ndarray,
+    offset: np.ndarray,
+    lbs: np.ndarray,
+    ubs: np.ndarray,
+    tol: np.ndarray,
+    *,
+    limits: Mapping[str, tuple[float, float]] | None,
+    seed: int | None,
+) -> DoehlertUpdate:
+    """Match the new coded points against the previous runs and build the result.
+
+    ``coded`` and ``previous`` are in the same coded frame (the new design's
+    frame before the shift). A previous run matches a point when every
+    coordinate is within ``tol``. Each previous run is used once. Previous
+    runs left over that still match a point of the new design (replicates,
+    usually of the centre) are carried too, as extra rows: a measured run is
+    never dropped while it is part of the new design.
+    """
+    k = len(names)
+    if limits:
+        unknown = sorted(set(limits) - set(names))
+        if unknown:
+            raise ValueError(f"limits name unknown factor(s) {unknown}")
+        for name, pair in limits.items():
+            lo, hi = (float(pair[0]), float(pair[1]))
+            if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+                raise ValueError(f"limits for {name!r}: need finite lo < hi, got ({lo}, {hi})")
+
+    def matches(a: np.ndarray, b: np.ndarray) -> bool:
+        return bool(np.all(np.abs(a - b) <= tol))
+
+    unused = list(range(len(previous)))
+    sources: list[int | None] = []
+    for point in coded:
+        hit = next((idx for idx in unused if matches(previous[idx], point)), None)
+        if hit is not None:
+            unused.remove(hit)
+        sources.append(hit)
+
+    extra_points: list[np.ndarray] = []
+    extra_center: list[bool] = []
+    for idx in list(unused):
+        twin = next((i for i, point in enumerate(coded) if matches(previous[idx], point)), None)
+        if twin is not None:
+            extra_points.append(coded[twin])
+            extra_center.append(bool(is_center[twin]))
+            sources.append(idx)
+            unused.remove(idx)
+    if extra_points:
+        coded = np.vstack([coded, np.array(extra_points)])
+        is_center = [*is_center, *extra_center]
+
+    values = mid + coded / extent * half
+    # From the bounds, not mid +- half, so an unshifted factor keeps its
+    # bounds bit for bit.
+    new_lbs = lbs + offset
+    new_ubs = ubs + offset
+    values = np.where(np.abs(values - new_lbs) <= _BOUND_TOL, new_lbs, values)
+    values = np.where(np.abs(values - new_ubs) <= _BOUND_TOL, new_ubs, values)
+
+    if limits:
+        bad = []
+        for j, name in enumerate(names):
+            if name not in limits:
+                continue
+            lo, hi = (float(limits[name][0]), float(limits[name][1]))
+            for i, v in enumerate(values[:, j]):
+                if sources[i] is None and not lo - _BOUND_TOL <= v <= hi + _BOUND_TOL:
+                    bad.append(f"{name}={v:g} (limits {lo:g}..{hi:g})")
+        if bad:
+            raise ValueError("the new design leaves the limits: " + ", ".join(sorted(set(bad))))
+
+    rows: list[dict[str, object]] = []
+    for i, point in enumerate(values):
+        row: dict[str, object] = {names[j]: float(point[j]) for j in range(k)}
+        row["is_center"] = bool(is_center[i])
+        row["reused"] = sources[i] is not None
+        row["source"] = sources[i]
+        row["run_order"] = None
+        rows.append(row)
+
+    fresh = [i for i, src in enumerate(sources) if src is None]
+    order = list(range(len(fresh)))
+    random.Random(seed).shuffle(order)
+    for new_idx, pos in enumerate(order):
+        rows[fresh[pos]]["run_order"] = new_idx
+    rows.sort(key=lambda d: (d["run_order"] is None, d["run_order"] or 0))  # type: ignore[operator]
+
+    design = ClassicalDesign(
+        kind="doehlert",
+        factors=names,
+        bounds=tuple((float(lo), float(hi)) for lo, hi in zip(new_lbs, new_ubs)),
+        rows=rows,
+    )
+    factor_only = [{n: float(r[n]) for n in names} for r in rows]  # type: ignore[arg-type]
+    return DoehlertUpdate(
+        design=design,
+        new_runs=[f for f, r in zip(factor_only, rows) if not r["reused"]],
+        reused_runs=[f for f, r in zip(factor_only, rows) if r["reused"]],
+        offset={n: float(offset[j]) for j, n in enumerate(names)},
+        center={n: float(mid[j] + offset[j]) for j, n in enumerate(names)},
+        left_out=sorted(unused),
+    )
+
+
+def shift_doehlert(
+    design: ClassicalDesign,
+    new_center: Mapping[str, object],
+    *,
+    center_points: int = 3,
+    limits: Mapping[str, tuple[float, float]] | None = None,
+    seed: int | None = None,
+) -> DoehlertUpdate:
+    """Move a Doehlert design to a new centre, reusing the runs that still fit.
+
+    The points of a Doehlert design sit on a regular lattice, so when the
+    centre moves to one of the design's own runs, the new design shares
+    several points with the old one: the old centre, the new centre and the
+    runs next to both. Those need not be run again. A one-step move reuses
+    ``2k`` runs, which leaves 3 new runs for two factors and 7 for three
+    (plus any extra centre replicates).
+
+    The step sizes do not change: each factor keeps the coded-to-natural
+    scaling of ``design``, so the new region is the old one translated, and
+    some new runs fall outside the old bounds. That is the point of the move,
+    but pass ``limits`` if a factor cannot go past some value.
+
+    Previous runs are matched to the new design's points within 5% of each
+    factor's level step, so values rounded in a spreadsheet (1.67 for 1.6667)
+    still count as done. Every previous run that is a point of the new design
+    is carried, replicates included; the rest are listed in ``left_out``.
+
+    Parameters
+    ----------
+    design : ClassicalDesign
+        A design from :func:`doehlert_design`, or the ``.design`` of an
+        earlier :func:`shift_doehlert` or :func:`add_doehlert_factor`. Its
+        rows are taken to be the runs already done.
+    new_center : mapping name -> value
+        The new centre, in natural units. Usually the best run of ``design``,
+        and a design row can be passed as it is: keys that are not factors are
+        ignored. It must be a point of the design's lattice, which every run
+        of the design is. A point two or more steps away is allowed, but then
+        few or no runs are shared.
+    center_points : int, default 3
+        Centre replicates in the new design, at least. Centre runs already done
+        count towards them, and all of them are carried even when there are
+        more than this: a measured replicate is never dropped.
+    limits : mapping name -> (lo, hi), optional
+        Hard limits per factor. A ``ValueError`` names every new run that
+        falls outside them. Factors not listed are unlimited.
+    seed : int, optional
+        Run-order randomization seed for the new runs.
+
+    Returns
+    -------
+    DoehlertUpdate
+
+    Examples
+    --------
+    >>> d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0)}, center_points=1)
+    >>> s = shift_doehlert(d, {"T": 400.0, "P": 3.0}, center_points=1)
+    >>> len(s.new_runs), len(s.reused_runs)
+    (3, 4)
+    """
+    _check_doehlert(design, center_points, "shift_doehlert")
+    names = design.factors
+    k = len(names)
+    missing = [n for n in names if n not in new_center]
+    if missing:
+        raise ValueError(f"new_center is missing factor(s) {missing}")
+
+    mid, half, extent = _doehlert_frame(design)
+    try:
+        target = np.array([float(new_center[n]) for n in names], dtype=np.float64)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"new_center values must be numbers ({e})") from e
+    bad = [n for n, v in zip(names, target) if not math.isfinite(v)]
+    if bad:
+        raise ValueError(f"new_center must be finite; got {dict(zip(names, target.tolist()))}")
+    shift = (target - mid) / half * extent  # coded, in the old frame
+
+    # The lattice is spanned by the simplex vertices v_1..v_k (v_0 is the
+    # origin, and every shell point is a difference of two vertices). Snap to
+    # the nearest lattice point when the request is within a small fraction of
+    # a level step of it: values rounded in a spreadsheet still count.
+    tol = _doehlert_tolerance(k)
+    basis = _doehlert_simplex(k)[1:]
+    coef = np.linalg.solve(basis.T, shift)
+    snapped = np.round(coef) @ basis
+    if np.any(np.abs(snapped - shift) > tol):
+        raise ValueError(
+            "new_center is not a point of the design's lattice; pick one of the "
+            "design's runs (usually the best one)"
+        )
+    shift = snapped
+    if np.allclose(shift, 0.0, atol=1e-9):
+        raise ValueError("new_center is the current centre; there is nothing to shift")
+
+    shell = doehlert_coded(k) + shift
+    coded = np.vstack([shell, np.tile(shift, (center_points, 1))])
+    is_center = [False] * len(shell) + [True] * center_points
+    previous = (design.to_matrix() - mid) / half * extent
+    return _assemble_update(
+        names,
+        coded,
+        is_center,
+        previous,
+        mid,
+        half,
+        extent,
+        shift / extent * half,
+        np.array([lo for lo, _ in design.bounds], dtype=np.float64),
+        np.array([hi for _, hi in design.bounds], dtype=np.float64),
+        tol,
+        limits=limits,
+        seed=seed,
+    )
+
+
+def add_doehlert_factor(
+    design: ClassicalDesign,
+    name: str,
+    bounds: tuple[float, float],
+    *,
+    center_points: int = 3,
+    limits: Mapping[str, tuple[float, float]] | None = None,
+    seed: int | None = None,
+) -> DoehlertUpdate:
+    """Add a factor to a Doehlert design, reusing every run already done.
+
+    A ``k``-factor Doehlert design is the slice of the ``(k + 1)``-factor
+    design where the new factor sits at its centre, so all the old runs stay
+    in the new design and only ``2(k + 1)`` new runs are needed (plus any
+    extra centre replicates): 6 to go from two factors to three, 8 from three
+    to four.
+
+    The old runs must have been made with the new factor held at the midpoint
+    of ``bounds``. The new factor becomes the last one and gets 3 levels; the
+    factor that was last goes from 3 levels to 7. The old factors keep their
+    step sizes. Previous runs are matched as in :func:`shift_doehlert`, so
+    every replicate is carried.
+
+    Parameters
+    ----------
+    design : ClassicalDesign
+        A design from :func:`doehlert_design`, or the ``.design`` of an
+        earlier :func:`shift_doehlert` or :func:`add_doehlert_factor`. Its
+        rows are taken to be the runs already done.
+    name : str
+        The new factor's name. Must differ from the existing factors.
+    bounds : (float, float)
+        The new factor's range. Its midpoint must be the value the old runs
+        were made at.
+    center_points : int, default 3
+        Centre replicates in the new design, at least. Centre runs already done
+        count towards them, and all of them are carried even when there are
+        more than this: a measured replicate is never dropped.
+    limits : mapping name -> (lo, hi), optional
+        Hard limits per factor, checked on the new runs only.
+    seed : int, optional
+        Run-order randomization seed for the new runs.
+
+    Returns
+    -------
+    DoehlertUpdate
+        ``offset`` is all zeros.
+
+    Examples
+    --------
+    >>> d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0)}, center_points=1)
+    >>> a = add_doehlert_factor(d, "F", (0.1, 2.0), center_points=1)
+    >>> len(a.new_runs), len(a.reused_runs)
+    (6, 7)
+    """
+    _check_doehlert(design, center_points, "add_doehlert_factor")
+    names = design.factors
+    k = len(names)
+    if name in names:
+        raise ValueError(f"factor {name!r} is already in the design")
+    if k + 1 > 10:
+        raise ValueError("Doehlert designs support 2 to 10 factors; this would make 11")
+    new_names, new_lb, new_ub = _validate_factors({name: bounds})
+    del new_names
+
+    mid, half, extent = _doehlert_frame(design)
+    full_mid = np.append(mid, (new_lb[0] + new_ub[0]) / 2.0)
+    full_half = np.append(half, (new_ub[0] - new_lb[0]) / 2.0)
+    full_extent = np.max(np.abs(doehlert_coded(k + 1)), axis=0)
+    # The old factors' extents do not change when a factor is added.
+    if not np.allclose(full_extent[:k], extent):  # pragma: no cover - a construction invariant
+        raise AssertionError("Doehlert factor extents changed on adding a factor")
+
+    shell = doehlert_coded(k + 1)
+    coded = np.vstack([shell, np.zeros((center_points, k + 1), dtype=np.float64)])
+    is_center = [False] * len(shell) + [True] * center_points
+    previous_old = (design.to_matrix() - mid) / half * extent
+    previous = np.hstack([previous_old, np.zeros((len(previous_old), 1))])
+    return _assemble_update(
+        (*names, name),
+        coded,
+        is_center,
+        previous,
+        full_mid,
+        full_half,
+        full_extent,
+        np.zeros(k + 1),
+        np.array([lo for lo, _ in design.bounds] + [new_lb[0]], dtype=np.float64),
+        np.array([hi for _, hi in design.bounds] + [new_ub[0]], dtype=np.float64),
+        _doehlert_tolerance(k + 1),
+        limits=limits,
+        seed=seed,
+    )
+
+
 __all__ = [
     "ClassicalDesign",
+    "DoehlertUpdate",
+    "add_doehlert_factor",
     "box_behnken_design",
     "central_composite_design",
+    "doehlert_coded",
+    "doehlert_design",
     "latin_hypercube_design",
+    "shift_doehlert",
 ]

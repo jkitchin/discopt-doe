@@ -23,7 +23,7 @@ design type you want, {doc}`choosing-a-design` routes you there from the
 question you are trying to answer.
 
 - **Space-filling and response surface** — Latin hypercube, central composite,
-  Box-Behnken.
+  Box-Behnken, Doehlert.
 - **Screening and blocking** — 2-level factorial, Latin / Graeco-Latin /
   hyper-Graeco-Latin squares.
 - **Model-based optimal** — linear, 1-D polynomial, 2- and 3-factor response
@@ -67,6 +67,13 @@ responses differ across the levels of this factor?" is a different question,
 meaningful only for a design built out of levels, so the factor-level ANOVA is
 shown for the Latin-square family and 2-level factorials. Rows with no F-ratio
 have nothing to test and are left blank rather than marked insignificant.
+
+**Next Doehlert design.** A Doehlert workbook gets one more block after its
+fit: move the design onto the run with the highest (or lowest) response, or add
+a factor that was held fixed. Either downloads a new workbook in which every
+run the two designs share is already filled in, so only the new runs are left
+to do. The file you dropped is not changed. See {doc}`choosing-a-design` for
+when each move makes sense.
 
 Uploading also fills step 1 in with the design that workbook was built from —
 its template, factors and options, and a user-defined model's expression and

@@ -61,6 +61,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   basis on a 2-level uniform design), instead of leaving `fit` to report no
   standard errors.
 - New notebooks *Maximum Projection (MaxPro) Designs* and *Uniform Designs*.
+- **Doehlert (uniform shell) designs.** `doehlert_design(factors, center_points=3)`
+  and the `doehlert` template (`discopt doe new doehlert` and the browser app)
+  build a Doehlert design (Doehlert 1970) for 2–10 factors. It has
+  `k² + k` runs spread evenly over a sphere, plus the centre replicates. The
+  factors get different numbers of levels: 5 for the first, 3 for the last and 7
+  for any between them, so the hardest-to-change factor should be listed last.
+  Like the other classical designs, the workbook records a regression basis, so
+  `fit` and `extend` work on it directly. `doehlert_coded(k)` returns the coded
+  points.
+- **Moving a Doehlert design and adding a factor to it.**
+  `shift_doehlert(design, new_center)` moves the design to a new centre,
+  usually its best run. A one-step move reuses `2k` runs, which leaves 3 new
+  runs for two factors and 7 for three; step sizes are kept.
+  `add_doehlert_factor(design, name, bounds)` brings in a factor that was held
+  at the midpoint of `bounds`. It reuses every old run and adds `2(k + 1)` new
+  ones. Both return a `DoehlertUpdate` with `new_runs`, `reused_runs` and the
+  full `.design` (whose rows record which old run each reused point came from),
+  take `limits=` to refuse new runs past a hard limit, and can be chained.
+  Previous runs are matched within 5% of each factor's level step, so values
+  rounded in a spreadsheet still count as done, and a requested centre snaps
+  onto the lattice. Every previous run that is a point of the new design is
+  carried, replicates included (`center_points` is a minimum); the rest are
+  listed in `left_out`.
+- **`discopt doe shift` and `discopt doe add-factor`** do the same for a
+  campaign workbook. Each writes a new workbook: the shared runs are copied into
+  batch 1 with their responses, `measured_at` and bookkeeping columns, and the
+  new runs are batch 2. The source workbook is not changed. `shift` takes
+  `--center NAME=VALUE ...` or `--to-best max|min [--response NAME]`; it refuses
+  to move when the best run is already the centre, and suggests fitting the
+  quadratic instead. Both take `--center-points`, `--limit NAME:LO:HI` and
+  `--seed`. Every value to be copied is checked first, and the workbook is
+  written to a temporary file and moved into place, so a bad source cell names
+  its source run and leaves no file behind.
+- **The GUI and the browser app** offer both moves. The GUI shows a *Next
+  Doehlert design* panel for an open Doehlert workbook and switches to the new
+  workbook. The browser app shows the same block after analyzing a dropped
+  Doehlert workbook and downloads the new one.
+- `Workbook.record_responses(..., measured_at={run_id: value})` writes a given
+  `measured_at` instead of the current time, so copied measurements keep theirs.
 - **Adaptive ODE integration through diffrax** (prototype):
   `ode_experiment(..., method="diffrax")`, new optional extra
   `pip install 'discopt-doe[diffrax]'`. It uses an error-controlled adaptive

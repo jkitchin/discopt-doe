@@ -142,6 +142,7 @@ LINEAR_TEMPLATES = frozenset(
         "uniform",
         "central-composite",
         "box-behnken",
+        "doehlert",
         "definitive-screening",
     }
 )
@@ -154,6 +155,7 @@ CLASSICAL_TEMPLATES = frozenset(
         "uniform",
         "central-composite",
         "box-behnken",
+        "doehlert",
         "definitive-screening",
     }
 )
