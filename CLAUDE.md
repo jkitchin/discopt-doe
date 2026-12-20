@@ -46,7 +46,9 @@ Notes:
   `[tool.ruff] extend-exclude` in `pyproject.toml`).
 - **The same hooks run in CI** (the `lint` job in `.github/workflows/ci.yml` calls
   `uvx pre-commit run --all-files`), so local and CI enforcement never drift. Keep the ruff
-  `rev` in `.pre-commit-config.yaml` in sync with the ruff version uv resolves.
+  `rev` in `.pre-commit-config.yaml` equal to the `ruff==` pin in the `dev` dependency
+  group of `pyproject.toml`, which is what `make lint` (`uv run ruff`) uses. Before that
+  pin existed, `uv run ruff` silently fell through to whatever ruff was on `PATH`.
 - Some numerical tests (constrained optimal design via SLSQP) are BLAS/LAPACK-sensitive;
   a green **Linux CI** run is the authoritative gate. If a solver test fails only locally
   on macOS, reproduce it in CI before treating it as a real regression.

@@ -699,11 +699,22 @@ def compute_fim(
     if not np.all(np.isfinite(result.fim)):
         import warnings
 
+        if getattr(experiment, "method", None) == "diffrax":
+            # A diffrax solve that fails returns NaN by design (dynamic.py).
+            hint = (
+                "for an ODE experiment with method='diffrax', the adaptive solve failed: "
+                "raise max_steps, loosen rtol/atol, or use an implicit solver "
+                "('kvaerno5') for a stiff system, and see check_accuracy"
+            )
+        else:
+            hint = (
+                "for an ODE experiment, typically explicit RK4 on a stiff system -- use "
+                "more n_steps, method='trapezoid' or method='diffrax', and see "
+                "check_accuracy"
+            )
         warnings.warn(
             "the FIM has non-finite entries: the responses or their sensitivities "
-            "overflowed at this design (for an ODE experiment, typically explicit RK4 "
-            "on a stiff system -- use more n_steps or method='trapezoid', and see "
-            "check_accuracy).",
+            f"overflowed or the integration failed at this design ({hint}).",
             stacklevel=2,
         )
     return result

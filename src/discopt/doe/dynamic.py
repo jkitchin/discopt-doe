@@ -668,8 +668,10 @@ class ODEExperiment(Experiment):
                 **dict(solver_options or {}),
             )
             z_hat, success, message = sol.x, bool(sol.success), str(sol.message)
+            active_mask = sol.active_mask
         else:
             z_hat, success, message = np.array([]), True, "all parameters fixed"
+            active_mask = None
 
         theta_hat = {n: float(v) for n, v in zip(free, z_hat)} | fixed
         theta_hat = {n: theta_hat[n] for n in self.parameter_names}
@@ -686,10 +688,12 @@ class ODEExperiment(Experiment):
             )
         )
         fim = J.T @ J
-        try:
-            cov = np.linalg.inv(fim)
-        except np.linalg.LinAlgError:
-            cov = np.linalg.pinv(fim)
+        # As the base estimator: only free parameters (not fixed, not on a bound)
+        # are estimated, so only their FIM block is inverted (pinv if singular).
+        from discopt.doe._estimation import free_covariance, least_squares_active_bounds
+
+        active = least_squares_active_bounds(self.parameter_names, free, fixed, active_mask)
+        cov = free_covariance(fim, [n not in active for n in self.parameter_names])
         return EstimationResult(
             parameters=theta_hat,
             covariance=cov,
@@ -698,6 +702,7 @@ class ODEExperiment(Experiment):
             solve_result=_FitStatus(success=success, message=message),
             parameter_names=list(self.parameter_names),
             n_observations=len(idx),
+            active_bounds=active,
         )
 
 
