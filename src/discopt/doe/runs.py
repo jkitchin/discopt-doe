@@ -41,6 +41,8 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 from discopt.estimate import EstimationResult, Experiment, ExperimentModel
 
+from discopt.doe._estimation import free_covariance, least_squares_active_bounds
+
 __all__ = [
     "CampaignExperiment",
     "campaign_experiment",
@@ -428,7 +430,8 @@ class CampaignExperiment(Experiment):
             fixed_parameters=fixed_parameters,
             solver_options=solver_options,
         )
-        cov = _safe_inverse(fit["fim"])
+        active = fit["active_bounds"]
+        cov = free_covariance(fit["fim"], [n not in active for n in self.parameter_names])
         return EstimationResult(
             parameters=fit["theta"],
             covariance=cov,
@@ -437,6 +440,7 @@ class CampaignExperiment(Experiment):
             solve_result=_FitStatus(success=fit["success"], message=fit["message"]),
             parameter_names=self.parameter_names,
             n_observations=fit["n_obs"],
+            active_bounds=dict(active),
         )
 
 
@@ -602,8 +606,10 @@ def _weighted_fit(
             **dict(solver_options or {}),
         )
         z_hat, success, message = np.asarray(sol.x), bool(sol.success), str(sol.message)
+        active_mask = sol.active_mask
     else:
         z_hat, success, message = np.zeros(0), True, "all parameters fixed"
+        active_mask = None
     theta_hat = {n: float(v) for n, v in zip(names, np.asarray(theta_of(jnp.asarray(z_hat))))}
     r = np.asarray(res_j(jnp.asarray(z_hat)))
 
@@ -617,6 +623,7 @@ def _weighted_fit(
         "free": free,
         "J": J,
         "fim": J.T @ J,
+        "active_bounds": least_squares_active_bounds(names, free, fixed, active_mask),
         "deviance": float(r @ r),
         "residuals": r / np.asarray(wts),
         "n_obs": len(idx),

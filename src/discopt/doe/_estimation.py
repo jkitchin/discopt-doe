@@ -309,10 +309,7 @@ def _result_at(
         sig.append(float(em.measurement_error[rn]))
     w = np.asarray(reps) / np.asarray(sig) ** 2
     fim = J.T @ (w[:, None] * J)
-    try:
-        cov = np.linalg.inv(fim)
-    except np.linalg.LinAlgError:
-        cov = np.linalg.pinv(fim)
+    cov = free_covariance(fim)
     return EstimationResult(
         parameters={n: float(theta[n]) for n in names},
         covariance=cov,
@@ -322,6 +319,55 @@ def _result_at(
         parameter_names=names,
         n_observations=int(sum(reps)),
     )
+
+
+def free_covariance(fim: np.ndarray, free: Sequence[bool] | None = None) -> np.ndarray:
+    """Covariance from a FIM the way :func:`discopt.estimate.estimate_parameters` builds it.
+
+    Only the *free* parameters (not fixed, not on a bound) are estimated, so
+    only their block of the FIM is inverted; the other rows and columns are
+    NaN. A rank-deficient block gets the pseudo-inverse. ``np.linalg.inv`` of a
+    numerically singular matrix rarely raises: it returns huge variances whose
+    sign depends on round-off (negative on some BLAS builds), which is why a
+    ``try: inv / except: pinv`` is not enough.
+    """
+    fim = np.asarray(fim, dtype=float)
+    p = fim.shape[0]
+    mask = np.ones(p, dtype=bool) if free is None else np.asarray(free, dtype=bool)
+    cov = np.full((p, p), np.nan)
+    idx = np.flatnonzero(mask)
+    if idx.size:
+        block = fim[np.ix_(idx, idx)]
+        if not np.all(np.isfinite(block)):
+            return cov
+        rank = int(np.linalg.matrix_rank(block, hermitian=True))
+        if rank < idx.size:
+            cov_ff = np.linalg.pinv(block, hermitian=True)
+        else:
+            cov_ff = np.linalg.inv(block)
+        cov[np.ix_(idx, idx)] = cov_ff
+    return cov
+
+
+def least_squares_active_bounds(
+    names: Sequence[str],
+    free: Sequence[str],
+    fixed: Mapping[str, float],
+    active_mask: Sequence[int] | None,
+) -> dict[str, str]:
+    """``{name: "fixed" | "lower" | "upper"}``, as the base estimator's ``active_bounds``.
+
+    ``active_mask`` is ``scipy.optimize.least_squares``'s (one entry per free
+    parameter: -1 lower bound active, +1 upper, 0 interior).
+    """
+    out = {n: "fixed" for n in names if n in fixed}
+    if active_mask is not None:
+        for n, a in zip(free, active_mask):
+            if a < 0:
+                out[n] = "lower"
+            elif a > 0:
+                out[n] = "upper"
+    return {n: out[n] for n in names if n in out}
 
 
 def _distinct(a: Mapping[str, float], b: Mapping[str, float], rtol: float = 1e-2) -> bool:

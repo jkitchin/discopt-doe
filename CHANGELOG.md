@@ -8,32 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **`identification_report(fit)`**: the statistics that decide whether a fitted model
-  is identified. It reports, per parameter, a t-test of `θ/se` against
-  `t(1-α/2, N-p)`, the `1-α` confidence interval, its relative half-width and the
-  p-value. It runs a chi-square adequacy (lack-of-fit) test of the weighted residual
-  sum of squares against `χ²(1-α, N-p)`, gives the reduced chi-square, flags pairs
-  correlated above 0.95, and notes parameters left on a bound. Works on any
-  `EstimationResult` (base estimator, `ODEExperiment.estimate`, campaign fits).
-  Options: `alpha`, `correlation_threshold`, and `scale_by_chi2` for errors known
-  only up to a common factor. `.summary()` prints a table and `.to_dict()` gives
-  JSON. `discopt doe fit` now uses it and also reports the chi-square p-value, the
-  adequacy verdict and highly correlated pairs.
-
-### Changed
-- `compute_fim`'s warning about a non-finite FIM gives diffrax-specific advice
-  (raise `max_steps`, loosen `rtol`/`atol`, use an implicit solver) for
-  `method="diffrax"`, instead of the RK4 advice.
-- `ruff==0.15.13` is pinned in the `dev` group, matching the pre-commit hook.
-  Before this, `make lint` used any ruff on `PATH` and could disagree with CI.
-
-### Tests
-- The diffrax A→B→C FIM test uses forward mode (`ODEExperiment.fim`): about 6 s
-  instead of about 75 s. The time was `compute_fim`'s reverse-mode compile through
-  `DirectAdjoint` (about 40 s), not the tight tolerance. Reverse mode stays covered
-  by the decay test.
-
-### Added
+- **`identification_report(fit)`**: the standard post-fit checks of model-based
+  design (Franceschini & Macchietto 2008). Per parameter it gives a t-test of
+  `θ/se` against `t(1-α/2, N-p)`, the `1-α` confidence interval, its relative
+  half-width and the p-value. For the fit it runs a chi-square adequacy
+  (lack-of-fit) test of the weighted residual sum of squares against
+  `χ²(1-α, N-p)` and gives the reduced chi-square. It also checks the **rank** of
+  the free parameters' Fisher information (in units relative to `|θ|`), so
+  parameters in a direction the data cannot see are reported *not identifiable*,
+  whatever a pseudo-inverse or a round-off-dominated inverse says about their
+  standard errors. It flags pairs correlated above 0.95, and parameters fixed or
+  on a bound. Works on any `EstimationResult` (the base estimator,
+  `ODEExperiment.estimate`, campaign fits). Options: `alpha`,
+  `correlation_threshold`, `singular_rtol`, and `scale_by_chi2` for errors known
+  only up to a common factor. The default Student-t quantile is conservative when
+  the declared errors are right; the docstring explains this. `.summary()` prints
+  a table, `.to_dict()` gives JSON, and the result is immutable.
+  `discopt doe fit` now uses it: its JSON gains `chi_square_p_value`, `adequate`
+  and `high_correlations`, its `warnings` are the report's (lack of fit,
+  unidentifiable parameters, no residual dof, ...), and the text output prints
+  the adequacy verdict and correlated pairs. A new cell in the
+  *Identifiability and Estimability* notebook shows the report.
 - **Adaptive ODE integration through diffrax** (prototype):
   `ode_experiment(..., method="diffrax")`, new optional extra
   `pip install 'discopt-doe[diffrax]'`. It uses an error-controlled adaptive
@@ -48,6 +43,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `check_accuracy` compares against tolerances 100x tighter. On Robertson
   kinetics, where RK4 and the trapezoid rule give NaN even at 400 steps, the
   sensitivities match a Radau plus central-difference reference to about 1e-9.
+
+### Changed
+- `ODEExperiment.estimate` and campaign fits (`campaign_experiment(...).estimate`,
+  used by `discopt doe fit`) now fill in `active_bounds` (`"fixed"`, `"lower"`,
+  `"upper"`, from `least_squares`' active set) and invert only the free
+  parameters' FIM block, with NaN rows for the others, as
+  `discopt.estimate.estimate_parameters` does. A rank-deficient block gets the
+  pseudo-inverse. Before this, `inv` of a numerically singular FIM returned
+  round-off variances (negative on some BLAS builds), and a fixed parameter got a
+  standard error as if it had been estimated. `fim` is unchanged (all parameters).
+- `compute_fim`'s warning about a non-finite FIM gives diffrax-specific advice
+  (raise `max_steps`, loosen `rtol`/`atol`, use an implicit solver) for
+  `method="diffrax"`, instead of the RK4 advice.
+- `ruff==0.15.13` is pinned in the `dev` group, matching the pre-commit hook.
+  Before this, `make lint` used any ruff on `PATH` and could disagree with CI.
+
+### Tests
+- The diffrax A→B→C FIM test uses forward mode (`ODEExperiment.fim`): about 6 s
+  instead of about 75 s. The time was `compute_fim`'s reverse-mode compile through
+  `DirectAdjoint` (about 40 s), not the tight tolerance. Reverse mode stays covered
+  by the decay test. Its tight-tolerance check is now `rtol=1e-8` (was 1e-7); the
+  measured error is about 1e-10.
 
 ## [0.8.0] - 2026-12-19
 

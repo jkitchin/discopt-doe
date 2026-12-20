@@ -61,7 +61,7 @@ def test_statistics_match_scipy() -> None:
     assert rep.reduced_chi2 == pytest.approx(1.2)
     assert rep.adequate is True
     assert rep.correlation[0, 1] == pytest.approx(0.0018 / (0.1 * 0.04))
-    assert rep.high_correlations == []
+    assert rep.high_correlations == ()
 
 
 def test_alpha_changes_intervals_and_tests() -> None:
@@ -174,8 +174,14 @@ def test_wrong_model_fails_adequacy() -> None:
     assert any("lack of fit" in w for w in rep.warnings)
 
 
-def test_invisible_parameter_is_not_significant() -> None:
-    """Only the product a*b enters the model: the pair is perfectly correlated."""
+def test_invisible_parameter_is_not_identifiable() -> None:
+    """Only the product a*b enters the model: the FIM has rank 1.
+
+    The verdict must come from the FIM's rank, not from the covariance, whose
+    diagonal for a singular FIM depends on how (and on which BLAS) it was
+    inverted: on macOS arm64 ``inv`` gave negative variances, so a test on the
+    correlation alone failed there.
+    """
     exp = ode_experiment(
         lambda t, x, p, u: {"A": -p["a"] * p["b"] * x["A"]},
         states={"A": 1.0},
@@ -184,8 +190,138 @@ def test_invisible_parameter_is_not_significant() -> None:
         sample_times=[0.5, 1.0, 2.0, 4.0],
         measurement_error=SIGMA,
     )
-    fit = exp.estimate(_noisy(exp, {"a": 1.0, "b": 0.5}, seed=3))
+    rep = identification_report(exp.estimate(_noisy(exp, {"a": 1.0, "b": 0.5}, seed=3)))
+    assert rep.identifiable is False and rep.fim_rank == 1
+    assert rep.unidentifiable == ("a", "b")
+    assert rep.insignificant == ["a", "b"] and not rep.all_significant
+    assert any("rank 1" in w and "diagnose_identifiability" in w for w in rep.warnings)
+
+
+def _product_fim():
+    """The review's reproducer: y = exp(-a b t), FIM eigenvalues [-4e-14, 1.7e4]."""
+    t = np.array([0.5, 1.0, 2.0, 4.0])
+    a, b = 1.0, 0.5
+    y = np.exp(-a * b * t)
+    J = np.column_stack([-b * t * y, -a * t * y]) / SIGMA
+    return J.T @ J
+
+
+@pytest.mark.parametrize(
+    "cov",
+    [
+        np.linalg.pinv(_product_fim()),  # the base estimator: finite, *small* errors
+        np.array([[-1.1e11, 5.5e10], [5.5e10, -2.8e10]]),  # inv() on macOS arm64
+        np.array([[1.8e11, -9.2e10], [-9.2e10, 4.6e10]]),  # inv() on Linux
+    ],
+    ids=["pinv", "inv-negative", "inv-positive"],
+)
+def test_singular_fim_verdict_does_not_depend_on_the_inverse(cov) -> None:
+    res = _result(
+        parameters={"a": 1.0, "b": 0.5},
+        covariance=cov,
+        fim=_product_fim(),
+        objective=14.0,
+        n_observations=16,
+    )
+    rep = identification_report(res)
+    assert rep.identifiable is False and rep.fim_rank == 1
+    assert not rep["a"].significant and not rep["b"].significant
+    assert not rep["a"].identifiable and np.isnan(rep["a"].std_error)
+    assert "not identifiable" in rep.summary()
+
+
+def test_rank_check_is_unit_independent() -> None:
+    """A well-determined pair at very different scales is not 'singular'."""
+    fim = np.diag([1e-12, 1e12])  # se: 1e6 on theta=1e7, 1e-6 on theta=1e-5
+    res = _result(
+        parameters={"a": 1e7, "b": 1e-5},
+        covariance=np.linalg.inv(fim),
+        fim=fim,
+        objective=10.0,
+    )
+    rep = identification_report(res)
+    assert rep.identifiable is True and rep.fim_rank == 2
+
+
+def _abc():
+    return ode_experiment(
+        lambda t, x, p, u: {
+            "A": -p["k1"] * x["A"],
+            "B": p["k1"] * x["A"] - p["k2"] * x["B"],
+        },
+        states={"A": 1.0, "B": 0.0},
+        parameters={"k1": 0.8, "k2": (0.5, 0.5, 10.0)},  # k2's lower bound above the truth
+        measured=["A", "B"],
+        sample_times=[0.5, 1.0, 2.0, 4.0, 6.0, 8.0],
+        measurement_error=SIGMA,
+        n_steps=80,
+    )
+
+
+def test_ode_fit_marks_fixed_parameters() -> None:
+    exp = _consecutive()
+    fit = exp.estimate(_noisy(exp, {"k1": 0.8, "k2": 0.3}, seed=4), fixed_parameters={"k2": 0.3})
+    assert fit.active_bounds == {"k2": "fixed"}
+    assert np.isnan(fit.covariance[1]).all() and np.isfinite(fit.covariance[0, 0])
     rep = identification_report(fit)
-    assert rep.insignificant == ["a", "b"]
-    ((p, q, rho),) = rep.high_correlations
-    assert (p, q) == ("a", "b") and rho == pytest.approx(-1.0, abs=1e-3)
+    assert rep.dof == 48 - 1
+    assert rep["k2"].on_bound == "fixed" and not rep["k2"].significant
+    assert rep["k1"].significant
+
+
+def test_ode_fit_marks_parameter_on_bound() -> None:
+    truth = _consecutive()
+    fit = _abc().estimate(_noisy(truth, {"k1": 0.8, "k2": 0.3}, seed=5))
+    assert fit.parameters["k2"] == pytest.approx(0.5)
+    assert fit.active_bounds == {"k2": "lower"}
+    rep = identification_report(fit)
+    assert rep["k2"].on_bound == "lower" and not rep["k2"].significant
+    assert any("on a bound" in w for w in rep.warnings)
+
+
+def test_campaign_fit_marks_fixed_parameters() -> None:
+    from discopt.doe.runs import campaign_experiment
+
+    exp = ode_experiment(
+        lambda t, x, p, u: {"A": -p["k"] * x["A"], "B": p["k"] * x["A"] - p["j"] * x["B"]},
+        states={"A": "A0", "B": 0.0},
+        parameters={"k": 0.8, "j": 0.3},
+        measured=["A", "B"],
+        sample_times=[1.0, 3.0],
+        design_inputs={"A0": (0.1, 5.0)},
+        measurement_error=SIGMA,
+    )
+    runs = [{"A0": 1.0}, {"A0": 2.0}]
+    camp = campaign_experiment(exp, runs)
+    data = {k: v for k, v in camp.predict({"k": 0.8, "j": 0.3}).items()}
+    fit = camp.estimate(data, fixed_parameters={"j": 0.3})
+    assert fit.active_bounds == {"j": "fixed"}
+    assert identification_report(fit)["j"].on_bound == "fixed"
+
+
+def test_degenerate_inputs() -> None:
+    nan_obj = identification_report(_result(objective=float("nan")))
+    assert nan_obj.adequate is None and any("not finite" in w for w in nan_obj.warnings)
+    assert not any("lack of fit" in w for w in nan_obj.warnings)
+
+    no_dof = identification_report(_result(n_observations=1, objective=0.0))
+    assert not no_dof.all_significant and no_dof.insignificant == ["a", "b"]
+
+    zero = identification_report(_result(covariance=np.array([[0.0, 0.0], [0.0, 0.0016]])))
+    assert not zero["a"].significant and any("zero variance" in w for w in zero.warnings)
+
+    with pytest.raises(ValueError, match="shape"):
+        identification_report(_result(covariance=np.eye(3)))
+    with pytest.raises(ValueError, match="shape"):
+        identification_report(_result(covariance=np.float64(1.0)))
+    with pytest.raises(ValueError, match="mapping"):
+        identification_report(_result(parameters=np.array([2.0, 0.05])))
+
+
+def test_correlation_clipped_and_report_immutable() -> None:
+    cov = np.array([[1.0, 1.0000001], [1.0000001, 1.0]])
+    rep = identification_report(_result(covariance=cov))
+    assert np.nanmax(np.abs(rep.correlation)) <= 1.0
+    assert isinstance(rep.warnings, tuple) and isinstance(rep.parameters, tuple)
+    with pytest.raises(ValueError):
+        rep.correlation[0, 1] = 0.0

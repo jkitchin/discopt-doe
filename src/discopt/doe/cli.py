@@ -1665,17 +1665,9 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
     )
     wb.save()
 
-    warnings_out: list[str] = []
-    if dof <= 0:
-        warnings_out.append(
-            f"{n_obs} measured value(s) for {n_p} parameter(s): no residual degrees of "
-            "freedom, so the confidence intervals rest entirely on the declared errors."
-        )
-    if not converged:
-        warnings_out.append(
-            "the least-squares solver did not report convergence: "
-            f"{getattr(est.solve_result, 'message', '')}"
-        )
+    # The report already covers no residual dof, non-convergence, lack of fit,
+    # unidentifiable parameters and parameters on bounds.
+    warnings_out = list(report.warnings)
 
     sign, logdet = np.linalg.slogdet(fim)
     return {
@@ -3635,6 +3627,19 @@ def _cmd_fit(args) -> int:
         print(f"  objective:    {out['objective']:.6g}")
         if out.get("reduced_chi_square") is not None and math.isfinite(out["reduced_chi_square"]):
             print(f"  reduced chi2: {out['reduced_chi_square']:.4g}")
+        if "adequate" in out:
+            p_chi = out.get("chi_square_p_value")
+            p_s = (
+                f" (chi-square p = {p_chi:.3g})"
+                if p_chi is not None and math.isfinite(p_chi)
+                else ""
+            )
+            verdict = {True: "yes", False: "NO (lack of fit)", None: "not testable"}[
+                out["adequate"]
+            ]
+            print(f"  adequate:     {verdict}{p_s}")
+        for a, b, r in out.get("high_correlations") or []:
+            print(f"  correlated:   {a} / {b}: {r:+.3f}")
         print(f"  log-det FIM:  {out['log_det_fim']:.6g}")
         fs = out.get("summary") or {}
         p_lof = fs.get("lack_of_fit_p_value")
