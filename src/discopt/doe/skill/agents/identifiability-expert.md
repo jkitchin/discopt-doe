@@ -36,6 +36,12 @@ diag = diagnose_identifiability(experiment, param_values)
 # vif, correlation_matrix, log_eigenvalue_spectrum, normalized_log_spectrum,
 # null_space, standard_errors, warnings, problematic_parameters.
 
+# After a fit: t-tests, CIs, chi-square adequacy, FIM rank, correlated pairs.
+# Post-fit verdict; diagnose_identifiability explains *which* combination fails.
+from discopt.doe import identification_report
+report = identification_report(fit)          # any EstimationResult
+# report.adequate, .all_significant, .identifiable, .unidentifiable, .warnings
+
 # Profile likelihood for one parameter
 prof = profile_likelihood(experiment, data, "k",
                           confidence_level=0.95,

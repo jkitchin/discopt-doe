@@ -102,5 +102,5 @@ The MBDoE taxonomy, FIM/Cramér-Rao theory, and the sloppy-model picture (long f
 - **Identifiability (structural / practical, profile likelihood)** → `identifiability-expert`.
 - **Estimability ranking, Yao, Brun collinearity, D-optimal subset** → `estimability-expert`.
 - **Designing to distinguish rival models** → `model-discrimination-expert`.
-- **Fitting parameters, interpreting CIs, regression diagnostics** → fit with `discopt.estimate.estimate_parameters` directly.
+- **Fitting parameters, interpreting CIs, regression diagnostics** → fit with `discopt.estimate.estimate_parameters` (or `ODEExperiment.estimate`), then read `identification_report(fit)`: t-tests, confidence intervals, chi-square adequacy, FIM rank and correlated pairs in one place.
 - **Underlying NLP or solver failing / slow** → consult the core `discopt` optimization docs.

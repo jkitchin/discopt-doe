@@ -188,6 +188,18 @@ diag = diagnose_identifiability(experiment, param_values)
 est = estimability_rank(experiment, param_values)
 ```
 
+And after every fit, the identification report: t-tests and confidence intervals
+per parameter, a chi-square adequacy (lack-of-fit) test, a FIM rank check that
+flags unidentifiable parameters, and highly correlated pairs:
+
+```python
+from discopt.doe import identification_report
+
+report = identification_report(fit)   # any EstimationResult, e.g. exp.estimate(data)
+print(report.summary())
+report.adequate, report.all_significant, report.identifiable
+```
+
 ## Command line
 
 Installing this package adds the `doe` subcommand to the base discopt CLI
