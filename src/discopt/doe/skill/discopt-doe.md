@@ -6,8 +6,9 @@ description: >-
   conditions for a model with unknown parameters, or *targeted* designs that
   make only chosen quantities precise (some parameters, a formula, a prediction
   at an operating point) with tolerances, certified efficiency and robustness.
-  Supports sequential/active-learning DoE. Use to decide which experiments to
-  run next; use /estimate to fit parameters from data.
+  Supports sequential/active-learning DoE, and screening more factors than
+  runs (supersaturated designs analysed with the Lasso). Use to decide which
+  experiments to run next; use /estimate to fit parameters from data.
 license: EPL-2.0
 argument-hint: '[model + design vars + nominal params, e.g. "y=A*exp(-Ea/(R*T)) design T in [300,500]"]'
 allowed-tools: Read Grep Glob Bash Write
@@ -294,6 +295,47 @@ for r in history:
     print(f"  CI widths: { {k: f'{hi-lo:.4f}' for k, (lo,hi) in ci.items()} }")
     print(f"  Next design: {r.design.design}")
 ```
+
+## Supersaturated screening mode
+
+Use this when the user has **more candidate factors than runs they can
+afford** (e.g. 20 factors, 12 runs) and expects only a few to matter. Python
+API only; there is no workbook template for it yet.
+
+```python
+from discopt.doe import supersaturated_design, supersaturated_metrics, lasso_screening
+
+factors = {f"x{i}": (-1, 1) for i in range(22)}   # (low, high); strings allowed
+d = supersaturated_design(factors, n_runs=12, seed=0)
+m = supersaturated_metrics(d)    # e_s2, max_abs_s, lower_bound, efficiency, balanced
+# ... run the experiments, then put the response in each row: r["y"] = ...
+res = lasso_screening(d, "y")    # Lasso path + AICc + pruning (prune=0.01)
+res.active                       # factors kept, largest effect first
+res.dropped                      # chosen by the Lasso, then pruned
+res.effects                      # least-squares refit: effect, se, t, p, lasso_effect
+```
+
+- `n_runs` must be even, at least 4, and at most the number of factors. With
+  fewer factors than runs, use `plackett_burman_design` instead.
+- Run counts of 6, 10 or 12 with up to `2n - 2` factors start from Lin's
+  half-Plackett-Burman construction and usually reach `efficiency == 1.0`
+  (the E(s²) lower bound). Report `efficiency` and `max_abs_s`; a
+  `max_abs_s` near `n_runs` means two factors are hard to tell apart.
+- Size the design so you expect **at most about `n_runs // 4` active
+  factors**. Power falls to about half at `n_runs // 3` (the default
+  `max_active`), so if more could matter, recommend more runs.
+- `prune=None` keeps every factor the Lasso + AICc chose: more power, but
+  typically one or more inert factors per experiment. A lower `prune` (e.g.
+  `0.05 / k`) gives fewer false positives and less power. `selection="bic"`
+  or `"ebic"` replace AICc.
+- `effect` is HIGH mean minus LOW mean, as in `effects_estimates`. The refit
+  `p` values ignore the selection step, so present them as a ranking, not a
+  significance test. Do not use `effects_estimates` or `anova_report` on a
+  supersaturated design: its columns are not orthogonal.
+- Always recommend a small **confirmation experiment** on the selected
+  factors (e.g. a fractional factorial), since a missed or spurious factor
+  is likely when effects are small relative to noise.
+- Worked example: `docs/notebooks/supersaturated-designs.ipynb`.
 
 ## Constraints
 

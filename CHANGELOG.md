@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs a balanced coordinate exchange with random restarts. Designs with fully
   aliased columns are rejected. `supersaturated_metrics` reports E(s²),
   `max |s_ij|` and the efficiency against the Nguyen / Tang & Wu lower bound.
+- **`lasso_screening`** analyses a supersaturated (or any two-level) design. It
+  fits the Lasso path, picks the active set by AICc (`selection="bic"` or
+  `"ebic"` also offered), prunes factors whose refit p-value exceeds `prune`
+  (default 0.01), and refits the survivors by least squares for unshrunken
+  effects. The result carries the path, the criterion, the pruned factors and
+  `predict()`. No scikit-learn needed.
+- New notebook *Supersaturated Designs* (`scripts/build_supersaturated_notebook.py`),
+  a section in *Choosing a design*, and supersaturated-screening guidance in the
+  bundled `/discopt-doe` skill and the `doe-expert` agent.
 
 ## [0.8.0] - 2026-12-19
 
