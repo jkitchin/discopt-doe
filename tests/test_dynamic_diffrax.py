@@ -340,36 +340,101 @@ def test_numpy_integer_max_steps_is_accepted() -> None:
     _decay(max_steps=np.int64(100))
 
 
-def test_refine_uses_a_finite_difference_step_above_the_solver_noise(monkeypatch) -> None:
-    """Issue 93: scipy's default 1.5e-8 step measures diffrax's error, not the slope."""
+def _spy_on_minimize(monkeypatch) -> list:
     import discopt.doe.design as design_mod
-
-    exp = _decay()
-    assert design_mod._adaptive_solver_fd_step(exp) == pytest.approx(np.sqrt(exp.rtol))
-    assert design_mod._adaptive_solver_fd_step(_decay(method="rk4")) is None
-    from discopt.doe.fim import ParameterScaledExperiment
-
-    wrapped = ParameterScaledExperiment(exp, np.array([0.5]))
-    assert design_mod._adaptive_solver_fd_step(wrapped) == pytest.approx(np.sqrt(exp.rtol))
 
     seen = []
     real_minimize = design_mod.minimize
 
     def spy(fun, x0, **kw):
-        seen.append((np.asarray(x0, dtype=float).copy(), kw.get("bounds"), kw))
+        seen.append((np.asarray(x0, dtype=float).copy(), kw))
         return real_minimize(fun, x0, **kw)
 
     monkeypatch.setattr(design_mod, "minimize", spy)
+    return seen
+
+
+def test_refine_follows_the_exact_gradient_through_the_solver(monkeypatch) -> None:
+    """Issue 93: scipy's default 1.5e-8 step measures diffrax's error, not the slope."""
+    seen = _spy_on_minimize(monkeypatch)
+    design = optimal_experiment(
+        _decay(), {"k": 0.5}, {"t1": (0.05, 10.0)}, n_starts=1, initial_designs=[{"t1": 5.0}]
+    )
+    assert design.design["t1"] == pytest.approx(2.0, rel=1e-4)
+    x0, kw = seen[0]
+    assert kw["jac"] is True
+    ((low, width),) = kw["bounds"]
+    assert low == 0.0
+    assert x0[0] / width == pytest.approx((5.0 - 0.05) / (10.0 - 0.05))
+
+
+def test_refine_without_a_gradient_steps_above_the_solver_noise(monkeypatch) -> None:
+    """The fallback: central differences at sqrt(rtol) of the range."""
+    import discopt.doe.design as design_mod
+    from discopt.doe.fim import ParameterScaledExperiment
+
+    exp = _decay()
+    assert design_mod._adaptive_solver_fd_step(exp) == pytest.approx(np.sqrt(exp.rtol))
+    assert design_mod._adaptive_solver_fd_step(_decay(method="rk4")) is None
+    wrapped = ParameterScaledExperiment(exp, np.array([0.5]))
+    assert design_mod._adaptive_solver_fd_step(wrapped) == pytest.approx(np.sqrt(exp.rtol))
+
+    monkeypatch.setattr(design_mod, "_make_design_gradient_evaluator", lambda *a, **k: None)
+    seen = _spy_on_minimize(monkeypatch)
     design = optimal_experiment(
         exp, {"k": 0.5}, {"t1": (0.05, 10.0)}, n_starts=1, initial_designs=[{"t1": 5.0}]
     )
     assert design.design["t1"] == pytest.approx(2.0, rel=1e-4)
-    x0, bounds, kw = seen[0]
-    # bounds-normalized coordinates, central differences at sqrt(rtol) of the range
-    assert bounds == [(0.0, 1.0)]
-    assert x0[0] == pytest.approx((5.0 - 0.05) / (10.0 - 0.05))
-    assert kw["jac"] == "3-point"
-    assert kw["options"] == {"finite_diff_rel_step": pytest.approx(1e-4)}
+    _, kw = seen[0]
+    assert kw["bounds"] == [(0.0, 1.0)]
+    # The step is a fixed fraction of the range, also next to the lower bound,
+    # where scipy's own relative step would vanish.
+    search, asked = kw["jac"].__self__, []
+    monkeypatch.setattr(search, "value", lambda z: asked.append(z[0]) or 0.0)
+    for z in (1e-6, 0.5):
+        asked.clear()
+        kw["jac"](np.array([z]))
+        assert asked == pytest.approx([z + 1e-4, max(z - 1e-4, 0.0)])
+
+
+@pytest.mark.parametrize("method", ["diffrax", "rk4"])
+@pytest.mark.parametrize("times", [(1.0, 6.0), (6.0, 1.0), (3.0, 3.0)])
+def test_ode_design_derivative_matches_the_closed_form(method, times) -> None:
+    """One solve gives J and dJ/du, including unsorted and coincident sampling times."""
+    from discopt.doe.fim import _make_design_gradient_evaluator
+
+    exp = ode_experiment(
+        lambda t, x, p, u: {"A": -p["k"] * x["A"] * u["c"]},
+        states={"A": 1.0},
+        parameters={"k": 0.5},
+        measured=["A"],
+        sample_times=["t1", "t2"],
+        design_inputs={"t1": (0.05, 10.0), "t2": (0.05, 10.0), "c": (0.5, 2.0)},
+        measurement_error=0.01,
+        method=method,
+    )
+    c, k = 0.8, 0.5
+    names = ["c", "t2", "t1"]  # not the experiment's own order
+    evaluate = _make_design_gradient_evaluator(exp, {"k": k}, names)
+    assert evaluate is not None
+    result, pull_back = evaluate({"t1": times[0], "t2": times[1], "c": c})
+    t = np.array(times)
+    J = -c * t * np.exp(-k * c * t)
+    np.testing.assert_allclose(result.jacobian[:, 0], J, rtol=1e-4)
+    dt = -c * (1 - k * c * t) * np.exp(-k * c * t)
+    dc = -t * (1 - k * c * t) * np.exp(-k * c * t)
+    expected = 2 * 1e4 * np.array([J @ dc, J[1] * dt[1], J[0] * dt[0]])
+    np.testing.assert_allclose(pull_back(np.eye(1)), expected, rtol=2e-3)
+
+
+def test_joint_batch_refines_a_diffrax_model_from_a_poor_start() -> None:
+    """The joint strategy differenced through the solver too (issue 93)."""
+    from discopt.doe import batch_optimal_experiment
+
+    batch = batch_optimal_experiment(
+        _decay(), {"k": 0.5}, {"t1": (0.05, 10.0)}, 2, strategy="joint", n_starts=2, seed=0
+    )
+    np.testing.assert_allclose([d["t1"] for d in batch.designs], 2.0, rtol=1e-3)
 
 
 _ROB = {"k1": 0.04, "k2": 3e7, "k3": 1e4}
