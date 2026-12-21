@@ -290,5 +290,31 @@ def test_simulate_returns_trajectory() -> None:
 def test_bad_options_are_rejected() -> None:
     with pytest.raises(ValueError, match="solver must be one of"):
         _decay(solver="euler")
-    with pytest.raises(ValueError, match="rtol and atol"):
+    with pytest.raises(ValueError, match="rtol must be a finite positive number"):
         _decay(rtol=0.0)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"rtol": float("inf")}, "rtol must be a finite positive number"),
+        ({"rtol": float("nan")}, "rtol must be a finite positive number"),
+        ({"atol": float("inf")}, "atol must be a finite positive number"),
+        ({"atol": -1e-9}, "atol must be a finite positive number"),
+        ({"atol": True}, "atol must be a finite positive number"),
+        ({"rtol": "tight"}, "rtol must be a finite positive number"),
+        ({"max_steps": 1.5}, "max_steps must be an integer"),
+        ({"max_steps": 4096.0}, "max_steps must be an integer"),
+        ({"max_steps": True}, "max_steps must be an integer"),
+        ({"max_steps": 0}, "max_steps must be an integer >= 1"),
+    ],
+)
+def test_bad_tolerances_and_step_limits_name_the_argument(kwargs, match) -> None:
+    # inf used to pass and die later in an opaque lineax error; 1.5 was
+    # silently truncated and True accepted as 1.
+    with pytest.raises(ValueError, match=match):
+        _decay(**kwargs)
+
+
+def test_numpy_integer_max_steps_is_accepted() -> None:
+    _decay(max_steps=np.int64(100))

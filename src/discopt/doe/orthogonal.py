@@ -433,7 +433,8 @@ def taguchi_design(
         Control factors and their levels.
     noise : mapping name -> sequence of levels, optional
         Noise factors. Without them each control run is repeated
-        ``replicates`` times and the S/N reflects plain replication error.
+        ``replicates`` times (which must then be at least 2) and the S/N
+        reflects plain replication error.
     inner, outer : str, optional
         Taguchi names of the inner and outer arrays, or ``"full"`` for the
         full factorial of those factors. By default the smallest array that
@@ -470,6 +471,12 @@ def taguchi_design(
     # The arrays are crossed in their standard (unrandomized) order, so the
     # product array, and with it the seeded randomization below, is reproducible.
     inner_d = _taguchi_array(control, inner, inner_columns)
+    if not noise and replicates < 2:
+        # taguchi_analysis could never analyse it: one response per setting.
+        raise ValueError(
+            "taguchi_design needs noise factors or replicates >= 2: the S/N ratio needs "
+            "repeated responses at each control setting"
+        )
     outer_d = _taguchi_array(noise, outer, outer_columns) if noise else None
 
     def strip(d: OrthogonalArrayDesign) -> list[dict[str, object]]:

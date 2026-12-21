@@ -130,6 +130,18 @@ discopt doe extend campaign.xlsx --n 4
 which re-fits the parameters and centres the next batch on the new estimates.
 See {doc}`the CLI workflow <notebooks/doe_cli>`.
 
+The **Next Doehlert design** block is also narrower than `discopt doe shift`.
+It only moves the design onto the best run; there is no equivalent of
+`--center` (move to a run you choose), `--center-points` or `--limit`. The step
+sizes are kept, so some new runs can fall outside the ranges you first typed,
+or outside what the equipment can do. The page warns about this but does not
+stop it. To move elsewhere or enforce a hard limit, use the command line:
+
+```bash
+discopt doe shift campaign.xlsx -o next.xlsx --center T=400 --center P=3
+discopt doe shift campaign.xlsx -o next.xlsx --to-best max --limit T:300:430
+```
+
 You do not need a Python setup for that. With [uv](https://docs.astral.sh/uv/)
 installed, one command downloads everything into uv's cache, jax included,
 and opens the full workbook GUI, where `extend`, `optimize` and `--module` all

@@ -67,7 +67,7 @@ GENERATORS = {
     "hyper_graeco_latin_square": lambda s: latin.hyper_graeco_latin_square(5, seed=s),
     "latin_square_design": lambda s: latin.latin_square_design(LEVELS, seed=s),
     "orthogonal_array_design": lambda s: orthogonal.orthogonal_array_design(LEVELS, seed=s),
-    "taguchi_design": lambda s: orthogonal.taguchi_design(LEVELS, seed=s),
+    "taguchi_design": lambda s: orthogonal.taguchi_design(LEVELS, replicates=2, seed=s),
     "blocked_factorial_design": lambda s: restricted.blocked_factorial_design(
         TWO, n_blocks=2, seed=s
     ),
