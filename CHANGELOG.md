@@ -179,7 +179,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has fewer runs than the smallest orthogonal array that fits: one 2-level noise
   factor now gives a 2-run outer array (18 runs with L9), not L4 (36 runs).
   `inner="full"` / `outer="full"` (CLI `--array full`, `--outer-array full`)
-  asks for it explicitly; `inner.array` / `outer.array` reads `"full"`.
+  asks for it explicitly (refused above 100,000 runs); `inner.array` /
+  `outer.array` reads `"full"`. This changes the **default** design for Python
+  callers too: a seeded `taguchi_design` with a single two-level noise factor
+  now returns half the runs it used to, in a different order. Pass
+  `outer="L4"` for the previous design.
 
 ### Changed
 - `anova_report` no longer warns "unbalanced" when the level counts are unequal

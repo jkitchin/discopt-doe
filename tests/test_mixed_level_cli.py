@@ -560,3 +560,13 @@ def test_web_refuses_duplicates_zeros_and_bad_subsets(bootstrap):
     assert "replicates must be at least 1" in err({**gsd, "replicates": "0"})
     nan = [{"name": "A", "levels": "1,nan,3"}, {"name": "B", "levels": "1,2"}]
     assert "finite" in err({"template": "orthogonal-array", "factors": nan})
+
+
+def test_taguchi_with_no_fitting_array_fails_fast(tmp_path):
+    levels = {f"x{i}": [0.0, 1.0] for i in range(70)}
+    with pytest.raises(
+        DoEError, match="no catalogued orthogonal array.*generalized-subset template"
+    ):
+        do_new(
+            _params(tmp_path / "t.xlsx", "taguchi", levels=levels, noise_levels={"N": ["a", "b"]})
+        )

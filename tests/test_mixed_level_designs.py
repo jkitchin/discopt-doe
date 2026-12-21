@@ -743,3 +743,15 @@ def test_taguchi_uses_the_full_factorial_when_it_is_smaller():
     assert len(taguchi_design(control, {"lot": ["a", "b"]}, outer="L4")) == 36
     with pytest.raises(ValueError, match="full factorial"):
         taguchi_design(control, {"lot": ["a", "b"]}, outer="full", outer_columns=[1])
+
+
+def test_taguchi_full_factorial_fallback_is_bounded():
+    """The full-factorial fallback applies only when an array fits and the full
+    factorial is smaller. When no array fits, the catalogue error stands instead
+    of enumerating 13**3 (or 2**70) combinations; an explicit "full" is capped."""
+    with pytest.raises(ValueError, match="no catalogued orthogonal array"):
+        taguchi_design({k: range(13) for k in "abc"}, {"N": ["lo", "hi"]})
+    with pytest.raises(ValueError, match="no catalogued orthogonal array"):
+        taguchi_design({f"x{i}": [0, 1] for i in range(70)}, {"N": ["lo", "hi"]})
+    with pytest.raises(ValueError, match="more than 100000; name an orthogonal array"):
+        taguchi_design({f"x{i}": [0, 1] for i in range(20)}, {"N": [0, 1]}, inner="full")

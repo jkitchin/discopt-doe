@@ -2892,7 +2892,7 @@ def _do_new_mixed_level(params: NewParams) -> dict[str, Any]:
                     sn_kind=params.sn_kind,
                 )
         except ValueError as e:
-            raise DoEError(f"{template}: {e}") from e
+            raise DoEError(f"{template}: {_cli_wording(str(e))}") from e
     design_warnings = [
         _cli_wording(str(w.message)) for w in caught if issubclass(w.category, UserWarning)
     ]
@@ -2971,6 +2971,9 @@ def _cli_wording(message: str) -> str:
         "Use full_factorial_design instead, or generalized_subset_design for a smaller fraction.",
         "Use the generalized-subset template for a smaller fraction, or name a larger "
         "array with --array.",
+    ).replace(
+        "Use generalized_subset_design for an arbitrary mixed-level fraction.",
+        "Use the generalized-subset template for an arbitrary mixed-level fraction.",
     )
 
 

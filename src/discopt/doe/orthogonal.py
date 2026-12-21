@@ -505,15 +505,26 @@ def _taguchi_array(
     if name is not None and name.strip().lower() in ("full", "full factorial"):
         if columns is not None:
             raise ValueError("column assignments do not apply to a full factorial")
+        if n_full > _MAX_FULL_FACTORIAL:
+            raise ValueError(
+                f"a full factorial of {', '.join(names)} has {n_full} runs, more than "
+                f"{_MAX_FULL_FACTORIAL}; name an orthogonal array instead"
+            )
         return _full_factorial_array(names, lv)
     if name is None and columns is None:
-        try:
-            info, _ = _smallest_array([len(v) for v in lv])
-        except ValueError:
-            info = None
-        if info is None or n_full < info.runs:
+        # Only when an array fits and the full factorial is smaller than it.
+        # When no array fits, _smallest_array's error (which points to
+        # generalized_subset_design) is the right answer: the full factorial
+        # can be astronomically large (2**70 rows for 70 two-level factors).
+        info, _ = _smallest_array([len(v) for v in lv])
+        if n_full < info.runs:
             return _full_factorial_array(names, lv)
     return _build_oa_design(levels, name, columns, 1, None, randomize=False)
+
+
+# An explicit "full" side of a product array is refused above this many runs,
+# rather than enumerated until memory runs out.
+_MAX_FULL_FACTORIAL = 100_000
 
 
 def _full_factorial_array(
