@@ -594,6 +594,19 @@ def _exact(design: ClassicalDesign, rounded_row: dict) -> dict:
     )
 
 
+def test_reused_rows_hold_lattice_coordinates_and_name_their_source() -> None:
+    """Review of #79: a run made a little off its point is listed at the point."""
+    d = doehlert_design(HEX, center_points=1, seed=0)
+    rows = [dict(r) for r in d.rows]
+    i = next(j for j, r in enumerate(rows) if (r["T"], r["P"]) == (375.0, 1.0))
+    rows[i]["T"] = 381.0  # 0.24 of the 25 K step
+    off = ClassicalDesign(d.kind, d.factors, d.bounds, rows)
+    s = shift_doehlert(off, {"T": 400.0, "P": 3.0}, center_points=1)
+    (row,) = [r for r in s.design.rows if r["source"] == i]
+    assert row["reused"] and row["T"] == pytest.approx(375.0)
+    assert off.rows[row["source"]]["T"] == 381.0
+
+
 def test_add_factor_matches_rounded_values() -> None:
     d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.0, 2.0)}, seed=0)
     a = add_doehlert_factor(_rounded(d, 2), "S", (10.0, 30.0), center_points=3)
