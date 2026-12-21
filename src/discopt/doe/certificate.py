@@ -814,10 +814,10 @@ def _solve_condition(cands, infos, P, n, resolved, max_iter, tol, w_init):
 
 def _refine_points(experiment, param_values, approx, design_bounds) -> list[dict[str, float]]:
     """Local maxima of ``d(x)`` in the box that beat every candidate."""
-    from scipy.optimize import minimize
-
+    from discopt.doe._fd import adaptive_fd_step, minimize_in_box
     from discopt.doe.fim import compute_fim
 
+    fd_eps = adaptive_fd_step(experiment)
     _, _, G = approx.bound_state
     n = approx.n_runs
     names = list(design_bounds)
@@ -844,7 +844,13 @@ def _refine_points(experiment, param_values, approx, design_bounds) -> list[dict
     new: list[np.ndarray] = []
     for i in order:
         z0 = existing[i]
-        res = minimize(lambda z: -d_at(z), z0, method="L-BFGS-B", bounds=[(0.0, 1.0)] * len(names))
+        res = minimize_in_box(
+            lambda z: -d_at(z),
+            z0,
+            method="L-BFGS-B",
+            bounds=[(0.0, 1.0)] * len(names),
+            fd_eps=fd_eps,
+        )
         z = np.clip(np.asarray(res.x, dtype=float), 0.0, 1.0)
         if d_at(z) <= top * (1 + 1e-9) + 1e-300:
             continue

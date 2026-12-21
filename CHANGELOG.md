@@ -13,9 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   solver's error rather than the slope, so the refinement returned its start
   (Robertson kinetics: a sampling time stayed at 400 s; the optimum is near 925 s).
   Such models are now refined in bounds-normalized coordinates with central
-  differences at a step of 1-2 times `sqrt(rtol)` of the range (#93). Other
-  refinement paths (`batch_optimal_experiment(strategy="joint")`, discrimination,
-  robust and certificate searches) still use scipy's default step.
+  differences at a step of 1-2 times `sqrt(rtol)` of the range (#93). The same
+  applies to the other design refinements: `batch_optimal_experiment(strategy="joint")`
+  (a Robertson stack started at [2548, 1080] s did not move), `discriminate_design`,
+  `discriminate_compound`, `robust_optimal_experiment` and the point refinement of
+  `approximate_targeted_design`.
 - `level_means` returns least-squares (adjusted) means whenever the level counts are
   unequal (with two or more factors), not only when frequencies are non-proportional. With the dummy levels of
   an orthogonal array, plain means carry a constant offset per factor (#91).

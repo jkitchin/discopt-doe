@@ -342,35 +342,65 @@ def test_numpy_integer_max_steps_is_accepted() -> None:
 
 def test_refine_uses_a_finite_difference_step_above_the_solver_noise(monkeypatch) -> None:
     """Issue 93: scipy's default 1.5e-8 step measures diffrax's error, not the slope."""
-    import discopt.doe.design as design_mod
-
-    exp = _decay()
-    assert design_mod._adaptive_solver_fd_step(exp) == pytest.approx(np.sqrt(exp.rtol))
-    assert design_mod._adaptive_solver_fd_step(_decay(method="rk4")) is None
+    import discopt.doe._fd as fd_mod
+    from discopt.doe._fd import adaptive_fd_step
     from discopt.doe.fim import ParameterScaledExperiment
 
+    exp = _decay()
+    assert adaptive_fd_step(exp) == pytest.approx(np.sqrt(exp.rtol))
+    assert adaptive_fd_step(_decay(method="rk4")) is None
     wrapped = ParameterScaledExperiment(exp, np.array([0.5]))
-    assert design_mod._adaptive_solver_fd_step(wrapped) == pytest.approx(np.sqrt(exp.rtol))
+    assert adaptive_fd_step(wrapped) == pytest.approx(np.sqrt(exp.rtol))
+    assert adaptive_fd_step(_decay(method="rk4"), exp) == pytest.approx(np.sqrt(exp.rtol))
 
     seen = []
-    real_minimize = design_mod.minimize
+    real_minimize = fd_mod.minimize
 
     def spy(fun, x0, **kw):
-        seen.append((np.asarray(x0, dtype=float).copy(), kw.get("bounds"), kw))
+        seen.append((np.asarray(x0, dtype=float).copy(), kw))
         return real_minimize(fun, x0, **kw)
 
-    monkeypatch.setattr(design_mod, "minimize", spy)
+    monkeypatch.setattr(fd_mod, "minimize", spy)
     design = optimal_experiment(
         exp, {"k": 0.5}, {"t1": (0.05, 10.0)}, n_starts=1, initial_designs=[{"t1": 5.0}]
     )
     assert design.design["t1"] == pytest.approx(2.0, rel=1e-4)
-    x0, bounds, kw = seen[0]
+    x0, kw = seen[0]
     # coordinates normalized to [1, 2], so scipy's relative step stays at 1-2 x
     # sqrt(rtol) of the range even next to the lower bound
-    assert bounds == [(1.0, 2.0)]
+    assert kw["bounds"] == [(1.0, 2.0)]
     assert x0[0] == pytest.approx(1.0 + (5.0 - 0.05) / (10.0 - 0.05))
     assert kw["jac"] == "3-point"
     assert kw["options"] == {"finite_diff_rel_step": pytest.approx(1e-4)}
+
+
+def test_minimize_in_box_maps_the_box_and_its_constraints() -> None:
+    from discopt.doe._fd import minimize_in_box
+
+    calls = []
+
+    def f(x):
+        calls.append(np.array(x, dtype=float))
+        return float((x[0] - 3.0) ** 2 + (x[1] - 0.5) ** 2 + x[2] ** 2)
+
+    # x0 next to the lower bound: the central-difference probes stay ~fd_eps of
+    # the range away, not fd_eps * (distance from the bound)
+    res = minimize_in_box(
+        f,
+        [1e-9, 0.0, 1.0],
+        bounds=[(0.0, 10.0), (0.0, 1.0), (None, None)],
+        fd_eps=1e-4,
+        method="SLSQP",
+        constraints=[{"type": "ineq", "fun": lambda x: 2.5 - x[0]}],
+    )
+    np.testing.assert_allclose(res.x, [2.5, 0.5, 0.0], atol=1e-5)
+    first = [c for c in calls[1:4] if c[1] == 0.0 and c[2] == 1.0]
+    assert min(abs(c[0] - 1e-9) for c in first if c[0] != 1e-9) > 5e-4
+    # no fd_eps: plain scipy, untouched coordinates
+    plain = minimize_in_box(
+        f, [1.0, 0.0, 1.0], bounds=[(0, 10)] * 3, fd_eps=None, method="L-BFGS-B"
+    )
+    np.testing.assert_allclose(plain.x, [3.0, 0.5, 0.0], atol=1e-4)
 
 
 _ROB = {"k1": 0.04, "k2": 3e7, "k3": 1e4}
@@ -393,3 +423,40 @@ def test_optimal_sampling_time_on_robertson_moves_off_its_start() -> None:
     )
     assert 880.0 < d.design["t4"] < 970.0
     assert d.criterion_value > -47.881
+
+
+@pytest.mark.slow
+def test_joint_batch_refines_sampling_times_on_robertson() -> None:
+    """Review of issue 93: the joint batch refinement kept scipy's default step.
+
+    From the stack [2548.21, 1079.88] s it did not move (objective 45.870
+    against 45.800 at the optimum).
+    """
+    from discopt.doe.design import _joint_batch
+
+    m = _robertson(
+        sample_times=(0.4, 4.0, 40.0, "t4"),
+        design_inputs={"t4": (1.0, 4000.0)},
+        method="diffrax",
+    )
+    start = [{"t4": 2548.21}, {"t4": 1079.88}]
+
+    def total(designs):
+        return np.linalg.slogdet(sum(compute_fim(m, _ROB, d).fim for d in designs))[1]
+
+    res = _joint_batch(
+        m,
+        _ROB,
+        {"t4": (1.0, 4000.0)},
+        2,
+        criterion="determinant",
+        prior_fim=None,
+        n_starts=0,
+        local_refine=True,
+        seed=0,
+        extra_starts=[start],
+        n_refine=1,
+    )
+    moved = [abs(d["t4"] - s["t4"]) for d, s in zip(res.designs, start)]
+    assert max(moved) > 10.0
+    assert total(res.designs) > total(start) + 0.01
