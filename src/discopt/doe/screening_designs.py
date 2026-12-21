@@ -42,6 +42,8 @@ from discopt.doe.screening import (
     center_point_rows,
 )
 
+from discopt.doe._seed import SeedLike, normalize_seed
+
 # First rows of the cyclic Plackett-Burman designs (Plackett & Burman 1946).
 # The design is the N - 1 cyclic shifts of the row plus a row of minus signs.
 _PB_GENERATORS: dict[int, str] = {
@@ -101,7 +103,7 @@ def plackett_burman_design(
     n_runs: int | None = None,
     center_points: int = 0,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> FactorialDesign:
     """Build a randomized Plackett-Burman screening design.
 
@@ -120,8 +122,10 @@ def plackett_burman_design(
         combination of their levels (see :func:`factorial_2level_design`).
     replicates : int, default 1
         Number of replications of the whole design.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -129,6 +133,7 @@ def plackett_burman_design(
         The first ``k`` columns of the ``n_runs``-run design; unused columns
         are left out (they remain available as error or "dummy" contrasts).
     """
+    seed = normalize_seed(seed)
     names, lows, highs, numeric = _two_level_factors(factors, center_points)
     k = len(names)
     supported = sorted(set(_PB_GENERATORS) | {4, 8, 16, 32})
@@ -173,7 +178,7 @@ def definitive_screening_design(
     *,
     fake_factors: int = 0,
     center_points: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> FactorialDesign:
     """Build a randomized definitive screening design (DSD).
 
@@ -193,8 +198,10 @@ def definitive_screening_design(
         DSD's ability to fit interactions and quadratics.
     center_points : int, default 1
         Number of all-centre runs (at least 1 for the standard design).
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -202,6 +209,7 @@ def definitive_screening_design(
         Rows hold low, middle or high values; the all-middle runs are flagged
         ``is_center``. ``low``/``high`` give the extremes.
     """
+    seed = normalize_seed(seed)
     names, lows, highs, numeric = _two_level_factors(factors, 0)
     if not all(numeric):
         bad = [n for n, ok in zip(names, numeric) if not ok]
@@ -226,7 +234,7 @@ def fold_over(
     design: FactorialDesign,
     *,
     factor: str | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> FactorialDesign:
     """Append the mirror image of a two-level (or three-level) design.
 
@@ -240,7 +248,11 @@ def fold_over(
     random order. Every row gets a ``block`` column (0 original, 1 fold-over),
     since the two halves are usually run at different times and a block term
     absorbs any shift between them. Centre runs are not duplicated.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     if factor is not None and factor not in design.factors:
         raise ValueError(f"unknown factor {factor!r}; known: {list(design.factors)}")
     swap = {
@@ -275,7 +287,7 @@ def full_factorial_design(
     levels: Mapping[str, Sequence[object]],
     *,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> GeneralFactorialDesign:
     """Every combination of the given levels: a general (mixed-level) factorial.
 
@@ -286,9 +298,12 @@ def full_factorial_design(
         ``{"catalyst": ["A", "B", "C"], "T": [300, 350]}`` (6 runs).
     replicates : int, default 1
         Number of replications of the whole design.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
     """
+    seed = normalize_seed(seed)
     if not levels:
         raise ValueError("at least one factor required")
     if replicates < 1:
@@ -399,7 +414,7 @@ def generalized_subset_design(
     *,
     subset: int | Sequence[int] = 0,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> GeneralizedSubsetDesign:
     """A generalized subset design (GSD): a fraction of a mixed-level factorial.
 
@@ -436,8 +451,10 @@ def generalized_subset_design(
         blocks are randomized separately, in the order given.
     replicates : int, default 1
         Number of replications of the selected runs.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -454,6 +471,7 @@ def generalized_subset_design(
     >>> len(d)  # half of the 24-run full factorial
     12
     """
+    seed = normalize_seed(seed)
     if len(levels) < 2:
         raise ValueError(f"a generalized subset design needs at least 2 factors, got {len(levels)}")
     if (

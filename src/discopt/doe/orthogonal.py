@@ -48,6 +48,7 @@ import numpy as np
 
 from discopt.doe.latin import _find_irreducible, _prime_power
 from discopt.doe.screening_designs import GeneralFactorialDesign, _pb_matrix
+from discopt.doe._seed import SeedLike, normalize_seed
 
 # Rao-Hamming arrays: name -> (s, n). Runs s**n, (s**n - 1)/(s - 1) columns.
 _RAO_HAMMING: dict[str, tuple[int, int]] = {
@@ -275,7 +276,7 @@ def orthogonal_array_design(
     array: str | None = None,
     columns: Mapping[str, int] | Sequence[int] | None = None,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> OrthogonalArrayDesign:
     """Assign factors to the columns of an orthogonal array.
 
@@ -309,8 +310,10 @@ def orthogonal_array_design(
         fraction).
     replicates : int, default 1
         Number of replications of the whole array.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -340,6 +343,7 @@ def orthogonal_array_design(
     suggests :func:`~discopt.doe.full_factorial_design` or
     :func:`~discopt.doe.generalized_subset_design` instead.
     """
+    seed = normalize_seed(seed)
     return _build_oa_design(levels, array, columns, replicates, seed, randomize=True)
 
 
@@ -410,7 +414,7 @@ def taguchi_design(
     inner_columns: Mapping[str, int] | Sequence[int] | None = None,
     outer_columns: Mapping[str, int] | Sequence[int] | None = None,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> TaguchiDesign:
     """A Taguchi robust-parameter design: control array crossed with noise array.
 
@@ -439,15 +443,18 @@ def taguchi_design(
         Repeats of every (control, noise) cell. Without noise factors this is
         the number of measurements per control run, and must be at least 2
         for a nominal-the-best S/N.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed. The whole product array is
         randomized; restrict the order yourself if the noise conditions are
         hard to change.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
     TaguchiDesign
     """
+    seed = normalize_seed(seed)
     replicates = _check_replicates(replicates)
     if outer is not None and not noise:
         raise ValueError("outer array given but no noise factors")

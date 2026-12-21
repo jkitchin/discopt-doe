@@ -28,6 +28,7 @@ SRC = Path(__file__).resolve().parent.parent / "src"
 # Modules that must import with no base-discopt and no jax present.
 BROWSER_SAFE_MODULES = [
     "discopt.doe.anova",
+    "discopt.doe._seed",
     # cli and templates are on the list because the browser app drives the same
     # do_new/do_fit/do_anova entry points the CLI does. templates in particular
     # is easy to regress: it builds discopt Models, and the import that does so

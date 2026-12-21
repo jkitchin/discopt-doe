@@ -98,6 +98,8 @@ from discopt.doe.screening import (
     center_point_rows,
 )
 
+from discopt.doe._seed import SeedLike, normalize_seed
+
 
 def fractional_factorial_design(
     factors: Mapping[str, tuple[object, object]],
@@ -107,7 +109,7 @@ def fractional_factorial_design(
     extra_pairs: list[tuple[str, str]] | None = None,
     center_points: int = 0,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
     time_limit: float = 60.0,
     generators: Sequence[str] | None = None,
 ) -> FactorialDesign:
@@ -138,9 +140,11 @@ def fractional_factorial_design(
         each combination of their levels (see :func:`factorial_2level_design`).
     replicates : int, default 1
         Number of times to replicate the selected fraction.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Seed for run-order randomization (the MILP itself is
         deterministic).
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
     time_limit : float, default 60.0
         Solver wall-clock limit in seconds.
     generators : sequence of str, optional
@@ -159,6 +163,7 @@ def fractional_factorial_design(
         so :func:`effects_estimates` and :func:`anova_report` apply
         unchanged.
     """
+    seed = normalize_seed(seed)
     if not factors:
         raise ValueError("at least one factor required")
     if resolution not in (3, 4, 5):

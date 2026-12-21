@@ -94,6 +94,8 @@ from typing import Any, Mapping, NamedTuple, Sequence, cast
 
 import numpy as np
 
+from discopt.doe._seed import SeedLike, normalize_seed
+
 
 @dataclass(frozen=True)
 class FactorialDesign:
@@ -173,7 +175,7 @@ def factorial_2level_design(
     *,
     center_points: int = 0,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> FactorialDesign:
     """Build a randomized 2-level full factorial design.
 
@@ -194,8 +196,10 @@ def factorial_2level_design(
         At least one factor must be numeric.
     replicates : int, default 1
         Number of independent replications of the whole 2**k + cp set.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -203,6 +207,7 @@ def factorial_2level_design(
         Rows are tagged with ``replicate``, ``run_order``, and
         ``is_center``. Run order is shuffled across the whole experiment.
     """
+    seed = normalize_seed(seed)
     if not factors:
         raise ValueError("at least one factor required")
     if replicates < 1:

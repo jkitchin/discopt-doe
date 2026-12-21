@@ -47,12 +47,20 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from discopt.doe.classical import ClassicalDesign, _finalize, _validate_factors
+from discopt.doe._seed import SeedLike, normalize_seed
 
 
 def _unit_matrix(
     design: ClassicalDesign | np.ndarray | Sequence[Sequence[float]],
     bounds: Sequence[tuple[float, float]] | None,
+    *,
+    warn: bool = True,
 ) -> tuple[np.ndarray, tuple[str, ...] | None]:
+    """Scale a design to the unit cube.
+
+    ``warn=False`` is for callers that refuse a matrix outside the cube
+    themselves: the warning would only precede, and contradict, their error.
+    """
     if isinstance(design, ClassicalDesign):
         return design.to_unit_matrix(), design.factors
     x = np.atleast_2d(np.asarray(design, dtype=np.float64))
@@ -63,7 +71,7 @@ def _unit_matrix(
         if np.any(b[:, 1] <= b[:, 0]):
             raise ValueError("every upper bound must exceed its lower bound")
         x = (x - b[:, 0]) / (b[:, 1] - b[:, 0])
-    elif np.any(x < -1e-9) or np.any(x > 1 + 1e-9):
+    elif warn and (np.any(x < -1e-9) or np.any(x > 1 + 1e-9)):
         # Distances in natural units mix incommensurate scales (kelvin next to
         # bar) and are not the unit-cube metrics this function reports.
         import warnings
@@ -177,7 +185,7 @@ def quasi_random_design(
     *,
     method: str = "sobol",
     scramble: bool = True,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a scrambled Sobol or Halton design over a continuous box.
 
@@ -197,14 +205,17 @@ def quasi_random_design(
     scramble : bool, default True
         Randomize the sequence (Owen scrambling for Sobol, permutations for
         Halton). An unscrambled Sobol sequence starts at the origin corner.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible scrambling and run order.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
     ClassicalDesign
         ``kind`` is ``"sobol"`` or ``"halton"``.
     """
+    seed = normalize_seed(seed)
     from scipy.stats import qmc
 
     names, lbs, ubs = _validate_factors(factors)
@@ -298,7 +309,7 @@ def maxpro_criterion(
     >>> round(maxpro_criterion([[0.0, 0.0], [0.5, 1.0]]), 4)
     2.0
     """
-    x, _ = _unit_matrix(design, bounds)
+    x, _ = _unit_matrix(design, bounds, warn=False)
     if x.shape[0] < 2:
         raise ValueError("the MaxPro criterion needs at least 2 runs")
     _require_unit_cube(x, "the MaxPro criterion")
@@ -461,7 +472,7 @@ def maxpro_design(
     latin: bool = False,
     n_starts: int = 3,
     polish_iter: int | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a maximum projection (MaxPro) design over a continuous box.
 
@@ -497,8 +508,10 @@ def maxpro_design(
         for up to 500 iterations when ``n <= 200`` and is skipped above that,
         with a warning, since it then dominates the cost (seconds to minutes
         at several hundred runs). Pass a value to run it anyway.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible construction and run order.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -511,6 +524,7 @@ def maxpro_design(
     >>> len(d), d.kind
     (8, 'maxpro')
     """
+    seed = normalize_seed(seed)
     names, lbs, ubs = _validate_factors(factors)
     n = _count("n", n, minimum=2)
     n_starts = _count("n_starts", n_starts, minimum=1)
@@ -595,7 +609,7 @@ def design_discrepancy(
     from scipy.stats import qmc
 
     key = _resolve_discrepancy(method)
-    x, _ = _unit_matrix(design, bounds)
+    x, _ = _unit_matrix(design, bounds, warn=False)
     _require_unit_cube(x, "discrepancy")
     return float(qmc.discrepancy(np.clip(x, 0.0, 1.0), method=_DISCREPANCIES[key]))
 
@@ -791,7 +805,7 @@ def uniform_design(
     levels: int | None = None,
     discrepancy: str = "centered",
     n_iter: int | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a uniform design: ``n`` runs on a ``levels``-level grid with minimum discrepancy.
 
@@ -828,8 +842,10 @@ def uniform_design(
         ``O(n)``, and scoring the lattice starts costs ``O(n^2 k)`` each, so the
         whole construction takes about a second at a few hundred runs and
         several seconds at a few thousand.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible construction and run order.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -842,6 +858,7 @@ def uniform_design(
     >>> sorted({r["T"] for r in d.rows})
     [312.5, 337.5, 362.5, 387.5]
     """
+    seed = normalize_seed(seed)
     names, lbs, ubs = _validate_factors(factors)
     n = _count("n", n, minimum=2)
     q = n if levels is None else _count("levels", levels, minimum=2)
