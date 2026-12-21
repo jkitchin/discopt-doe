@@ -51,7 +51,11 @@ All three return randomized rows (`run_order`) with your level values, so
 )
 
 code(
-    """import numpy as np
+    """import tempfile
+import warnings
+from pathlib import Path
+
+import numpy as np
 import matplotlib.pyplot as plt
 
 from discopt.doe import (
@@ -66,6 +70,8 @@ from discopt.doe import (
     taguchi_analysis,
     taguchi_design,
 )
+from discopt.doe.cli import NewParams, do_anova, do_new
+from discopt.doe.workbook import Workbook
 
 rng = np.random.default_rng(2017)"""
 )
@@ -177,9 +183,89 @@ print(anova_report(rows, "yield", factors=list(levels)))"""
 
 md(
     r"""The ANOVA ranks the factors correctly from 24 runs. Two caveats apply.
-A GSD is **not orthogonal** in general, so main effects can be slightly
-correlated. `anova_report` warns about this, as above: its main-effect sums of
-squares are then marginal and need not add up to the total. It also aliases interactions with
+
+First, a GSD is **not orthogonal** in general, so main effects can be slightly
+correlated, and `anova_report` warns about this, as above. The sums of squares
+are *sequential* (Type I): each factor's SS is what it explains after the
+factors listed before it. They still add up to the total, but they depend on
+the order of the factors. Reversing the order shows both:"""
+)
+
+code(
+    """def ss_by_source(table):
+    return {r.source: r.ss for r in table.rows}
+
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")  # the same non-orthogonality warning as above
+    forward = ss_by_source(anova_report(rows, "yield", factors=list(levels)))
+    reverse = ss_by_source(anova_report(rows, "yield", factors=list(levels)[::-1]))
+
+parts = sum(v for k, v in forward.items() if k != "Total")
+print(f"sum of the SS rows {parts:.4f}  vs  Total {forward['Total']:.4f}")
+print(f"{'factor':<9}{'listed first':>14}{'listed last':>13}")
+for f in levels:
+    print(f"{f:<9}{forward[f]:14.4f}{reverse[f]:13.4f}")"""
+)
+
+md(
+    r"""In this subset the catalyst and temperature columns are partly
+correlated, so the variation they share moves from one to the other with the
+order, while the solvent and base rows do not change. The ranking survives
+here; on a more strongly non-orthogonal design it might not.
+
+For the same reason, a plain mean of the response at each level mixes in the
+other factors' effects. The `discopt doe anova` command reports
+**least-squares (adjusted) level means** from the main-effects model for a
+GSD workbook: each level compared at the average of the other factors. Here
+the same 24 measurements go into a GSD workbook (`discopt doe new
+generalized-subset`), matched to its runs by their factor settings, and the
+command's Python entry point `do_anova` analyses it:"""
+)
+
+code(
+    """wb_path = Path(tempfile.mkdtemp()) / "gsd.xlsx"
+do_new(
+    NewParams(
+        output=wb_path, n=1, inputs=[], response_name="yield", measurement_error=1.0,
+        criterion="anova", seed=1, n_starts=1,
+        template="generalized-subset", levels=levels, reduction=3,
+    )
+)
+measured = {tuple(r[f] for f in levels): r["yield"] for r in rows}
+wb = Workbook.open(wb_path)
+wb.record_responses({int(r["run_id"]): measured[tuple(r[f] for f in levels)]
+                     for r in wb.pending_runs()})
+wb.save()
+
+result = do_anova({"workbook": str(wb_path)})
+print(result["summary"])"""
+)
+
+md(
+    r"""The ANOVA table is the one computed above. The adjusted means recover the
+simulated effects (60 plus the true level effect, e.g. Pd 68, Ni 60, Cu 52;
+T 55, 60, 65) to within the noise. The plain means are printed next to them:"""
+)
+
+code(
+    """adjusted = {e["factor"]: {m["level"]: m["mean"] for m in e["levels"]}
+            for e in result["level_means"]}
+print(f"{'level':<14}{'true':>7}{'adjusted':>10}{'plain':>8}")
+for f in ["catalyst", "T"]:
+    for v in levels[f]:
+        plain = np.mean([r["yield"] for r in rows if r[f] == v])
+        print(f"{f + '=' + str(v):<14}{60 + true[f][v]:7.1f}{adjusted[f][v]:10.2f}{plain:8.2f}")"""
+)
+
+md(
+    r"""Where the two disagree most (Ni, T = 80 and T = 100) the adjusted mean is
+the closer one: the plain mean at those levels picks up whichever catalysts and
+temperatures happen to share their runs in this subset."""
+)
+
+md(
+    r"""Second, a GSD aliases interactions with
 main effects in ways that depend on the levels and the reduction. Treat it as
 a screening design, and fit interactions only after checking that the model
 matrix supports them.
@@ -279,9 +365,57 @@ md(
 response tables of `taguchi_analysis`. Do not use `effects_estimates`, which
 is meant for two-level designs: given a 3-level factor, it reports a single
 "effect" between two of the levels. With dummy levels the level counts are
-unequal, but `anova_report` recognises the proportional frequencies and
-reports exact, order-independent sums of squares.
-"""
+unequal (`degas` above has 12 runs at `no` and 6 at `yes`), but
+`anova_report` recognises the proportional frequencies and reports exact,
+order-independent sums of squares.
+
+To check that, simulate a yield on the dummy-level L18 and analyse it with
+the factors in both orders. A separate random generator keeps the Taguchi
+example below unchanged."""
+)
+
+code(
+    """oa_effects = {
+    "base": {"K2CO3": 0.0, "Et3N": 3.0},
+    "degas": {"no": 0.0, "yes": 1.5},
+    "catalyst": {"Pd": 6.0, "Ni": 0.0, "Cu": -6.0},
+    "T": {60: -4.0, 80: 0.0, 100: 4.0},
+    "time_h": {1: -1.0, 2: 0.0, 4: 1.0},
+}
+rng_oa = np.random.default_rng(18)
+oa_rows = [
+    {**r, "yield": 60 + sum(oa_effects[f][r[f]] for f in oa_effects) + rng_oa.normal(0, 1.0)}
+    for r in two2_three3.rows
+]
+
+with warnings.catch_warnings():
+    warnings.simplefilter("error")  # any unbalanced / non-orthogonal warning would raise
+    oa_table = anova_report(oa_rows, "yield", factors=list(oa_effects))
+    oa_reverse = anova_report(oa_rows, "yield", factors=list(oa_effects)[::-1])
+print(oa_table)
+print("balanced:", oa_table.balanced, " proportional:", oa_table.proportional)
+
+forward, reverse = ss_by_source(oa_table), ss_by_source(oa_reverse)
+parts = sum(v for k, v in forward.items() if k != "Total")
+print(f"sum of the SS rows {parts:.4f}  vs  Total {forward['Total']:.4f}")
+print("same SS in reverse order:",
+      all(np.isclose(forward[f], reverse[f]) for f in oa_effects))"""
+)
+
+md(
+    r"""No warning is raised and the table carries no "unbalanced" note: the
+design is unbalanced (`balanced` is `False`) but has proportional frequencies,
+so every factor's SS is the same whichever order the factors are listed in.
+Because the main effects are orthogonal, the plain level means are
+unconfounded too. The `degas` effect is estimated from 12 runs against 6:"""
+)
+
+code(
+    """for f in ["degas", "base"]:
+    lv = list(oa_effects[f])
+    m = {v: np.mean([r["yield"] for r in oa_rows if r[f] == v]) for v in lv}
+    print(f"{f}: {lv[1]} - {lv[0]} = {m[lv[1]] - m[lv[0]]:.2f}"
+          f"  (true {oa_effects[f][lv[1]] - oa_effects[f][lv[0]]:.1f})")"""
 )
 
 md(

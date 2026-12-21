@@ -1,11 +1,14 @@
 """ANOVA analysis for orthogonal (balanced) experimental designs.
 
 Computes the orthogonal sum-of-squares decomposition for main effects and
-optional interactions. Each main effect's SS is the *marginal* (unadjusted)
-SS of its level means about the grand mean; this decomposition is exact
-only when the factor columns are mutually orthogonal, which holds for
-Latin-square family designs, full and fractional factorials, randomized
-complete blocks, and one-way layouts.
+optional interactions. The sums of squares are *sequential* (Type I): each
+term's SS is the reduction in residual SS when it is added after the terms
+before it, so they always add up to the total. When the factor columns are
+mutually orthogonal (Latin-square family designs, full and fractional
+factorials, randomized complete blocks, one-way layouts, orthogonal arrays,
+including dummy-level assignments) each main effect's SS equals the classical
+SS of its level means about the grand mean and does not depend on the order
+of the factors; otherwise it does.
 
 The standard decomposition for orthogonal balanced data is
 
@@ -244,7 +247,7 @@ def anova_report(
         if len(cs) != 1:
             balanced = False
             break
-    # Orthogonality check. The marginal SS decomposition below is exact only
+    # Orthogonality check. The SS below are order-independent only
     # when the factor columns are mutually orthogonal, i.e. every pair of
     # factors has proportional cross-tabulation counts. Per-factor balance
     # alone does NOT guarantee this (fully aliased columns pass it), so verify
@@ -275,15 +278,16 @@ def anova_report(
     proportional = not balanced and orthogonal and len(factor_seq) >= 2
     if not balanced and not proportional:
         warnings.warn(
-            "ANOVA design is unbalanced; marginal SS may be misleading",
+            "ANOVA design is unbalanced; the sums of squares are sequential "
+            "(Type I) and depend on the order of the factors",
             stacklevel=2,
         )
     if not orthogonal:
         warnings.warn(
             "ANOVA factors are not orthogonal (aliased or correlated "
-            "columns); the reported main-effect sums of squares are marginal "
-            "(unadjusted) and do not decompose additively -- interpret with "
-            "caution or fit a joint linear model",
+            "columns); the sums of squares are sequential (Type I): they add "
+            "up to the total, but each term is adjusted only for the terms "
+            "listed before it, so they depend on the order of the factors",
             stacklevel=2,
         )
 

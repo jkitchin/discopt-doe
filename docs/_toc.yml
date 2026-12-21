@@ -17,9 +17,11 @@ parts:
       - file: notebooks/maxpro-designs
       - file: notebooks/uniform-designs
       - file: notebooks/mixed-level-designs
+      - file: notebooks/doehlert-designs
   - caption: Model-Based & Sequential DoE
     chapters:
       - file: notebooks/model_based_doe
+      - file: notebooks/stiff-ode-diffrax
       - file: targeted-design
       - file: notebooks/targeted-design-example
       - file: notebooks/identifiability-estimability

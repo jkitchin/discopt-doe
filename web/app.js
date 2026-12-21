@@ -1335,7 +1335,7 @@ async function runAnalyses(out, pending, diag) {
       block(
         "ANOVA over factor levels",
         `${anova.n_observations} observations · grand mean ${num(anova.grand_mean)}` +
-          (anova.balanced ? " · balanced" : " · unbalanced (marginal SS)") +
+          (anova.balanced ? " · balanced" : " · unbalanced (sequential SS, order-dependent)") +
           ` · significance at α = ${ALPHA}`,
         (el) => {
           if (anova.rows.length) {
