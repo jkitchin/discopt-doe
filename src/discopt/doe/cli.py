@@ -5501,7 +5501,8 @@ def _build_doehlert_followup(
     if left_out_ids and operation == "add-factor":
         warnings.append(
             f"run(s) {left_out_ids} of {source.path} are not on the Doehlert lattice "
-            "(added by `extend`?) and were not carried over."
+            "(added by `extend`, or their values edited or rounded too far?) and were "
+            "not carried over."
         )
     parameter_names = basis_parameter_names(basis, len(names))
     return {
@@ -5572,6 +5573,7 @@ def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
                 f"--center names unknown factor(s) {unknown}; known: {list(design.factors)}"
             )
 
+    details["requested_center"] = {n: center[n] for n in design.factors if n in center}
     seed = wb.seed() + 1 if params.seed is None else int(params.seed)
     try:
         update = shift_doehlert(
@@ -5592,7 +5594,8 @@ def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
         elif params.to_best is not None and "lattice" in msg:
             msg = (
                 f"the best run (#{details['best_run_id']}) is not on the Doehlert lattice "
-                "(added by `extend`?), so the design cannot be centred on it. Pass "
+                "(added by `extend`, or its values edited or rounded by more than a "
+                "quarter of a level step?), so the design cannot be centred on it. Pass "
                 "--center with the nearest design point instead."
             )
         raise DoEError(msg) from e
@@ -5647,11 +5650,25 @@ def do_add_factor(params: DoehlertAddFactorParams) -> dict[str, Any]:
     )
 
 
+def _snapped_from(out: dict[str, Any]) -> str:
+    """The requested centre values that were moved onto the lattice, as text."""
+    requested = out.get("requested_center") or {}
+    moved = {
+        name: value
+        for name, value in requested.items()
+        if not math.isclose(float(value), out["new_center"][name], rel_tol=1e-9, abs_tol=1e-12)
+    }
+    return ", ".join(f"{k}={v:g}" for k, v in moved.items())
+
+
 def _print_doehlert_followup(out: dict[str, Any]) -> None:
     print(f"created workbook: {out['workbook_path']}  (from {out['previous_workbook']})")
     if out["operation"] == "shift":
         centre = ", ".join(f"{k}={v:g}" for k, v in out["new_center"].items())
         how = f"best run #{out['best_run_id']}" if "best_run_id" in out else "as given"
+        snapped = _snapped_from(out)
+        if snapped:
+            how += f", snapped from {snapped}"
         print(f"  moved to:      {centre}  ({how})")
     else:
         f = out["added_factor"]

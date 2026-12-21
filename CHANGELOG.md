@@ -79,7 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ones. Both return a `DoehlertUpdate` with `new_runs`, `reused_runs` and the
   full `.design` (whose rows record which old run each reused point came from),
   take `limits=` to refuse new runs past a hard limit, and can be chained.
-  Previous runs are matched within 5% of each factor's level step, so values
+  Previous runs are matched within a quarter of each factor's level step, so values
   rounded in a spreadsheet still count as done, and a requested centre snaps
   onto the lattice. Every previous run that is a point of the new design is
   carried, replicates included (`center_points` is a minimum); the rest are

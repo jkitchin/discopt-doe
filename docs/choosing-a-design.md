@@ -259,8 +259,8 @@ range on the value it was held at. The new factor gets 3 levels.
 
 Both write a **new** campaign workbook. The shared runs are copied into batch 1
 with their measurements, every replicate included; the new runs are batch 2. The
-source workbook is not changed. Runs are matched to the new design within 5% of
-a level step, so values rounded in a spreadsheet (1.67 for 1.6667) still count as
+source workbook is not changed. Runs are matched to the new design within a quarter
+of a level step, so values rounded in a spreadsheet (1.67 for 1.6667) still count as
 done; old runs outside the new design are listed, not silently dropped.
 
 ```bash

@@ -790,10 +790,12 @@ def _check_doehlert(design: ClassicalDesign, center_points: int, caller: str) ->
 
 # Runs match a lattice point, and a requested centre snaps onto one, when every
 # coordinate is within this fraction of that factor's lattice step. The step is
-# the smallest gap between two levels of the factor, so 5% can never confuse two
-# lattice points, yet it absorbs the rounding of a value typed or formatted in a
-# spreadsheet (1.67 for 1.6667) for any sensible range.
-_LATTICE_TOL = 0.05
+# the smallest gap between two levels of the factor, and every lattice
+# coordinate is a whole number of steps, so any window under half a step can
+# never confuse two lattice points. A quarter step leaves room for values
+# rounded in a spreadsheet (1.67 for 1.6667): to 2 decimals, a factor on 0..1
+# is still matched with 10 factors, where its step is 1/20.
+_LATTICE_TOL = 0.25
 
 
 def _doehlert_tolerance(k: int) -> np.ndarray:
@@ -945,7 +947,7 @@ def shift_doehlert(
     some new runs fall outside the old bounds. That is the point of the move,
     but pass ``limits`` if a factor cannot go past some value.
 
-    Previous runs are matched to the new design's points within 5% of each
+    Previous runs are matched to the new design's points within a quarter of each
     factor's level step, so values rounded in a spreadsheet (1.67 for 1.6667)
     still count as done. Every previous run that is a point of the new design
     is carried, replicates included; the rest are listed in ``left_out``.
