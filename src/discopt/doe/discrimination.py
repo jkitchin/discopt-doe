@@ -47,9 +47,9 @@ from itertools import combinations
 from typing import Callable
 
 import numpy as np
-from scipy.optimize import minimize
 
 from discopt.doe.design import DesignCriterion
+from discopt.doe._fd import adaptive_fd_step, minimize_in_box
 from discopt.doe.fim import FIMResult
 from discopt.estimate import Experiment
 from discopt.doe._seed import SeedLike, normalize_seed
@@ -259,7 +259,12 @@ def discriminate_design(
         return -value  # all discrimination criteria are maximised
 
     best_design = _optimize_over_design(
-        objective, design_bounds, n_starts=n_starts, local_refine=local_refine, seed=rng_seed
+        objective,
+        design_bounds,
+        n_starts=n_starts,
+        local_refine=local_refine,
+        seed=rng_seed,
+        fd_eps=adaptive_fd_step(*experiments.values()),
     )
     if best_design is None:
         msg = "No feasible design found for discrimination"
@@ -422,6 +427,7 @@ def discriminate_compound(
             n_starts,
             local_refine,
             rng_seed,
+            adaptive_fd_step(*experiments.values()),
         )
         ref_disc = _reference_optimum(
             lambda d: (lambda t: -t[1] if t else _SINGULAR_SENTINEL)(_terms(d)),
@@ -431,6 +437,7 @@ def discriminate_compound(
             n_starts,
             local_refine,
             rng_seed,
+            adaptive_fd_step(*experiments.values()),
         )
         if ref_disc is None or ref_disc <= 0.0:
             raise ValueError(
@@ -453,7 +460,12 @@ def discriminate_compound(
         return _SINGULAR_SENTINEL if not np.isfinite(value) else -value
 
     best_design = _optimize_over_design(
-        objective, design_bounds, n_starts=n_starts, local_refine=local_refine, seed=rng_seed
+        objective,
+        design_bounds,
+        n_starts=n_starts,
+        local_refine=local_refine,
+        seed=rng_seed,
+        fd_eps=adaptive_fd_step(*experiments.values()),
     )
     if best_design is None:
         raise RuntimeError("No feasible design found for compound discrimination")
@@ -1049,6 +1061,7 @@ def _reference_optimum(
     n_starts: int,
     local_refine: bool,
     seed: int,
+    fd_eps: float | None = None,
 ) -> float | None:
     """Best achievable value of one term on its own, for log-efficiencies.
 
@@ -1056,7 +1069,12 @@ def _reference_optimum(
     optimum has to be found first -- one extra search per term.
     """
     best = _optimize_over_design(
-        pure_objective, design_bounds, n_starts=n_starts, local_refine=local_refine, seed=seed
+        pure_objective,
+        design_bounds,
+        n_starts=n_starts,
+        local_refine=local_refine,
+        seed=seed,
+        fd_eps=fd_eps,
     )
     if best is None:
         return None
@@ -1071,8 +1089,13 @@ def _optimize_over_design(
     n_starts: int,
     local_refine: bool,
     seed: int,
+    fd_eps: float | None = None,
 ) -> dict[str, float] | None:
-    """Multi-start + optional L-BFGS-B over a scalar minimisation objective."""
+    """Multi-start + optional L-BFGS-B over a scalar minimisation objective.
+
+    ``fd_eps`` (from :func:`~discopt.doe._fd.adaptive_fd_step`) sets a
+    finite-difference step above an adaptive ODE solver's noise.
+    """
     design_names = list(design_bounds.keys())
     rng = np.random.default_rng(seed)
 
@@ -1131,7 +1154,7 @@ def _optimize_over_design(
         for _, cand in scored:
             x0 = np.array([cand[n] for n in design_names], dtype=float)
             try:
-                res = minimize(_wrapped, x0, method="L-BFGS-B", bounds=bounds)
+                res = minimize_in_box(_wrapped, x0, method="L-BFGS-B", bounds=bounds, fd_eps=fd_eps)
             except Exception as e:  # noqa: BLE001
                 failures.append(str(e))
                 continue

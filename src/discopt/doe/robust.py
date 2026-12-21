@@ -421,7 +421,22 @@ def robust_optimal_experiment(
     fresh draws (``design_efficiencies``) before relying on the guarantee.
     """
     seed = normalize_seed(seed)
-    from scipy.optimize import minimize
+    from discopt.doe._fd import adaptive_fd_step, minimize_in_box
+
+    # An adaptive ODE solver (method="diffrax") needs a finite-difference step
+    # above its noise; for every other model this is plain scipy minimize.
+    _fd_eps = adaptive_fd_step(experiment)
+
+    def minimize(fun, x0, *, method, bounds, constraints=(), options=None):
+        return minimize_in_box(
+            fun,
+            x0,
+            method=method,
+            bounds=bounds,
+            constraints=constraints,
+            options=options,
+            fd_eps=_fd_eps,
+        )
 
     crit = _normalize_criterion(criterion)
     if robust not in ("expected", "maximin"):

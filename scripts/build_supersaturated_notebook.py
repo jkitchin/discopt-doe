@@ -71,6 +71,9 @@ code(
     """import os
 os.environ["JAX_PLATFORMS"] = "cpu"
 
+import textwrap
+import warnings
+
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -216,15 +219,20 @@ md(
 orthogonal. Here many inert factors are correlated ($r = \\pm 1/3$) with an
 active one, and each such factor picks up a share of its effect. Real and inert factors
 are no longer cleanly separated, and the standard errors have no residual
-degrees of freedom behind them."""
+degrees of freedom behind them. `effects_estimates` says so: it falls back to
+Lenth's pseudo standard error, which assumes orthogonal contrasts, and warns."""
 )
 
 code(
-    """contrasts = effects_estimates(design.rows, "yield", design.factors, levels)
+    """with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    contrasts = effects_estimates(design.rows, "yield", design.factors, levels)
 for e in contrasts[:8]:
     tag = "  <- active" if e["factor"] in TRUE else ""
     print(f"{e['factor']:14s} {e['effect']:+7.2f}{tag}")
 print("...")
+for w in caught:
+    print(textwrap.fill(f"warning: {w.message}", 88))
 """
 )
 
@@ -334,7 +342,10 @@ for n_active in counts:
         chosen = set(picked)
         simulate(design.rows, coefs, seed=int(sim_rng.integers(1 << 30)))
         for s, kw in settings.items():
-            found = set(lasso_screening(design, "yield", **kw).active)
+            with warnings.catch_warnings():
+                # past max_active the default warns that the cap hides a larger model
+                warnings.simplefilter("ignore")
+                found = set(lasso_screening(design, "yield", **kw).active)
             tally[s][0] += len(found & chosen) / n_active if n_active else 0.0
             tally[s][1] += len(found - chosen)
     for s in settings:
@@ -370,7 +381,13 @@ md(
   $n/4$) about four in five are, and at $n/3$ (here 4) about two in three;
   past that a 12-run experiment cannot sort the real effects out from 22
   candidates. Plan the run count so that you expect at most about $n/4$
-  active factors.
+  active factors. When more factors than `max_active` are active, no
+  allowed set fits and the screen can come back empty; `lasso_screening`
+  then repeats the search with the cap lifted and warns when that finds a
+  larger model, and it warns when pruning removes every selected factor
+  (the simulation above silences those warnings). An empty result without a
+  warning still does not mean that nothing is active: with about $n - 4$ or
+  more active factors no model the runs can score fits at all.
 * Pruning at $0.01/k$ is a Bonferroni correction: the subset search tries
   thousands of sets, so the refit p-values of the winner are optimistic, and
   a strict level is what keeps chance fits out. If missing a factor would be

@@ -415,9 +415,23 @@ def lasso_screening(
     prune : float, "auto" or None, default "auto"
         p-value above which a selected factor is dropped in the
         backward-elimination step; ``"auto"`` is ``0.01 / k`` with the subset
-        search and 0.01 otherwise; ``None`` skips the step.
+        search and 0.01 otherwise; ``None`` skips the step. The factors it
+        removes are in ``dropped``. When it removes every selected factor a
+        ``UserWarning`` says so: an empty ``active`` with a non-empty
+        ``dropped`` means a model was selected and then pruned away, not that
+        nothing is active. Under pure noise that is the usual outcome too, so
+        the warning is a prompt to look, not a sign of a real effect.
     max_active : int, optional
-        Largest active set considered. Defaults to ``max(1, n // 3)``.
+        Largest active set considered. Defaults to ``max(1, n // 3)``. With
+        more active factors than this, no allowed set fits and the selection
+        can return none at all. When the selected set is empty or at the cap,
+        the selection is repeated with the largest cap the runs allow (and
+        the same pruning), and a ``UserWarning`` says when that finds a
+        better, larger model. That cap is ``n - 4`` (AICc needs a residual):
+        with about that many factors active (8 of 11 in a 12-run
+        Plackett-Burman design) no model the runs can score fits, and the
+        result can be empty with nothing dropped and no warning. An empty
+        result never proves that nothing is active.
     alpha : float, optional
         Use this penalty instead of choosing one (``prune`` still applies).
     n_alphas : int, default 100
@@ -513,7 +527,24 @@ def lasso_screening(
 
     if prune == "auto":
         prune = 0.01 / k if search == "subsets" and alpha is None else 0.01
+    if alpha is None and len(chosen) in (0, max_active):
+        _warn_if_cap_hides_a_better_model(
+            rows, response, factors, lv, selection, prune, search, n_alphas, n, k, max_active
+        )
     idx = _prune(X, y, chosen, prune) if prune is not None else chosen
+    if len(chosen) and not len(idx):
+        import warnings
+
+        warnings.warn(
+            f"{selection} selected {len(chosen)} factor(s) "
+            f"({', '.join(factors[j] for j in chosen)}) and pruning at p > {prune:.3g} "
+            "removed all of them, so none is reported. An empty result is not evidence "
+            "that nothing is active; rerun with prune=None to see the selected model, "
+            "and confirm with more runs. (Under pure noise this is also the usual "
+            "outcome.)",
+            UserWarning,
+            stacklevel=2,
+        )
     effects, intercept, sigma = _refit(X, y, idx)
     for e, j in zip(effects, idx):
         f = factors[j]
@@ -537,6 +568,59 @@ def lasso_screening(
 
 # --------------------------------------------------------------------------
 # internals
+
+
+def _warn_if_cap_hides_a_better_model(
+    rows: Sequence[Mapping[str, object]],
+    response: str,
+    factors: Sequence[str],
+    lv: Mapping[str, tuple[object, object]],
+    selection: str,
+    prune: float | None,
+    search: str,
+    n_alphas: int,
+    n: int,
+    k: int,
+    max_active: int,
+) -> None:
+    """Warn when a model larger than ``max_active`` scores better.
+
+    The selected model is empty or at the cap. With more active factors than
+    the cap, no set of at most ``max_active`` factors fits, and the criterion
+    may then prefer the empty model: the screen reports nothing although the
+    response varies far more than the noise. Re-run the selection with the
+    largest cap the runs allow (AICc needs ``n - p - 2 >= 1``) and the same
+    pruning, and warn when that keeps more factors than ``max_active``. The
+    pruning keeps chance fits found by the wider search from triggering it.
+    """
+    import warnings
+
+    wider = min(k, n - 4)
+    if wider <= max_active:
+        return
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        probe = lasso_screening(
+            rows,
+            response,
+            factors,
+            lv,
+            selection=selection,
+            prune=prune,
+            max_active=wider,
+            n_alphas=n_alphas,
+            search=search,
+        )
+    if len(probe.active) > max_active:
+        warnings.warn(
+            f"the selection allowed at most max_active={max_active} factors; with the "
+            f"cap lifted, {selection} prefers a model with {len(probe.active)} factors "
+            f"({', '.join(probe.active)}; residual SD {probe.sigma:.3g}). More factors "
+            f"than the cap appear to be active: rerun with max_active={len(probe.active)} "
+            "or larger.",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _e_s2_lower_bound(n: int, k: int) -> float:

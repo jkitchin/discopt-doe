@@ -458,6 +458,32 @@ class ODEExperiment(Experiment):
         _, jac = self._compiled()
         return np.asarray(jac(*self._vectors(theta, design)))
 
+    def _jacobian_and_design_derivative(
+        self, theta: Mapping[str, float], design: Mapping[str, float]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """``(∂y/∂θ, ∂²y/∂u∂θ)``, the latter indexed design input first.
+
+        Lets a design search follow an exact gradient. Kept here, not left to the
+        generic FIM kernel, because that one integrates once per response:
+        for a diffrax model with four responses it took 19 s to compile, and 40 ms
+        to run, what a single solve does in 2 s and 3 ms.
+        """
+        from discopt.doe.fim import _experiment_fingerprint, _jacobian_with_tangents
+
+        jax, jnp = _jax()
+        key = _experiment_fingerprint(self)
+        store = self.__dict__.setdefault("_ode_design_compiled", {})
+        if key not in store:
+            store.clear()
+
+            def jac(u_vec, theta_vec):
+                return jax.jacfwd(lambda th: self._response_fn(*th, *u_vec))(theta_vec)
+
+            store[key] = _jacobian_with_tangents(jac)
+        th, u = self._vectors(theta, design)
+        J, dJ = store[key](u, jnp.eye(len(u)), th)
+        return np.asarray(J), np.asarray(dJ)
+
     def fim(
         self,
         theta: Mapping[str, float],
@@ -510,7 +536,10 @@ class ODEExperiment(Experiment):
             advice = "tighten the solver rtol/atol"
         else:
             fine = dataclasses.replace(self, n_steps=2 * int(self.n_steps))
-            advice = "increase n_steps, or use method='trapezoid' for a stiff system"
+            advice = (
+                "increase n_steps; for a stiff system use method='diffrax' "
+                "(pip install discopt-doe[diffrax]) or method='trapezoid'"
+            )
         change = 0.0
         nonfinite = None  # "coarse" or "fine" when that integration gave inf/nan
         for coarse_val, fine_val in (

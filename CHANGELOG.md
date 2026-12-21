@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `optimal_experiment` and `batch_optimal_experiment` now refine a design on a
+  `method="diffrax"` ODE model. scipy's default finite-difference step (1.5e-8,
+  absolute) measured the adaptive solver's error rather than the slope, so the
+  refinement returned its start (Robertson kinetics: a sampling time stayed at
+  400 s; the optimum is near 925 s). The refinement now follows an exact gradient:
+  JAX differentiates the sensitivities with respect to the design inputs, through
+  the ODE solve, and the criterion's derivative is in closed form. This applies to
+  every explicit model and every criterion, including targets and prediction
+  regions. Models with constraints or implicit states, which have no such
+  gradient, are still differenced (#93). The searches with no exact gradient,
+  `discriminate_design`, `discriminate_compound`, `robust_optimal_experiment` and the
+  point refinement of `approximate_targeted_design`, now difference a diffrax model
+  the same way: central differences at `sqrt(rtol)` of each input's range.
+- `optimal_experiment` with design constraints could return an unrefined start: a
+  refinement that ended slightly infeasible displaced the feasible ones and was then
+  dropped. Infeasible refinements are now skipped, and a constrained search is
+  restarted from its result while that helps, since SLSQP stalls on the kink of a
+  constraint such as `max(times) <= limit`.
+- `level_means` returns least-squares (adjusted) means whenever the level counts are
+  unequal (with two or more factors), not only when frequencies are non-proportional. With the dummy levels of
+  an orthogonal array, plain means carry a constant offset per factor (#91).
+- `effects_estimates` warns when it falls back to Lenth's method on correlated effect
+  columns (a supersaturated design, or interactions partially aliased with main
+  effects), where inert factors get spuriously small p-values, and points to
+  `lasso_screening` (#90).
+- `lasso_screening` warns when the `max_active` cap hides a better, larger model:
+  with more active factors than the cap it returned nothing, silently. When the
+  selected set is empty or at the cap, it repeats the selection with the largest cap
+  the runs allow (same pruning) and names the factors that model keeps. It also
+  warns when pruning removes every selected factor, so an empty result says why
+  (under pure noise that is the usual outcome as well). `discopt doe screen`
+  reports both as notes instead of just "no factor stands out from the noise" (#89).
+
+### Changed
+- `ODEExperiment.check_accuracy` on a fixed-step method now suggests
+  `method='diffrax'` (the adaptive stiff integrator) as well as `method='trapezoid'`
+  for a stiff system (#92).
+
 ## [0.9.0] - 2026-12-20
 
 ### Added

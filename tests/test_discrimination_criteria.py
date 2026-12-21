@@ -516,18 +516,20 @@ class TestMultiStartRefinement:
         rather than for their sampled value. Raising ``n_starts`` grew the
         pool too, so it could never rescue a dropped start.
         """
+        from discopt.doe import _fd
         from discopt.doe import discrimination as _disc
 
         bounds = {"x": (0.0, 8.3), "y": (0.0, 1.0)}
         n_starts = 5
         seen: list[float] = []
-        real_minimize = _disc.minimize
+        # the refinement calls scipy through discopt.doe._fd.minimize_in_box
+        real_minimize = _fd.minimize
 
         def counting_minimize(fun, x0, **kw):
             seen.append(float(np.asarray(x0, dtype=float)[0]))
             return real_minimize(fun, x0, **kw)
 
-        _disc.minimize = counting_minimize
+        _fd.minimize = counting_minimize
         try:
             _disc._optimize_over_design(
                 lambda d: self._rugged(d) + d["y"],
@@ -537,7 +539,7 @@ class TestMultiStartRefinement:
                 seed=0,
             )
         finally:
-            _disc.minimize = real_minimize
+            _fd.minimize = real_minimize
 
         expected = self._candidates(bounds, n_starts, 0)
         assert len(seen) == len(expected), (

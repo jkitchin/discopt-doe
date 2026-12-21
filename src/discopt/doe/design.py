@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 import numpy as np
 from scipy.optimize import minimize
 
+from discopt.doe._design_gradient import criterion_gradient, eigen_objective_gradient
 from discopt.doe.fim import (
     FIMResult,
     ParameterScaledExperiment,
     parameter_scale,
     predict_responses,
+    _make_design_gradient_evaluator,
     _make_direct_fim_evaluator,
     compute_fim,
     compute_fim_batch,
@@ -710,23 +712,14 @@ def optimal_experiment(
                 equality_constraints=eq,
                 inequality_constraints=ineq,
             )
-            if attempt is not None and (
-                refined is None or _is_better(attempt[1], refined[1], criterion)
-            ):
+            # SLSQP does not guarantee exact feasibility. Drop an infeasible
+            # attempt here: it often looks best, and would displace feasible ones.
+            if attempt is None or (constrained and not _is_feasible(attempt[0], eq, ineq)):
+                continue
+            if refined is None or _is_better(attempt[1], refined[1], criterion):
                 refined = attempt
         if refined is not None:
-            r_design, r_criterion, r_fim_result = refined
-            # Unconstrained: accept any improvement. Constrained: SLSQP does
-            # not guarantee exact feasibility, so accept only feasible refined
-            # designs — and prefer one whenever we have no feasible incumbent.
-            accept = (
-                _is_better(r_criterion, best_criterion, criterion)
-                if best_design is not None
-                else True
-            )
-            if constrained:
-                accept = accept and _is_feasible(r_design, eq, ineq)
-            if accept:
+            if best_design is None or _is_better(refined[1], best_criterion, criterion):
                 best_design, best_criterion, best_fim_result = refined
 
         # Constrained fallback: refining only the best-by-criterion seed can
@@ -1173,6 +1166,178 @@ def _top_candidates(
     return [d for _, d in scored[:k]]
 
 
+def _adaptive_solver_fd_step(experiment: Experiment) -> float | None:
+    """Finite-difference step, in bounds-normalized units, for an adaptive solver.
+
+    Only the fallback needs it: a model JAX can differentiate with respect to
+    the design is searched with an exact gradient (:class:`_DesignSearch`).
+
+    ``None`` for every model whose criterion is smooth to round-off. For an
+    ODE experiment integrated with ``method="diffrax"`` the criterion carries
+    error of order the solver's ``rtol``; a step of ``sqrt(rtol)`` of the
+    design range balances that noise against the truncation error.
+    """
+    # One definition, shared with the searches that have no exact gradient.
+    from discopt.doe._fd import adaptive_fd_step
+
+    return adaptive_fd_step(experiment)
+
+
+# How far a design may violate a constraint and still count as feasible.
+_FEASIBILITY_TOL = 1e-6
+
+
+class _DesignSearch:
+    """scipy search over design inputs, with an exact gradient where there is one.
+
+    ``value(x)`` is the minimized objective in physical units.
+    ``value_and_grad(x)``, when given, returns it with its exact gradient; the
+    gradient is ``None`` or non-finite where it does not exist (a singular FIM,
+    ``x**n`` differentiated at a bound of 0), and the objective is differenced at
+    that point only. If it raises, the model cannot be differentiated twice and
+    the whole search uses finite differences.
+
+    Searches with an exact gradient run in bounds-normalized coordinates, since
+    scipy's gradient tolerance is absolute and design inputs have arbitrary
+    units. Both scipy methods start from a unit Hessian, so their first step *is*
+    the gradient, and on a unit box it can leap out of the start's basin; the box
+    is widened to keep that step within ``_FIRST_STEP`` of the range.
+
+    Without one, an adaptive ODE solver (``fd_eps`` given) is searched in the same
+    coordinates with central differences at a step above its error, and any other
+    model in physical coordinates with scipy's default differences.
+    """
+
+    _FIRST_STEP = 0.1  # largest first step, as a fraction of each input's range
+    _MAX_RESTARTS = 3
+
+    def __init__(
+        self,
+        value: Callable[[np.ndarray], float],
+        value_and_grad: Callable[[np.ndarray], tuple[float, np.ndarray | None]] | None,
+        bounds: Sequence[tuple[float, float]],
+        fd_eps: float | None,
+    ) -> None:
+        self._value = value
+        self._value_and_grad = value_and_grad
+        self._fd_eps = fd_eps
+        self._bounds = [(float(a), float(b)) for a, b in bounds]
+        self._lo = np.array([b[0] for b in self._bounds])
+        self._hi = np.array([b[1] for b in self._bounds])
+        self._span = np.where(self._hi > self._lo, self._hi - self._lo, 1.0)
+        self._width = 1.0  # of the normalized box
+
+    @property
+    def _normalized(self) -> bool:
+        return self._value_and_grad is not None or self._fd_eps is not None
+
+    @property
+    def bounds(self) -> list[tuple[float, float]]:
+        if not self._normalized:
+            return self._bounds
+        return [(0.0, self._width if b > a else 0.0) for a, b in self._bounds]
+
+    def to_x(self, z: np.ndarray) -> np.ndarray:
+        z = np.asarray(z, dtype=float)
+        if not self._normalized:
+            return z
+        return np.clip(self._lo + z / self._width * self._span, self._lo, self._hi)
+
+    def from_x(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=float)
+        return (x - self._lo) / self._span * self._width if self._normalized else x
+
+    def value(self, z: np.ndarray) -> float:
+        return self._value(self.to_x(z))
+
+    def _difference(self, z: np.ndarray) -> np.ndarray:
+        """Central differences (one-sided at a bound) at a fixed fraction of the range."""
+        h = (self._fd_eps or 1e-6) * self._width
+        grad = np.zeros(len(z))
+        for k, (a, b) in enumerate(self.bounds):
+            up, down = z.copy(), z.copy()
+            up[k], down[k] = min(z[k] + h, b), max(z[k] - h, a)
+            if up[k] > down[k]:
+                grad[k] = (self.value(up) - self.value(down)) / (up[k] - down[k])
+        return grad
+
+    def _fun_and_jac(self, z: np.ndarray) -> tuple[float, np.ndarray]:
+        assert self._value_and_grad is not None
+        value, grad = self._value_and_grad(self.to_x(z))
+        if grad is None or not np.all(np.isfinite(grad)):
+            return value, self._difference(np.asarray(z, dtype=float))
+        return value, grad * self._span / self._width
+
+    def minimize(self, x0: np.ndarray, constraints: Sequence[tuple[str, Callable]] = ()) -> Any:
+        """Refine from ``x0``; ``constraints`` are ``("eq" | "ineq", g(x))`` pairs.
+
+        Returns the scipy result, whose ``x`` is in physical units.
+
+        A constrained search with an exact gradient is restarted from its result
+        while that helps: SLSQP linearizes the constraints, and stalls on the kink
+        of one such as ``max(times) <= limit``.
+        """
+        res = self._minimize_once(x0, constraints)
+        if not constraints or self._value_and_grad is None:
+            return res
+
+        def violation(x: np.ndarray) -> float:
+            gaps = [abs(float(g(x))) if kind == "eq" else -float(g(x)) for kind, g in constraints]
+            return max(0.0, *gaps)
+
+        for _ in range(self._MAX_RESTARTS):
+            again = self._minimize_once(res.x, constraints)
+            was, now = violation(res.x), violation(again.x)
+            if now > max(was, _FEASIBILITY_TOL):
+                break
+            if was <= _FEASIBILITY_TOL and not again.fun < res.fun - 1e-6:
+                break
+            res = again
+        return res
+
+    def _minimize_once(self, x0: np.ndarray, constraints: Sequence[tuple[str, Callable]]) -> Any:
+        if self._value_and_grad is not None:
+            self._width = 1.0
+            try:
+                _, grad = self._fun_and_jac(self.from_x(x0))
+            except Exception:  # noqa: BLE001 - not twice differentiable: difference it
+                self._value_and_grad = None
+            else:
+                # A step g/width in a box of this width is g/width^2 of the range.
+                steepest = float(np.max(np.abs(grad), initial=0.0))
+                self._width = max(1.0, np.sqrt(steepest / self._FIRST_STEP))
+        kwargs: dict[str, Any] = {"bounds": self.bounds, "method": "L-BFGS-B"}
+        if constraints:
+            kwargs["method"] = "SLSQP"
+            kwargs["constraints"] = [
+                {"type": kind, "fun": (lambda z, g=g: float(g(self.to_x(z))))}
+                for kind, g in constraints
+            ]
+        fun: Callable = self.value
+        if self._value_and_grad is not None:
+            fun, kwargs["jac"] = self._fun_and_jac, True
+            if not constraints:
+                kwargs["options"] = {"gtol": 1e-5 / self._width}  # 1e-5 on the unit box
+        elif self._fd_eps is not None:
+            # Not scipy's differences: its relative step vanishes next to z = 0.
+            kwargs["jac"] = self._difference
+        res = minimize(fun, self.from_x(x0), **kwargs)
+        res.x = self.to_x(res.x)
+        return res
+
+
+def _objective_gradient(
+    fim: np.ndarray, criterion: str, region: Any, crit: float, *, smooth: bool
+) -> np.ndarray | None:
+    """``d(objective)/dF`` for the objective ``±crit``, or ``±log(crit)`` where log-scaled."""
+    G = criterion_gradient(fim, criterion, region, smooth=smooth)
+    if G is None:
+        return None
+    if _log_scaled(criterion, region):
+        G = G / crit
+    return -G if _is_maximization(criterion) else G
+
+
 def _refine_single_design(
     experiment: Experiment,
     param_values: dict[str, float],
@@ -1191,13 +1356,17 @@ def _refine_single_design(
     bounds = [design_bounds[n] for n in design_names]
     x0 = np.array([seed_design[n] for n in design_names], dtype=float)
 
-    # The scipy refiner evaluates the FIM many times (each L-BFGS-B / SLSQP step
-    # plus its finite-difference gradient). For a pure explicit response model,
-    # build the model and JIT-compile the response Jacobian ONCE here and reuse
-    # it across every evaluation, instead of rebuilding + re-tracing per call
-    # inside compute_fim. Falls back to per-call compute_fim (which solves) for
-    # constrained / implicit-state models, where the evaluator is None.
+    # The scipy refiner evaluates the FIM many times. For a pure explicit response
+    # model, build the model and JIT-compile the response Jacobian ONCE here and
+    # reuse it across every evaluation, instead of rebuilding + re-tracing per
+    # call inside compute_fim. Falls back to per-call compute_fim (which solves)
+    # for constrained / implicit-state models, where the evaluator is None.
     evaluator = _make_direct_fim_evaluator(experiment, param_values, prior_fim=prior_fim)
+    # The same models give an exact design gradient: JAX differentiates the
+    # sensitivities with respect to the design inputs.
+    with_gradient = _make_design_gradient_evaluator(
+        experiment, param_values, design_names, prior_fim=prior_fim
+    )
 
     def eval_fim(design: dict[str, float]) -> FIMResult:
         if evaluator is not None:
@@ -1211,52 +1380,66 @@ def _refine_single_design(
     eigen = criterion in (DesignCriterion.E_OPTIMAL, DesignCriterion.ME_OPTIMAL)
     # E and ME are refined on a smooth stand-in (soft-min / soft-max of the
     # log-eigenvalues at a temperature tau), tightened in stages, then reported
-    # exactly. On the exact criteria a finite-difference gradient flips with
-    # whichever of two nearly equal eigenvalues round-off makes the smallest,
-    # so the refinement stalls at a crossing -- or not, run to run.
+    # exactly. The exact criteria have a kink wherever two eigenvalues cross, and
+    # the refinement stalls there -- or not, run to run, with round-off.
     temperature = [0.1]
 
-    def objective(x: np.ndarray) -> float:
-        design = to_design(x)
-        try:
-            fim_result = eval_fim(design)
-            if eigen:
-                mat = _eigen_matrix(fim_result.fim, region)
-                if mat is None:
-                    return _SINGULAR_SENTINEL
-                return _smooth_eigen_objective(mat, criterion, temperature[0])
-            crit = _evaluate_criterion(fim_result, criterion, region, smooth=True)
-        except Exception:
-            return _SINGULAR_SENTINEL
+    def from_fim(fim_result: FIMResult) -> float:
+        if eigen:
+            mat = _eigen_matrix(fim_result.fim, region)
+            if mat is None:
+                return _SINGULAR_SENTINEL
+            return _smooth_eigen_objective(mat, criterion, temperature[0])
+        crit = _evaluate_criterion(fim_result, criterion, region, smooth=True)
         if not np.isfinite(crit):
             return _SINGULAR_SENTINEL
         if log_scale:
             return _log_objective(crit, maximize)
         return -crit if maximize else crit
 
-    has_constraints = bool(equality_constraints) or bool(inequality_constraints)
-    if has_constraints:
-        scipy_cons = [
-            {"type": "eq", "fun": (lambda x, g=g: float(g(to_design(x))))}
-            for g in equality_constraints
-        ] + [
-            {"type": "ineq", "fun": (lambda x, h=h: float(h(to_design(x))))}
-            for h in inequality_constraints
-        ]
+    def objective(x: np.ndarray) -> float:
         try:
-            res = minimize(objective, x0, method="SLSQP", bounds=bounds, constraints=scipy_cons)
+            return from_fim(eval_fim(to_design(x)))
         except Exception:
-            return None
-    else:
+            return _SINGULAR_SENTINEL
+
+    def objective_and_gradient(x: np.ndarray) -> tuple[float, np.ndarray | None]:
+        assert with_gradient is not None
+        fim_result, pull_back = with_gradient(to_design(x))
+        fim = np.asarray(fim_result.fim)
         try:
-            res = minimize(objective, x0, method="L-BFGS-B", bounds=bounds)
+            value = from_fim(fim_result)
+            if value >= _SINGULAR_SENTINEL:
+                return value, None
             if eigen:
-                for tau in (0.01, 0.001):
-                    temperature[0] = tau
-                    res = minimize(objective, np.asarray(res.x), method="L-BFGS-B", bounds=bounds)
-                res = _nelder_mead_polish(objective, res, bounds)
-        except Exception:
-            return None
+                G = eigen_objective_gradient(
+                    fim, criterion, region if _is_target(region) else None, temperature[0]
+                )
+            else:
+                crit = _evaluate_criterion(fim_result, criterion, region, smooth=True)
+                G = _objective_gradient(fim, criterion, region, crit, smooth=True)
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+            return _SINGULAR_SENTINEL, None
+        return value, None if G is None else pull_back(G)
+
+    search = _DesignSearch(
+        objective,
+        None if with_gradient is None else objective_and_gradient,
+        bounds,
+        _adaptive_solver_fd_step(experiment),
+    )
+    constraints = [("eq", lambda x, g=g: g(to_design(x))) for g in equality_constraints] + [
+        ("ineq", lambda x, h=h: h(to_design(x))) for h in inequality_constraints
+    ]
+    try:
+        res = search.minimize(x0, constraints)
+        if eigen and not constraints:
+            for tau in (0.01, 0.001):
+                temperature[0] = tau
+                res = search.minimize(np.asarray(res.x))
+            res = _nelder_mead_polish(objective, res, bounds)
+    except Exception:
+        return None
 
     if not res.success and not np.isfinite(res.fun):
         return None
@@ -1356,7 +1539,7 @@ def _is_feasible(
     design: dict[str, float],
     equality_constraints: Sequence[DesignConstraint],
     inequality_constraints: Sequence[DesignConstraint],
-    tol: float = 1e-6,
+    tol: float = _FEASIBILITY_TOL,
 ) -> bool:
     """True if ``design`` satisfies all constraints within ``tol``.
 
@@ -1843,6 +2026,33 @@ def _joint_batch(
             return _log_objective(crit, maximize)
         return -crit if maximize else crit
 
+    with_gradient = _make_design_gradient_evaluator(experiment, param_values, design_names)
+
+    def objective_and_gradient(z: np.ndarray) -> tuple[float, np.ndarray | None]:
+        assert with_gradient is not None
+        pieces = [with_gradient(design) for design in unpack(z)]
+        fim = sum(np.asarray(r.fim) for r, _ in pieces)
+        if prior_fim is not None:
+            fim = fim + prior_fim
+        try:
+            crit = _criterion_from_fim(fim, criterion, region)
+            if not np.isfinite(crit) or (log_scale and crit <= 0):
+                return _SINGULAR_SENTINEL, None
+            value = _log_objective(crit, maximize) if log_scale else -crit if maximize else crit
+            G = _objective_gradient(fim, criterion, region, crit, smooth=False)
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+            return _SINGULAR_SENTINEL, None
+        if G is None:
+            return value, None
+        return value, np.concatenate([pull_back(G) for _, pull_back in pieces])
+
+    search = _DesignSearch(
+        objective,
+        None if with_gradient is None else objective_and_gradient,
+        flat_bounds,
+        _adaptive_solver_fd_step(experiment),
+    )
+
     rng = np.random.default_rng(seed)
 
     def project_stack(z: np.ndarray) -> np.ndarray:
@@ -1869,37 +2079,23 @@ def _joint_batch(
         starts.append(project_stack(structured))
 
     has_constraints = bool(equality_constraints) or bool(inequality_constraints)
-    scipy_cons = []
-    if has_constraints:
-
-        def slot_dict(z: np.ndarray, i: int) -> dict[str, float]:
-            return {name: float(z[i * d + j]) for j, name in enumerate(design_names)}
-
-        for i in range(n_experiments):
-            for g in equality_constraints:
-                scipy_cons.append(
-                    {"type": "eq", "fun": (lambda z, ii=i, gg=g: float(gg(slot_dict(z, ii))))}
-                )
-            for h in inequality_constraints:
-                scipy_cons.append(
-                    {"type": "ineq", "fun": (lambda z, ii=i, hh=h: float(hh(slot_dict(z, ii))))}
-                )
+    stack_constraints: list[tuple[str, Callable]] = []
+    for i in range(n_experiments):
+        for g in equality_constraints:
+            stack_constraints.append(("eq", lambda z, ii=i, gg=g: gg(unpack(z)[ii])))
+        for h in inequality_constraints:
+            stack_constraints.append(("ineq", lambda z, ii=i, hh=h: hh(unpack(z)[ii])))
 
     def _refine_joint(z0: np.ndarray) -> tuple[np.ndarray, float]:
         """Local refinement of one stacked start: SLSQP with constraints, else L-BFGS-B."""
         try:
-            if has_constraints:
-                res = minimize(
-                    objective, z0, method="SLSQP", bounds=flat_bounds, constraints=scipy_cons
-                )
-                # SLSQP need not end feasible: accept only a feasible stack.
-                if not all(
-                    _is_feasible(p, equality_constraints, inequality_constraints)
-                    for p in unpack(np.asarray(res.x))
-                ):
-                    return z0, _SINGULAR_SENTINEL
-            else:
-                res = minimize(objective, z0, method="L-BFGS-B", bounds=flat_bounds)
+            res = search.minimize(z0, stack_constraints)
+            # SLSQP need not end feasible: accept only a feasible stack.
+            if has_constraints and not all(
+                _is_feasible(p, equality_constraints, inequality_constraints)
+                for p in unpack(np.asarray(res.x))
+            ):
+                return z0, _SINGULAR_SENTINEL
         except Exception:
             return z0, _SINGULAR_SENTINEL
         if not np.isfinite(res.fun):

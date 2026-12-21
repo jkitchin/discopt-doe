@@ -332,7 +332,11 @@ def effects_estimates(
     design with every effect estimated) there is nothing to estimate sigma
     from, so the standard error falls back to Lenth's pseudo standard error
     (:func:`lenth_pse`), which borrows it from the smaller effects under
-    effect sparsity. The ``method`` key says which was used.
+    effect sparsity. The ``method`` key says which was used. Lenth's method
+    assumes orthogonal contrasts; when the effect columns are correlated (a
+    supersaturated design, or interactions partially aliased with main effects)
+    a ``UserWarning`` says the p-values are unreliable. Analyse a supersaturated
+    design with :func:`discopt.doe.lasso_screening`.
 
     The estimates are contrasts, exact for orthogonal designs. In a design with
     partial aliasing (Plackett-Burman, definitive screening) a contrast also
@@ -492,6 +496,7 @@ def effects_estimates(
                 }
             )
     else:
+        _warn_lenth_nonorthogonal([col for _, col, _, _ in terms], n)
         vals = [c[1] for c in contrasts]
         if len(vals) >= 3:
             pse = lenth_pse(vals).pse
@@ -520,6 +525,45 @@ def effects_estimates(
 
     effects.sort(key=lambda d: abs(float(cast(float, d["effect"]))), reverse=True)
     return effects
+
+
+def _warn_lenth_nonorthogonal(columns: Sequence[np.ndarray], n_runs: int) -> None:
+    """Warn when Lenth's method is applied to correlated effect columns.
+
+    Lenth's pseudo standard error assumes independent (orthogonal) contrasts.
+    In a supersaturated design, or with interaction columns partially aliased
+    with main effects, an inert factor's contrast picks up part of the active
+    effects, so its small Lenth p-value is spurious.
+    """
+    import warnings
+
+    if len(columns) < 2:
+        return
+    M = np.column_stack(columns)
+    norms = np.linalg.norm(M, axis=0)
+    norms[norms == 0] = 1.0
+    corr = (M.T @ M) / np.outer(norms, norms)
+    np.fill_diagonal(corr, 0.0)
+    max_r = float(np.max(np.abs(corr)))
+    if max_r <= 1e-8:
+        return
+    if len(columns) > n_runs - 1:
+        what = (
+            f"{len(columns)} effects from {n_runs} runs (more effects than the runs can "
+            "estimate: a supersaturated design, or a saturated one with runs missing)"
+        )
+    else:
+        what = f"{len(columns)} effects whose columns are not orthogonal"
+    warnings.warn(
+        f"effects_estimates fell back to Lenth's method on {what}; the largest "
+        f"|correlation| between effect columns is {max_r:.2f}. Lenth's pseudo "
+        "standard error assumes orthogonal contrasts, so inert factors correlated "
+        "with active ones can get spuriously small p-values. If runs are missing, "
+        "complete them; for a supersaturated design use discopt.doe.lasso_screening "
+        "instead.",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 class LenthResult(NamedTuple):

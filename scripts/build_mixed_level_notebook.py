@@ -420,8 +420,11 @@ md(
     r"""No warning is raised and the table carries no "unbalanced" note: the
 design is unbalanced (`balanced` is `False`) but has proportional frequencies,
 so every factor's SS is the same whichever order the factors are listed in.
-Because the main effects are orthogonal, the plain level means are
-unconfounded too. The `degas` effect is estimated from 12 runs against 6:"""
+Because the main effects are orthogonal, differences between plain level
+means are unconfounded too. (The plain means themselves are not: with unequal
+level counts each factor's means share an offset from the other factors, so
+`level_means` returns least-squares means here.) The `degas` effect is
+estimated from 12 runs against 6:"""
 )
 
 code(

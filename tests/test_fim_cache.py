@@ -248,9 +248,12 @@ def test_check_accuracy_flags_too_few_steps() -> None:
         measurement_error=0.01,
         n_steps=3,
     )
-    with pytest.warns(UserWarning, match="n_steps=3 is not converged"):
+    with pytest.warns(UserWarning, match="n_steps=3 is not converged") as rec:
         change = fast.check_accuracy({"k": 8.0})
     assert change > 1e-3
+    # The advice names the adaptive stiff integrator, not only the trapezoid rule.
+    msg = " ".join(str(w.message) for w in rec)
+    assert "method='diffrax'" in msg and "method='trapezoid'" in msg
     fine = ode_experiment(
         lambda t, x, p, u: {"A": -p["k"] * x["A"]},
         states={"A": 1.0},

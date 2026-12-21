@@ -152,7 +152,7 @@ def test_agrees_with_rk4_on_a_piecewise_temperature_profile() -> None:
     np.testing.assert_allclose(dfx.fim(theta), ref.fim(theta), rtol=1e-6)
 
 
-def _robertson(**kw):
+def _robertson(sample_times=(0.4, 4.0, 40.0, 400.0), **kw):
     def rhs(t, x, p, u):
         a, b, c = x["A"], x["B"], x["C"]
         return {
@@ -166,7 +166,7 @@ def _robertson(**kw):
         states={"A": 1.0, "B": 0.0, "C": 0.0},
         parameters={"k1": 0.04, "k2": 3e7, "k3": 1e4},
         measured=["A", "C"],
-        sample_times=[0.4, 4.0, 40.0, 400.0],
+        sample_times=list(sample_times),
         measurement_error=SIGMA,
         **kw,
     )
@@ -338,3 +338,155 @@ def test_bad_tolerances_and_step_limits_name_the_argument(kwargs, match) -> None
 
 def test_numpy_integer_max_steps_is_accepted() -> None:
     _decay(max_steps=np.int64(100))
+
+
+def _spy_on_minimize(monkeypatch) -> list:
+    import discopt.doe.design as design_mod
+
+    seen = []
+    real_minimize = design_mod.minimize
+
+    def spy(fun, x0, **kw):
+        seen.append((np.asarray(x0, dtype=float).copy(), kw))
+        return real_minimize(fun, x0, **kw)
+
+    monkeypatch.setattr(design_mod, "minimize", spy)
+    return seen
+
+
+def test_refine_follows_the_exact_gradient_through_the_solver(monkeypatch) -> None:
+    """Issue 93: scipy's default 1.5e-8 step measures diffrax's error, not the slope."""
+    seen = _spy_on_minimize(monkeypatch)
+    design = optimal_experiment(
+        _decay(), {"k": 0.5}, {"t1": (0.05, 10.0)}, n_starts=1, initial_designs=[{"t1": 5.0}]
+    )
+    assert design.design["t1"] == pytest.approx(2.0, rel=1e-4)
+    x0, kw = seen[0]
+    assert kw["jac"] is True
+    ((low, width),) = kw["bounds"]
+    assert low == 0.0
+    assert x0[0] / width == pytest.approx((5.0 - 0.05) / (10.0 - 0.05))
+
+
+def test_refine_without_a_gradient_steps_above_the_solver_noise(monkeypatch) -> None:
+    """The fallback: central differences at sqrt(rtol) of the range."""
+    import discopt.doe.design as design_mod
+    from discopt.doe.fim import ParameterScaledExperiment
+
+    exp = _decay()
+    assert design_mod._adaptive_solver_fd_step(exp) == pytest.approx(np.sqrt(exp.rtol))
+    assert design_mod._adaptive_solver_fd_step(_decay(method="rk4")) is None
+    wrapped = ParameterScaledExperiment(exp, np.array([0.5]))
+    assert design_mod._adaptive_solver_fd_step(wrapped) == pytest.approx(np.sqrt(exp.rtol))
+
+    monkeypatch.setattr(design_mod, "_make_design_gradient_evaluator", lambda *a, **k: None)
+    seen = _spy_on_minimize(monkeypatch)
+    design = optimal_experiment(
+        exp, {"k": 0.5}, {"t1": (0.05, 10.0)}, n_starts=1, initial_designs=[{"t1": 5.0}]
+    )
+    assert design.design["t1"] == pytest.approx(2.0, rel=1e-4)
+    _, kw = seen[0]
+    assert kw["bounds"] == [(0.0, 1.0)]
+    # The step is a fixed fraction of the range, also next to the lower bound,
+    # where scipy's own relative step would vanish.
+    search, asked = kw["jac"].__self__, []
+    monkeypatch.setattr(search, "value", lambda z: asked.append(z[0]) or 0.0)
+    for z in (1e-6, 0.5):
+        asked.clear()
+        kw["jac"](np.array([z]))
+        assert asked == pytest.approx([z + 1e-4, max(z - 1e-4, 0.0)])
+
+
+@pytest.mark.parametrize("method", ["diffrax", "rk4"])
+@pytest.mark.parametrize("times", [(1.0, 6.0), (6.0, 1.0), (3.0, 3.0)])
+def test_ode_design_derivative_matches_the_closed_form(method, times) -> None:
+    """One solve gives J and dJ/du, including unsorted and coincident sampling times."""
+    from discopt.doe.fim import _make_design_gradient_evaluator
+
+    exp = ode_experiment(
+        lambda t, x, p, u: {"A": -p["k"] * x["A"] * u["c"]},
+        states={"A": 1.0},
+        parameters={"k": 0.5},
+        measured=["A"],
+        sample_times=["t1", "t2"],
+        design_inputs={"t1": (0.05, 10.0), "t2": (0.05, 10.0), "c": (0.5, 2.0)},
+        measurement_error=0.01,
+        method=method,
+    )
+    c, k = 0.8, 0.5
+    names = ["c", "t2", "t1"]  # not the experiment's own order
+    evaluate = _make_design_gradient_evaluator(exp, {"k": k}, names)
+    assert evaluate is not None
+    result, pull_back = evaluate({"t1": times[0], "t2": times[1], "c": c})
+    t = np.array(times)
+    J = -c * t * np.exp(-k * c * t)
+    np.testing.assert_allclose(result.jacobian[:, 0], J, rtol=1e-4)
+    dt = -c * (1 - k * c * t) * np.exp(-k * c * t)
+    dc = -t * (1 - k * c * t) * np.exp(-k * c * t)
+    expected = 2 * 1e4 * np.array([J @ dc, J[1] * dt[1], J[0] * dt[0]])
+    np.testing.assert_allclose(pull_back(np.eye(1)), expected, rtol=2e-3)
+
+
+def test_joint_batch_refines_a_diffrax_model_from_a_poor_start() -> None:
+    """The joint strategy differenced through the solver too (issue 93)."""
+    from discopt.doe import batch_optimal_experiment
+
+    batch = batch_optimal_experiment(
+        _decay(), {"k": 0.5}, {"t1": (0.05, 10.0)}, 2, strategy="joint", n_starts=2, seed=0
+    )
+    np.testing.assert_allclose([d["t1"] for d in batch.designs], 2.0, rtol=1e-3)
+
+
+_ROB = {"k1": 0.04, "k2": 3e7, "k3": 1e4}
+
+
+@pytest.mark.slow
+def test_optimal_sampling_time_on_robertson_moves_off_its_start() -> None:
+    """Issue 93: the refinement returned its start (t4 = 400) on stiff Robertson kinetics.
+
+    log det rises from t4 = 400 s to a maximum near 925 s; the slope there is
+    ~5e-4 per second, far below the solver noise seen by a 1.5e-8 s step.
+    """
+    m = _robertson(
+        sample_times=(0.4, 4.0, 40.0, "t4"),
+        design_inputs={"t4": (1.0, 4000.0)},
+        method="diffrax",
+    )
+    d = optimal_experiment(
+        m, _ROB, {"t4": (1.0, 4000.0)}, n_starts=1, seed=0, initial_designs=[{"t4": 400.0}]
+    )
+    assert 880.0 < d.design["t4"] < 970.0
+    assert d.criterion_value > -47.881
+
+
+def test_minimize_in_box_differences_at_a_fixed_fraction_of_the_range() -> None:
+    """The searches without an exact gradient (discrimination, robust, certificate)."""
+    from discopt.doe._fd import adaptive_fd_step, minimize_in_box
+
+    assert adaptive_fd_step(_decay(method="rk4"), _decay()) == pytest.approx(1e-4)
+    assert adaptive_fd_step(_decay(method="rk4")) is None
+
+    asked = []
+
+    def f(x):
+        asked.append(np.array(x, dtype=float))
+        return float((x[0] - 3.0) ** 2 + (x[1] - 0.5) ** 2 + x[2] ** 2)
+
+    res = minimize_in_box(
+        f,
+        [1e-9, 0.0, 1.0],
+        bounds=[(0.0, 10.0), (0.0, 1.0), (None, None)],
+        fd_eps=1e-4,
+        method="SLSQP",
+        constraints=[{"type": "ineq", "fun": lambda x: 2.5 - x[0]}],
+    )
+    np.testing.assert_allclose(res.x, [2.5, 0.5, 0.0], atol=1e-5)
+    # next to the lower bound the probe is 1e-4 of the range (1e-3), not 1e-4 * x;
+    # the downward one is clipped to the bound (one-sided)
+    probes = [a[0] for a in asked if a[1] == 0.0 and a[2] == 1.0 and a[0] != 1e-9]
+    assert max(probes) == pytest.approx(1e-9 + 1e-3, rel=1e-6)
+    assert min(probes) == 0.0
+    plain = minimize_in_box(
+        f, [1.0, 0.0, 1.0], bounds=[(0, 10)] * 3, fd_eps=None, method="L-BFGS-B"
+    )
+    np.testing.assert_allclose(plain.x, [3.0, 0.5, 0.0], atol=1e-4)
