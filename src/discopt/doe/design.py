@@ -1179,7 +1179,8 @@ def _adaptive_solver_fd_step(experiment: Experiment) -> float | None:
     ``None`` for every model whose criterion is smooth to round-off. For an
     ODE experiment integrated with ``method="diffrax"`` the criterion carries
     error of order the solver's ``rtol``; a step of ``sqrt(rtol)`` of the
-    design range balances that noise against the truncation error.
+    design range balances that noise against the truncation error (the search
+    runs over ``[1, 2]``, so scipy's relative step is 1-2 times this).
     """
     # Look through wrappers such as ParameterScaledExperiment (scale_parameters=True).
     seen = 0
@@ -1262,20 +1263,23 @@ def _refine_single_design(
     # sampling time in [1, 4000] s the difference quotient was 2.06 against a
     # true 5.5e-4, and the refinement stopped at its start. Refine such models
     # in bounds-normalized coordinates with central differences at a step above
-    # the noise.
+    # the noise (1-2 times sqrt(rtol) of the range).
     fd_eps = _adaptive_solver_fd_step(experiment)
     if fd_eps is not None:
         lo = np.array([b[0] for b in bounds], dtype=float)
         span = np.array([b[1] - b[0] for b in bounds], dtype=float)
         span[span == 0] = 1.0
 
+        # Search over [1, 2], not [0, 1]: scipy's finite_diff_rel_step scales
+        # with |z|, so this keeps the step between 1 and 2 times fd_eps of the
+        # range everywhere, including next to the lower bound.
         def to_x(z: np.ndarray) -> np.ndarray:
-            return np.clip(lo + np.asarray(z, dtype=float) * span, lo, lo + span)
+            return np.clip(lo + (np.asarray(z, dtype=float) - 1.0) * span, lo, lo + span)
 
         def from_x(x: np.ndarray) -> np.ndarray:
-            return (np.asarray(x, dtype=float) - lo) / span
+            return 1.0 + (np.asarray(x, dtype=float) - lo) / span
 
-        search_bounds = [(0.0, 1.0)] * len(bounds)
+        search_bounds = [(1.0, 2.0)] * len(bounds)
         # Central differences: the large step costs no accuracy (O(h^2)).
         fd_kwargs: dict[str, Any] = {
             "jac": "3-point",

@@ -69,6 +69,13 @@ def test_dummy_levels_give_least_squares_means():
     assert t["T"].rank == 1
 
 
+def test_single_factor_with_unequal_counts_stays_marginal():
+    rows = [{"A": a, "y": y} for a, y in [(1, 1.0), (1, 3.0), (2, 5.0)]]
+    t = level_means(rows, "y")
+    assert t.kind == "marginal"
+    assert t["A"].means == pytest.approx([2.0, 5.0])
+
+
 def test_errors():
     rows = [{"A": 1, "B": 1, "y": 1.0}, {"A": 2, "B": 2, "y": 2.0}]
     with pytest.raises(ValueError, match="cannot separate"):

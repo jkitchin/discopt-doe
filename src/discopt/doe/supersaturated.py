@@ -416,16 +416,22 @@ def lasso_screening(
         p-value above which a selected factor is dropped in the
         backward-elimination step; ``"auto"`` is ``0.01 / k`` with the subset
         search and 0.01 otherwise; ``None`` skips the step. The factors it
-        removes are in ``dropped``: an empty ``active`` with a non-empty
+        removes are in ``dropped``. When it removes every selected factor a
+        ``UserWarning`` says so: an empty ``active`` with a non-empty
         ``dropped`` means a model was selected and then pruned away, not that
-        nothing was selected.
+        nothing is active. Under pure noise that is the usual outcome too, so
+        the warning is a prompt to look, not a sign of a real effect.
     max_active : int, optional
         Largest active set considered. Defaults to ``max(1, n // 3)``. With
         more active factors than this, no allowed set fits and the selection
         can return none at all. When the selected set is empty or at the cap,
         the selection is repeated with the largest cap the runs allow (and
         the same pruning), and a ``UserWarning`` says when that finds a
-        better, larger model.
+        better, larger model. That cap is ``n - 4`` (AICc needs a residual):
+        with about that many factors active (8 of 11 in a 12-run
+        Plackett-Burman design) no model the runs can score fits, and the
+        result can be empty with nothing dropped and no warning. An empty
+        result never proves that nothing is active.
     alpha : float, optional
         Use this penalty instead of choosing one (``prune`` still applies).
     n_alphas : int, default 100
@@ -526,6 +532,19 @@ def lasso_screening(
             rows, response, factors, lv, selection, prune, search, n_alphas, n, k, max_active
         )
     idx = _prune(X, y, chosen, prune) if prune is not None else chosen
+    if len(chosen) and not len(idx):
+        import warnings
+
+        warnings.warn(
+            f"{selection} selected {len(chosen)} factor(s) "
+            f"({', '.join(factors[j] for j in chosen)}) and pruning at p > {prune:.3g} "
+            "removed all of them, so none is reported. An empty result is not evidence "
+            "that nothing is active; rerun with prune=None to see the selected model, "
+            "and confirm with more runs. (Under pure noise this is also the usual "
+            "outcome.)",
+            UserWarning,
+            stacklevel=2,
+        )
     effects, intercept, sigma = _refit(X, y, idx)
     for e, j in zip(effects, idx):
         f = factors[j]

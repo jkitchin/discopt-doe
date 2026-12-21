@@ -365,9 +365,10 @@ def test_refine_uses_a_finite_difference_step_above_the_solver_noise(monkeypatch
     )
     assert design.design["t1"] == pytest.approx(2.0, rel=1e-4)
     x0, bounds, kw = seen[0]
-    # bounds-normalized coordinates, central differences at sqrt(rtol) of the range
-    assert bounds == [(0.0, 1.0)]
-    assert x0[0] == pytest.approx((5.0 - 0.05) / (10.0 - 0.05))
+    # coordinates normalized to [1, 2], so scipy's relative step stays at 1-2 x
+    # sqrt(rtol) of the range even next to the lower bound
+    assert bounds == [(1.0, 2.0)]
+    assert x0[0] == pytest.approx(1.0 + (5.0 - 0.05) / (10.0 - 0.05))
     assert kw["jac"] == "3-point"
     assert kw["options"] == {"finite_diff_rel_step": pytest.approx(1e-4)}
 

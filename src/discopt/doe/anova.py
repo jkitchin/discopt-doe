@@ -646,7 +646,8 @@ def level_means(
     The table that ranks factors in a mixed-level screen (a Taguchi response
     table for the mean). When every pair of factors has proportional
     frequencies and every factor's levels are run equally often (a full
-    factorial, an orthogonal array without dummy levels) the plain level
+    factorial, an orthogonal array without dummy levels), or there is only
+    one factor, the plain level
     means are unconfounded, and they are returned (``kind="marginal"``).
     Otherwise a plain mean mixes in the other factors' effects. In most
     generalized subset designs (:func:`~discopt.doe.generalized_subset_design`)
@@ -752,7 +753,8 @@ def _level_means_table(
     # With proportional but unequal frequencies (dummy levels of an orthogonal
     # array) each plain mean is offset by the other factors' effects averaged
     # with the unequal weights: deltas and ranks survive, the means do not.
-    balanced = all(len(set(c)) <= 1 for c in counts.values())
+    # A single factor has no other factors to mix in: its plain means are exact.
+    balanced = len(factors) < 2 or all(len(set(c)) <= 1 for c in counts.values())
     if balanced and _proportional_frequencies(rows, factors):
         kind = "marginal"
         means = {

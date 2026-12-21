@@ -384,7 +384,10 @@ md(
   active factors. When more factors than `max_active` are active, no
   allowed set fits and the screen can come back empty; `lasso_screening`
   then repeats the search with the cap lifted and warns when that finds a
-  larger model (the simulation above silences those warnings).
+  larger model, and it warns when pruning removes every selected factor
+  (the simulation above silences those warnings). An empty result without a
+  warning still does not mean that nothing is active: with about $n - 4$ or
+  more active factors no model the runs can score fits at all.
 * Pruning at $0.01/k$ is a Bonferroni correction: the subset search tries
   thousands of sets, so the refit p-values of the winner are optimistic, and
   a strict level is what keeps chance fits out. If missing a factor would be

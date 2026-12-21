@@ -13,9 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   solver's error rather than the slope, so the refinement returned its start
   (Robertson kinetics: a sampling time stayed at 400 s; the optimum is near 925 s).
   Such models are now refined in bounds-normalized coordinates with central
-  differences at a step of `sqrt(rtol)` of the range (#93).
+  differences at a step of 1-2 times `sqrt(rtol)` of the range (#93). Other
+  refinement paths (`batch_optimal_experiment(strategy="joint")`, discrimination,
+  robust and certificate searches) still use scipy's default step.
 - `level_means` returns least-squares (adjusted) means whenever the level counts are
-  unequal, not only when frequencies are non-proportional. With the dummy levels of
+  unequal (with two or more factors), not only when frequencies are non-proportional. With the dummy levels of
   an orthogonal array, plain means carry a constant offset per factor (#91).
 - `effects_estimates` warns when it falls back to Lenth's method on correlated effect
   columns (a supersaturated design, or interactions partially aliased with main
@@ -24,9 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lasso_screening` warns when the `max_active` cap hides a better, larger model:
   with more active factors than the cap it returned nothing, silently. When the
   selected set is empty or at the cap, it repeats the selection with the largest cap
-  the runs allow (same pruning) and names the factors that model keeps.
-  `discopt doe screen` reports this, and a model that was selected and then pruned
-  away, as notes instead of just "no factor stands out from the noise" (#89).
+  the runs allow (same pruning) and names the factors that model keeps. It also
+  warns when pruning removes every selected factor, so an empty result says why
+  (under pure noise that is the usual outcome as well). `discopt doe screen`
+  reports both as notes instead of just "no factor stands out from the noise" (#89).
 
 ### Changed
 - `ODEExperiment.check_accuracy` on a fixed-step method now suggests
