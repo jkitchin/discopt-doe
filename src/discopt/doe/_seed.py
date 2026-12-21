@@ -23,6 +23,9 @@ import numpy as np
 # left for the small offsets some generators add.
 _SEED_SPAN = 2**63 - 2**20
 
+#: What a design generator's ``seed=`` accepts.
+SeedLike = int | np.integer | np.random.Generator | None
+
 
 def normalize_seed(seed: object) -> int | None:
     """Return ``seed`` as a plain ``int`` (or ``None``).
@@ -32,7 +35,9 @@ def normalize_seed(seed: object) -> int | None:
     then reproducible from the generator's state, and calling twice with the
     same generator gives two different designs, as it would with any other use
     of a generator. Booleans, floats, strings and other objects raise
-    ``TypeError``.
+    ``TypeError``; a negative integer raises ``ValueError`` (numpy's generators
+    refuse one, so it would otherwise fail inside numpy for some designs and be
+    accepted by others).
 
     Examples
     --------
@@ -46,6 +51,8 @@ def normalize_seed(seed: object) -> int | None:
     if isinstance(seed, (bool, np.bool_)):
         raise TypeError(f"seed must be an integer, a numpy Generator or None, got {seed!r}")
     if isinstance(seed, numbers.Integral):
+        if seed < 0:
+            raise ValueError(f"seed must be non-negative, got {int(seed)}")
         return int(seed)
     if isinstance(seed, np.random.Generator):
         return int(seed.integers(0, _SEED_SPAN))

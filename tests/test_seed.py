@@ -140,6 +140,42 @@ def test_other_seed_types_are_refused_by_name(bad) -> None:
         latin.latin_square(4, seed=bad)
 
 
+@pytest.mark.parametrize("name", sorted(GENERATORS))
+def test_negative_seed_is_refused_by_name(name: str) -> None:
+    # numpy refuses a negative seed and random.Random takes one, so without the
+    # check its meaning would depend on the generator.
+    with pytest.raises(ValueError, match="seed must be non-negative, got -3"):
+        GENERATORS[name](-3)
+
+
+def test_seed_annotation_and_docstring_say_what_is_accepted() -> None:
+    """`help()` and type checkers must see the Generator option, not ``int``."""
+    import inspect
+
+    from discopt.doe._seed import SeedLike
+
+    for name in GENERATORS:
+        fn = _find(name)
+        assert inspect.signature(fn).parameters["seed"].annotation in ("SeedLike", SeedLike), name
+        assert "numpy.random.Generator" in (fn.__doc__ or ""), name
+
+
+def _find(name: str):
+    for mod in (
+        classical,
+        fractional,
+        latin,
+        orthogonal,
+        restricted,
+        screening,
+        screening_designs,
+        spacefilling,
+    ):
+        if hasattr(mod, name):
+            return getattr(mod, name)
+    raise LookupError(name)
+
+
 def test_normalize_seed() -> None:
     assert normalize_seed(None) is None
     assert normalize_seed(5) == 5 and type(normalize_seed(np.int16(5))) is int
@@ -148,3 +184,6 @@ def test_normalize_seed() -> None:
     assert first != second  # a generator advances, like any other use of it
     assert normalize_seed(np.random.default_rng(0)) == first
     assert 0 <= first < 2**63
+    assert normalize_seed(0) == 0
+    with pytest.raises(ValueError, match="non-negative"):
+        normalize_seed(np.int64(-1))

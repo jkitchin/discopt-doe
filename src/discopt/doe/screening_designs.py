@@ -42,7 +42,7 @@ from discopt.doe.screening import (
     center_point_rows,
 )
 
-from discopt.doe._seed import normalize_seed
+from discopt.doe._seed import SeedLike, normalize_seed
 
 # First rows of the cyclic Plackett-Burman designs (Plackett & Burman 1946).
 # The design is the N - 1 cyclic shifts of the row plus a row of minus signs.
@@ -103,7 +103,7 @@ def plackett_burman_design(
     n_runs: int | None = None,
     center_points: int = 0,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> FactorialDesign:
     """Build a randomized Plackett-Burman screening design.
 
@@ -122,8 +122,10 @@ def plackett_burman_design(
         combination of their levels (see :func:`factorial_2level_design`).
     replicates : int, default 1
         Number of replications of the whole design.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -176,7 +178,7 @@ def definitive_screening_design(
     *,
     fake_factors: int = 0,
     center_points: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> FactorialDesign:
     """Build a randomized definitive screening design (DSD).
 
@@ -196,8 +198,10 @@ def definitive_screening_design(
         DSD's ability to fit interactions and quadratics.
     center_points : int, default 1
         Number of all-centre runs (at least 1 for the standard design).
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -230,7 +234,7 @@ def fold_over(
     design: FactorialDesign,
     *,
     factor: str | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> FactorialDesign:
     """Append the mirror image of a two-level (or three-level) design.
 
@@ -244,6 +248,9 @@ def fold_over(
     random order. Every row gets a ``block`` column (0 original, 1 fold-over),
     since the two halves are usually run at different times and a block term
     absorbs any shift between them. Centre runs are not duplicated.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
     seed = normalize_seed(seed)
     if factor is not None and factor not in design.factors:
@@ -280,7 +287,7 @@ def full_factorial_design(
     levels: Mapping[str, Sequence[object]],
     *,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> GeneralFactorialDesign:
     """Every combination of the given levels: a general (mixed-level) factorial.
 
@@ -291,8 +298,10 @@ def full_factorial_design(
         ``{"catalyst": ["A", "B", "C"], "T": [300, 350]}`` (6 runs).
     replicates : int, default 1
         Number of replications of the whole design.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
     """
     seed = normalize_seed(seed)
     if not levels:
@@ -405,7 +414,7 @@ def generalized_subset_design(
     *,
     subset: int | Sequence[int] = 0,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> GeneralizedSubsetDesign:
     """A generalized subset design (GSD): a fraction of a mixed-level factorial.
 
@@ -442,8 +451,10 @@ def generalized_subset_design(
         blocks are randomized separately, in the order given.
     replicates : int, default 1
         Number of replications of the selected runs.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------

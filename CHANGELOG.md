@@ -143,7 +143,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orthogonal-array, Taguchi, blocked and split-plot) now normalize `seed` on
   entry: a numpy integer gives the same design as the equal Python `int`, and
   a `Generator` gives a design reproducible from its state. Any other type
-  (`bool`, `float`, `str`) raises a `TypeError` that says what `seed` accepts.
+  (`bool`, `float`, `str`) raises a `TypeError` that says what `seed` accepts,
+  and a negative seed raises a `ValueError` everywhere (numpy-based generators
+  used to fail inside numpy, while `random.Random`-based ones accepted it). The
+  signatures say so too: `seed` is annotated `SeedLike` (`int | np.integer |
+  np.random.Generator | None`) and each docstring states the Generator rule.
 - `maxpro_criterion` and `design_discrepancy` no longer warn that the scores
   "assume unit-cube coordinates" just before refusing a matrix outside the unit
   cube; the error alone says to pass `bounds=`.

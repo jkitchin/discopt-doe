@@ -48,7 +48,7 @@ from typing import Any, Mapping, Sequence, cast
 import numpy as np
 
 from discopt.doe.anova import AnovaEffect
-from discopt.doe._seed import normalize_seed
+from discopt.doe._seed import SeedLike, normalize_seed
 
 __all__ = [
     "BlockedFactorialDesign",
@@ -198,7 +198,7 @@ def blocked_factorial_design(
     replicates: int = 1,
     partial_confounding: bool = False,
     center_points_per_block: int = 0,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> BlockedFactorialDesign:
     """Split a randomized 2-level full factorial into blocks.
 
@@ -225,8 +225,10 @@ def blocked_factorial_design(
     center_points_per_block : int, default 0
         Centre runs added to every block (numeric factors only). They give a
         pure-error estimate and a curvature check within each block.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -428,7 +430,7 @@ def split_plot_design(
     *,
     whole_plot_replicates: int = 2,
     sub_plot_replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> SplitPlotDesign:
     """Build a 2-level split-plot design.
 
@@ -451,8 +453,10 @@ def split_plot_design(
         Copies of the sub-plot factorial inside each whole plot. Extra copies
         add sub-plot error degrees of freedom; they do nothing for the
         whole-plot factors, whose precision is set by the number of whole plots.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
     """
     seed = normalize_seed(seed)
     if not whole_plot_factors or not sub_plot_factors:

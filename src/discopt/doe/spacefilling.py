@@ -47,7 +47,7 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from discopt.doe.classical import ClassicalDesign, _finalize, _validate_factors
-from discopt.doe._seed import normalize_seed
+from discopt.doe._seed import SeedLike, normalize_seed
 
 
 def _unit_matrix(
@@ -185,7 +185,7 @@ def quasi_random_design(
     *,
     method: str = "sobol",
     scramble: bool = True,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a scrambled Sobol or Halton design over a continuous box.
 
@@ -205,8 +205,10 @@ def quasi_random_design(
     scramble : bool, default True
         Randomize the sequence (Owen scrambling for Sobol, permutations for
         Halton). An unscrambled Sobol sequence starts at the origin corner.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible scrambling and run order.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -470,7 +472,7 @@ def maxpro_design(
     latin: bool = False,
     n_starts: int = 3,
     polish_iter: int | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a maximum projection (MaxPro) design over a continuous box.
 
@@ -506,8 +508,10 @@ def maxpro_design(
         for up to 500 iterations when ``n <= 200`` and is skipped above that,
         with a warning, since it then dominates the cost (seconds to minutes
         at several hundred runs). Pass a value to run it anyway.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible construction and run order.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -801,7 +805,7 @@ def uniform_design(
     levels: int | None = None,
     discrepancy: str = "centered",
     n_iter: int | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a uniform design: ``n`` runs on a ``levels``-level grid with minimum discrepancy.
 
@@ -838,8 +842,10 @@ def uniform_design(
         ``O(n)``, and scoring the lattice starts costs ``O(n^2 k)`` each, so the
         whole construction takes about a second at a few hundred runs and
         several seconds at a few thousand.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible construction and run order.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------

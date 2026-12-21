@@ -62,7 +62,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
-from discopt.doe._seed import normalize_seed
+from discopt.doe._seed import SeedLike, normalize_seed
 
 # Latin hypercube stratification and the CCD/Box-Behnken coded levels are all
 # exact in floating point except for the scaling multiply; points that should
@@ -318,7 +318,7 @@ def latin_hypercube_design(
     n_samples: int,
     *,
     optimize: bool | str = True,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a Latin hypercube design over a continuous factor box.
 
@@ -354,8 +354,10 @@ def latin_hypercube_design(
 
         Every option keeps the Latin property (one run per stratum per
         factor). Compare the results with :meth:`ClassicalDesign.metrics`.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible sampling and run-order seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -408,7 +410,7 @@ def central_composite_design(
     alpha: float | str = "rotatable",
     center_points: int = 4,
     within_bounds: bool = True,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a central composite design for a quadratic response surface.
 
@@ -440,8 +442,10 @@ def central_composite_design(
         stated range — only do this when the factor really can be driven past
         the bounds you gave. Has no effect when ``alpha`` is ``"face"``,
         since the two conventions coincide at ``alpha=1``.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Run-order randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -512,7 +516,7 @@ def box_behnken_design(
     factors: Mapping[str, tuple[float, float]],
     *,
     center_points: int = 3,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a Box-Behnken design for a quadratic response surface.
 
@@ -530,8 +534,10 @@ def box_behnken_design(
         :func:`central_composite_design`.
     center_points : int, default 3
         Replicates at the centre, for the pure-error estimate.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Run-order randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -632,7 +638,7 @@ def doehlert_design(
     factors: Mapping[str, tuple[float, float]],
     *,
     center_points: int = 3,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> ClassicalDesign:
     """Build a Doehlert (uniform shell) design for a quadratic response surface.
 
@@ -651,8 +657,10 @@ def doehlert_design(
     center_points : int, default 3
         Replicates at the centre. One is part of the design itself; more give
         a pure-error estimate.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Run-order randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -921,7 +929,7 @@ def shift_doehlert(
     *,
     center_points: int = 3,
     limits: Mapping[str, tuple[float, float]] | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> DoehlertUpdate:
     """Move a Doehlert design to a new centre, reusing the runs that still fit.
 
@@ -961,8 +969,10 @@ def shift_doehlert(
     limits : mapping name -> (lo, hi), optional
         Hard limits per factor. A ``ValueError`` names every new run that
         falls outside them. Factors not listed are unlimited.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Run-order randomization seed for the new runs.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -1038,7 +1048,7 @@ def add_doehlert_factor(
     *,
     center_points: int = 3,
     limits: Mapping[str, tuple[float, float]] | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> DoehlertUpdate:
     """Add a factor to a Doehlert design, reusing every run already done.
 
@@ -1071,8 +1081,10 @@ def add_doehlert_factor(
         more than this: a measured replicate is never dropped.
     limits : mapping name -> (lo, hi), optional
         Hard limits per factor, checked on the new runs only.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Run-order randomization seed for the new runs.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------

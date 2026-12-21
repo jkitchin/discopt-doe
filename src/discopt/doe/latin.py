@@ -31,7 +31,7 @@ import random
 from dataclasses import dataclass
 from typing import Mapping, Sequence, cast
 
-from discopt.doe._seed import normalize_seed
+from discopt.doe._seed import SeedLike, normalize_seed
 
 LevelSpec = Mapping[str, Sequence[object]]
 
@@ -195,12 +195,15 @@ def _check_orthogonal(a: list[list[int]], b: list[list[int]]) -> bool:
     return len(seen) == k * k
 
 
-def latin_square(k: int, *, seed: int | None = None) -> list[list[int]]:
+def latin_square(k: int, *, seed: SeedLike = None) -> list[list[int]]:
     """A randomized k x k Latin square (cells in 0..k-1).
 
     Permutes rows, then columns of the canonical cyclic square. The
     result is uniform over a non-trivial subset of all Latin squares of
     order k — good enough for randomization purposes in DoE.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
     seed = normalize_seed(seed)
     if k < 2:
@@ -210,7 +213,7 @@ def latin_square(k: int, *, seed: int | None = None) -> list[list[int]]:
 
 
 def graeco_latin_square(
-    k: int, *, seed: int | None = None
+    k: int, *, seed: SeedLike = None
 ) -> tuple[list[list[int]], list[list[int]]]:
     """Two orthogonal k x k Latin squares (Graeco-Latin).
 
@@ -218,6 +221,9 @@ def graeco_latin_square(
     13, ...). Raises for k = 2 and k = 6 (no MOLS pair exists) and for orders
     this construction does not cover (e.g. 10, 12), even where such squares
     exist mathematically.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
     seed = normalize_seed(seed)
     if k == 2:
@@ -229,9 +235,13 @@ def graeco_latin_square(
 
 
 def hyper_graeco_latin_square(
-    k: int, *, seed: int | None = None
+    k: int, *, seed: SeedLike = None
 ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
-    """Three mutually orthogonal Latin squares (5 factors total)."""
+    """Three mutually orthogonal Latin squares (5 factors total).
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
+    """
     seed = normalize_seed(seed)
     if k < 4:
         raise ValueError("hyper-Graeco-Latin requires k >= 4")
@@ -298,7 +308,7 @@ def latin_square_design(
     factors: LevelSpec,
     *,
     replicates: int = 1,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> LatinDesign:
     """Build a randomized Latin-family design from per-factor level lists.
 
@@ -320,8 +330,10 @@ def latin_square_design(
     replicates : int, default 1
         Number of independent replications of the whole square.
         Each replicate gets its own randomization.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible randomization seed.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
