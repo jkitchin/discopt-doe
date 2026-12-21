@@ -17,10 +17,10 @@ the CLI takes as `discopt doe new --template NAME`.
 | Which of these factors actually matter? | 2-level factorial | `factorial-2level` |
 | …and there are too many of them for every combination | Fractional factorial, Plackett-Burman | `fractional-factorial`, `plackett-burman` |
 | …and some may act through curvature | Definitive screening | `definitive-screening` |
-| …and they have three or more levels (catalysts, solvents, …) | Generalized subset, orthogonal array | Python: `generalized_subset_design`, `orthogonal_array_design` |
+| …and they have three or more levels (catalysts, solvents, …) | Generalized subset, orthogonal array | `generalized-subset`, `orthogonal-array` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
-| Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | Python: `taguchi_design`, `taguchi_analysis` |
+| Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | `taguchi` |
 | Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken, Doehlert | `central-composite`, `box-behnken`, `doehlert` |
 | Nothing yet — I want coverage before I commit to a model | Latin hypercube | `latin-hypercube` |
 | …and probably only a few of the factors will matter | MaxPro | `maxpro` |
@@ -34,8 +34,8 @@ the CLI takes as `discopt doe new --template NAME`.
 Rows marked CLI or Python are not in the browser app. Active learning needs a
 surrogate refit between rounds, and discrimination needs the base `discopt`
 solver; both are one command or one function call away at the keyboard (see
-{doc}`the CLI workflow <notebooks/doe_cli>`). The split-plot, blocked,
-mixed-level and Taguchi designs are one function call each in Python.
+{doc}`the CLI workflow <notebooks/doe_cli>`). The split-plot and blocked
+designs are one function call each in Python.
 
 ## Which factors matter? — screening
 
@@ -137,7 +137,29 @@ well-known critics {cite:p}`Box1988,Nair1992`. A combined-array
 response-surface model is the common alternative when runs are expensive
 {cite:p}`Myers2016`.
 
-All three are worked through in {doc}`notebooks/mixed-level-designs`.
+All three are worked through in {doc}`notebooks/mixed-level-designs`. In the
+app and on the command line they are the `generalized-subset`,
+`orthogonal-array` and `taguchi` templates, analysed with `discopt doe anova`
+(which adds the S/N response tables and best levels for a Taguchi workbook,
+and a table of level means for the other two; when the factors are not
+orthogonal in the runs, as in most generalized subset designs, those are
+least-squares adjusted means, and the result says so). Either Taguchi array is
+the full factorial of its factors when that is smaller than the smallest
+orthogonal array that fits: a single two-level noise factor gives a 2-run outer
+array, not L4. `--outer-array full` or `--outer-array L4` chooses explicitly.
+A generalized subset design that cannot
+estimate every main effect, such as any two-factor design run as a single
+subset, is refused when you create it:
+
+```bash
+discopt doe new generalized-subset -o gsd.xlsx --reduction 2 \
+    --levels cat:A,B,C --levels solvent:w,x,y,z --levels T:50,80
+discopt doe new orthogonal-array -o oa.xlsx --array L9 \
+    --levels T:50,65,80 --levels P:1,2,3 --levels cat:A,B,C
+discopt doe new taguchi -o robust.xlsx --sn nominal \
+    --levels T:50,65,80 --levels P:1,2,3 --levels cat:A,B,C \
+    --noise lot:L1,L2 --noise humidity:30,70
+```
 
 ## Something else is varying — blocking
 

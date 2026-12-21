@@ -267,7 +267,18 @@ Central-composite keeps every run inside the bounds you give by default; pass
 them.
 
 Factors with more than two levels, such as catalysts or solvents, and Taguchi
-robust designs are built in Python:
+robust designs are templates too:
+
+```bash
+discopt doe new orthogonal-array -o oa.xlsx \
+    --levels base:K2CO3,Et3N --levels catalyst:Pd,Ni,Cu \
+    --levels T:60,80,100 --levels time_h:1,2,4      # 18 of the 54 runs: L18
+discopt doe new taguchi -o robust.xlsx --levels temp:150,170,190 --levels speed:1,2,3 \
+    --noise humidity:dry,humid --noise lot:a,b --sn nominal
+discopt doe anova robust.xlsx                 # S/N response tables, best levels, ANOVA
+```
+
+or in Python:
 
 ```python
 from discopt.doe import (

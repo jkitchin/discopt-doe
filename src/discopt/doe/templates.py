@@ -656,6 +656,9 @@ TEMPLATE_NAMES = (
     "latin-square",
     "graeco-latin",
     "hyper-graeco-latin",
+    "generalized-subset",
+    "orthogonal-array",
+    "taguchi",
     "factorial-2level",
     "fractional-factorial",
     "plackett-burman",
@@ -678,11 +681,20 @@ COMBINATORIAL_TEMPLATES = frozenset(
         "latin-square",
         "graeco-latin",
         "hyper-graeco-latin",
+        "generalized-subset",
+        "orthogonal-array",
+        "taguchi",
         "factorial-2level",
         "fractional-factorial",
         "plackett-burman",
     }
 )
+
+# Mixed-level designs built from --levels NAME:L1,L2,... with any number of
+# factors and any level counts (see discopt.doe.screening_designs and
+# discopt.doe.orthogonal); a subset of the combinatorial family. `taguchi`
+# also takes noise factors and is analysed by signal-to-noise ratio.
+MIXED_LEVEL_TEMPLATES = frozenset({"generalized-subset", "orthogonal-array", "taguchi"})
 
 # Two-level screening designs built from --factor NAME:LOW:HIGH pairs and
 # analysed with `anova` (a subset of the combinatorial family).
