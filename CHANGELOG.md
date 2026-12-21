@@ -236,6 +236,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now returns half the runs it used to, in a different order. Pass
   `outer="L4"` for the previous design.
 
+- `level_means(rows, response, levels=...)` (with `LevelMeansTable` and
+  `FactorLevelMeans`): the main-effect response table of a categorical design.
+  It gives plain level means when the design is orthogonal and least-squares
+  (adjusted) means when it is not, as in most generalized subset designs
+  (Searle, Speed & Milliken 1980). `.kind` says which. `discopt doe anova`
+  now uses it, and the *Mixed-Level Designs* notebook shows it.
+- `Workbook.unreadable_responses()` lists the response cells that hold text
+  such as `"n/a"`, with run, column and cell name.
+
 ### Changed
 - `anova_report` no longer warns "unbalanced" when the level counts are unequal
   but every pair of factors has proportional frequencies, as in an orthogonal
@@ -327,6 +336,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   says that its Doehlert move goes only to the best run with no hard limits.
   A duplicate bibliography entry for Franceschini & Macchietto (2008) was
   merged.
+- `ODEExperiment.check_accuracy` with the diffrax backend: when a solve fails
+  (non-finite responses or sensitivities), the advice is now to raise
+  `max_steps`, plus to use a stiff solver such as `kvaerno5` when the solver
+  is explicit. Tightening `rtol`/`atol` is advised only for a finite but
+  unconverged result.
+- `identification_report` with no residual degrees of freedom (dof <= 0)
+  used the t quantile with 1 dof (12.7 at 95 %). It now uses the normal
+  quantile (1.96), and the `t_ref` docstring and the warning say so.
+- `discopt doe shift --center` accepts a partial centre: factors not given
+  stay at the current design centre (the result must still be a lattice
+  point). The help text, the output and *Choosing a Design* say so.
+- CLI ANOVA, level-mean and Taguchi output prints whole-number levels
+  without a trailing `.0` (`1=1, 2=1.5`); the JSON stays numeric.
+- `orthogonal_array_design` (including merged mixed-level columns) and `taguchi_design`
+  warn when an explicit `columns=` puts a factor on the interaction column of
+  two other assigned factors in a Rao-Hamming array (e.g. L8 columns 1, 2, 3),
+  since that main effect is then aliased with the interaction. The automatic
+  assignment never does this and does not warn.
+- `discopt doe anova` (including Taguchi workbooks) names the response cells
+  it ignored because they are not numbers (`run 3 ('y', cell F4) = 'n/a'`) in
+  its notes, instead of dropping those runs silently.
 
 ### Tests
 - `tests/test_skill_coverage.py`: every name in `discopt.doe.__all__` must be mentioned in the packaged skill or an agent (result types are allowlisted), and the skill's `description` must fit the 1024-character spec; the skill and `doe-expert` now cover Doehlert designs, mixed-level and orthogonal-array helpers, diffrax ODE integration, `scale_by_chi2` and the `seed=` rule.

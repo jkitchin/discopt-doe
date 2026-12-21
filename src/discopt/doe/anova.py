@@ -533,4 +533,342 @@ def _proper_subsets(inter: tuple[str, ...]) -> Iterable[tuple[str, ...]]:
         yield tuple(inter[i] for i in range(n) if mask & (1 << i))
 
 
-__all__ = ["AnovaEffect", "AnovaTable", "anova_report"]
+# --------------------------------------------------------------------------
+# Level means (main-effect response tables)
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FactorLevelMeans:
+    """The mean response at each level of one factor; see :func:`level_means`.
+
+    Attributes
+    ----------
+    factor : str
+        Factor name.
+    levels : tuple
+        The factor's levels present in the data, in declared order.
+    means : tuple of float
+        The (marginal or least-squares adjusted) mean response at each level.
+    counts : tuple of int
+        Number of runs at each level.
+    delta : float
+        Range of the level means, ``max - min``: the size of the main effect.
+    rank : int
+        Rank of ``delta`` among the factors, 1 = largest.
+    """
+
+    factor: str
+    levels: tuple[object, ...]
+    means: tuple[float, ...]
+    counts: tuple[int, ...]
+    delta: float
+    rank: int
+
+    def as_dict(self) -> dict[object, float]:
+        """``{level: mean}``."""
+        return dict(zip(self.levels, self.means))
+
+
+@dataclass(frozen=True)
+class LevelMeansTable:
+    """Result of :func:`level_means`: a main-effect response table.
+
+    Attributes
+    ----------
+    response : str
+        The response analysed.
+    kind : {"marginal", "adjusted"}
+        ``"marginal"``: plain level means, unconfounded because every pair of
+        factors has proportional frequencies. ``"adjusted"``: least-squares
+        (adjusted) means from the main-effects model, because plain means
+        would mix in the other factors' effects.
+    factors : tuple of FactorLevelMeans
+        One entry per factor, in the order given.
+    """
+
+    response: str
+    kind: str
+    factors: tuple[FactorLevelMeans, ...]
+
+    def __getitem__(self, factor: str) -> FactorLevelMeans:
+        for e in self.factors:
+            if e.factor == factor:
+                return e
+        raise KeyError(factor)
+
+    def to_records(self) -> list[dict[str, object]]:
+        """JSON-friendly form: ``[{"factor", "levels": [{"level", "mean", "n"}], ...}]``."""
+        return [
+            {
+                "factor": e.factor,
+                "levels": [
+                    {"level": _jsonable(lvl), "mean": m, "n": n}
+                    for lvl, m, n in zip(e.levels, e.means, e.counts)
+                ],
+                "delta": e.delta,
+                "rank": e.rank,
+            }
+            for e in self.factors
+        ]
+
+    def summary(self) -> str:
+        """The table as text, one factor per line."""
+        what = "Least-squares (adjusted) mean" if self.kind == "adjusted" else "Mean"
+        lines = [f"{what} of {self.response!r} at each factor level (main effects)"]
+        for e in self.factors:
+            cells = ", ".join(
+                f"{_format_level(lvl, quote_text=False)}: {m:.4g}"
+                for lvl, m in zip(e.levels, e.means)
+            )
+            lines.append(f"  {e.factor:<12s} {cells}   (delta {e.delta:.4g}, rank {e.rank})")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.summary()
+
+
+def level_means(
+    rows: Sequence[Mapping[str, object]],
+    response: str,
+    *,
+    factors: Sequence[str] | None = None,
+    levels: Mapping[str, Sequence[object]] | None = None,
+) -> LevelMeansTable:
+    """Main-effect response table: the mean response at each level of each factor.
+
+    The table that ranks factors in a mixed-level screen (a Taguchi response
+    table for the mean). When every pair of factors has proportional
+    frequencies (a full factorial, an orthogonal array, dummy levels
+    included) the plain level means are unconfounded, and they are returned
+    (``kind="marginal"``). Otherwise, as in most generalized subset designs
+    (:func:`~discopt.doe.generalized_subset_design`), a plain mean mixes in
+    the other factors' effects: a level that happens to be run mostly with
+    a good catalyst looks good. The table then holds least-squares
+    ("adjusted") means from the additive main-effects model
+    ``y = mu + sum_f alpha_f[level] + e`` (sum-to-zero coding):
+    ``mu + alpha_f[level]``, each level compared at the average of the other
+    factors' levels (``kind="adjusted"``). These are the population marginal
+    means, or LS-means, of Searle, Speed & Milliken (1980); for a balanced
+    design they equal the plain means.
+
+    Parameters
+    ----------
+    rows : sequence of dict-like
+        Each row maps factor names and ``response`` to values, e.g.
+        ``[{**r, "y": v} for r, v in zip(design.rows, y)]``.
+    response : str
+        The response column.
+    factors : sequence of str, optional
+        The factors. Defaults to every column except ``response`` and the
+        bookkeeping columns, as in :func:`anova_report`.
+    levels : mapping name -> sequence, optional
+        The declared order of each factor's levels (e.g.
+        ``dict(zip(design.factors, design.levels))``). Without it numeric
+        levels are sorted and others listed in order of appearance. Levels
+        with no run are left out.
+
+    Returns
+    -------
+    LevelMeansTable
+
+    Raises
+    ------
+    ValueError
+        If a response is missing or not numeric, or the runs cannot separate
+        every main effect (the main-effects model matrix is rank deficient).
+
+    References
+    ----------
+    Searle, S. R., Speed, F. M., & Milliken, G. A. (1980). Population marginal
+    means in the linear model: an alternative to least squares means. *The
+    American Statistician* 34(4), 216-221. doi:10.1080/00031305.1980.10483031
+
+    Examples
+    --------
+    >>> rows = [{"A": a, "B": b, "y": 2 * a + (b == "x")}
+    ...         for a, b in [(1, "x"), (1, "x"), (2, "x"), (2, "y")]]
+    >>> t = level_means(rows, "y")
+    >>> t.kind
+    'adjusted'
+    >>> [round(m, 6) for m in t["A"].means]
+    [2.5, 4.5]
+    """
+    rows = list(rows)
+    if not rows:
+        raise ValueError("level_means needs at least one row")
+    if factors is None:
+        factors = [k for k in rows[0].keys() if k != response and not _is_bookkeeping_column(k)]
+    factors = list(factors)
+    if not factors:
+        raise ValueError("no factor columns identified")
+    missing = sorted({c for c in [response, *factors] for r in rows if r.get(c) is None})
+    if missing:
+        raise ValueError(
+            f"column(s) {missing} missing or blank in some rows; every row must carry the "
+            "response and every factor"
+        )
+    y = []
+    for r in rows:
+        try:
+            y.append(float(cast(float, r[response])))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"response value {r[response]!r} is not numeric") from e
+    declared: dict[str, Sequence[object]] = dict(levels or {})
+    for f in factors:
+        if f not in declared:
+            seen = [r[f] for r in rows]
+            if all(_is_number(v) for v in seen):
+                declared[f] = sorted(set(cast(list[float], seen)), key=float)
+    table, kind = _level_means_table(rows, np.asarray(y), factors, declared)
+    if table is None:
+        raise ValueError("the runs cannot separate every main effect, so there are no level means")
+    return LevelMeansTable(response=response, kind=cast(str, kind), factors=tuple(table))
+
+
+def _level_means_table(
+    rows: Sequence[Mapping[str, object]],
+    y: np.ndarray,
+    factors: Sequence[str],
+    declared: Mapping[str, Sequence[object]],
+) -> tuple[list[FactorLevelMeans] | None, str | None]:
+    """The work behind :func:`level_means`: ``(entries, kind)``, or ``(None, None)``."""
+    lvls = {f: _factor_levels(rows, f, declared.get(f, ())) for f in factors}
+    counts = {
+        f: [sum(1 for r in rows if _same_level(r[f], lvl)) for lvl in lvls[f]] for f in factors
+    }
+    if _proportional_frequencies(rows, factors):
+        kind = "marginal"
+        means = {
+            f: [
+                float(np.mean([y[i] for i, r in enumerate(rows) if _same_level(r[f], lvl)]))
+                for lvl in lvls[f]
+            ]
+            for f in factors
+        }
+    else:
+        X, blocks = _effect_coded(rows, factors, declared)
+        b, _res, rank, _sv = np.linalg.lstsq(X, y, rcond=None)
+        if rank < X.shape[1]:
+            return None, None
+        kind = "adjusted"
+        means = {}
+        for f, _lv, sl in blocks:
+            alpha = list(b[sl])
+            alpha.append(-sum(alpha))
+            means[f] = [float(b[0] + a) for a in alpha]
+    deltas = {f: float(max(means[f]) - min(means[f])) for f in factors}
+    order = sorted(factors, key=lambda f: -deltas[f])
+    rank_of = {f: i for i, f in enumerate(order, start=1)}
+    entries = [
+        FactorLevelMeans(
+            factor=f,
+            levels=tuple(lvls[f]),
+            means=tuple(means[f]),
+            counts=tuple(counts[f]),
+            delta=deltas[f],
+            rank=rank_of[f],
+        )
+        for f in factors
+    ]
+    return entries, kind
+
+
+def _same_level(a: object, b: object) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) < 1e-12
+    return str(a) == str(b)
+
+
+def _factor_levels(
+    rows: Sequence[Mapping[str, object]], factor: str, declared: Sequence[object] = ()
+) -> list[object]:
+    """The levels of ``factor`` present in ``rows``, declared order first."""
+    order: list[object] = []
+    for v in [*declared, *(r[factor] for r in rows if r.get(factor) is not None)]:
+        if not any(_same_level(v, o) for o in order):
+            order.append(v)
+    return [o for o in order if any(_same_level(r.get(factor), o) for r in rows)]
+
+
+def _effect_coded(
+    rows: Sequence[Mapping[str, object]],
+    factors: Sequence[str],
+    declared: Mapping[str, Sequence[object]] | None = None,
+) -> tuple[np.ndarray, list[tuple[str, list[object], slice]]]:
+    """Main-effects model matrix in effect (sum-to-zero) coding.
+
+    Returns the matrix (intercept first) and, per factor, its levels and the
+    slice of columns that code it: level ``j < k-1`` is the unit vector
+    ``e_j`` and the last level is ``-1`` in every column.
+    """
+    declared = declared or {}
+    cols: list[np.ndarray] = [np.ones(len(rows))]
+    blocks: list[tuple[str, list[object], slice]] = []
+    start = 1
+    for f in factors:
+        lv = _factor_levels(rows, f, declared.get(f, ()))
+        k = len(lv)
+        code = np.zeros((len(rows), max(k - 1, 0)))
+        for i, r in enumerate(rows):
+            j = next(j for j, o in enumerate(lv) if _same_level(r[f], o))
+            if j < k - 1:
+                code[i, j] = 1.0
+            else:
+                code[i, :] = -1.0
+        cols.extend(code.T)
+        blocks.append((f, lv, slice(start, start + k - 1)))
+        start += k - 1
+    return np.column_stack(cols), blocks
+
+
+def _proportional_frequencies(rows: Sequence[Mapping[str, object]], factors: Sequence[str]) -> bool:
+    """True when every pair of factors has n_ij = n_i n_j / n (main effects orthogonal)."""
+    n = len(rows)
+    for a_i, a in enumerate(factors):
+        for b in factors[a_i + 1 :]:
+            la, lb = _factor_levels(rows, a), _factor_levels(rows, b)
+            for u in la:
+                nu = sum(1 for r in rows if _same_level(r[a], u))
+                for v in lb:
+                    nv = sum(1 for r in rows if _same_level(r[b], v))
+                    nuv = sum(1 for r in rows if _same_level(r[a], u) and _same_level(r[b], v))
+                    if abs(nuv * n - nu * nv) > 1e-9:
+                        return False
+    return True
+
+
+def _jsonable(v: object) -> object:
+    if isinstance(v, (np.integer, np.floating)):
+        return v.item()
+    return v
+
+
+def _format_level(v: object, *, quote_text: bool = True) -> str:
+    """A factor level for printing: ``2`` not ``2.0``, ``1.5`` as is.
+
+    Levels read back from a spreadsheet are floats even when typed as whole
+    numbers, and ``2.0`` reads as a different setting from the ``2`` the user
+    typed. Whole-number floats print as integers, other floats at full
+    precision, and text with quotes (``quote_text``) or bare.
+    """
+    if isinstance(v, (bool, np.bool_)):
+        return repr(bool(v))
+    if isinstance(v, (int, np.integer)):
+        return str(int(v))
+    if isinstance(v, (float, np.floating)):
+        f = float(v)
+        if f.is_integer() and abs(f) < 1e15:
+            return str(int(f))
+        return repr(f)
+    return repr(v) if quote_text else str(v)
+
+
+__all__ = [
+    "AnovaEffect",
+    "AnovaTable",
+    "FactorLevelMeans",
+    "LevelMeansTable",
+    "anova_report",
+    "level_means",
+]

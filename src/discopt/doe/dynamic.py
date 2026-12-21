@@ -494,7 +494,11 @@ class ODEExperiment(Experiment):
         mode (a large rate constant, a stiff system) is the usual cause. For
         ``method="diffrax"`` the finer integration uses the solver tolerances
         divided by 100 instead (the ``rtol`` argument here is the acceptance
-        threshold, not the solver's).
+        threshold, not the solver's). The advice matches the failure: a finite
+        but unconverged diffrax result suggests tighter ``rtol``/``atol``; a solve
+        that failed (NaN/inf, almost always ``max_steps`` exhausted) suggests a
+        larger ``max_steps``, or a stiff solver (``"kvaerno5"``) in place of an
+        explicit one.
         """
         import dataclasses
         import warnings
@@ -508,6 +512,7 @@ class ODEExperiment(Experiment):
             fine = dataclasses.replace(self, n_steps=2 * int(self.n_steps))
             advice = "increase n_steps, or use method='trapezoid' for a stiff system"
         change = 0.0
+        nonfinite = None  # "coarse" or "fine" when that integration gave inf/nan
         for coarse_val, fine_val in (
             (
                 np.array(list(self.predict(theta, design).values())),
@@ -520,9 +525,23 @@ class ODEExperiment(Experiment):
                 # gives inf/nan; every comparison with nan is False, so without
                 # this the check passed silently on exactly the worst case.
                 change = float("inf")
+                nonfinite = "coarse" if not np.all(np.isfinite(coarse_val)) else "fine"
                 break
             scale = max(float(np.max(np.abs(fine_val))), 1e-300)
             change = max(change, float(np.max(np.abs(coarse_val - fine_val))) / scale)
+        if self.method == "diffrax" and nonfinite is not None:
+            # A diffrax solve that fails returns NaN, almost always because it
+            # ran out of max_steps; tighter tolerances would only make it worse.
+            which = "the solve" if nonfinite == "coarse" else "the 100x-tighter verification solve"
+            advice = (
+                f"{which} failed (non-finite responses or sensitivities), usually "
+                f"because it ran out of max_steps={self.max_steps}: raise max_steps"
+            )
+            if not self.solver.startswith("kvaerno"):
+                advice += (
+                    f", or use a stiff solver such as solver='kvaerno5' (the explicit "
+                    f"{self.solver!r} needs very small steps on a stiff system)"
+                )
         if warn and change > rtol:
             what = (
                 f"rtol={self.rtol:g}/atol={self.atol:g}"

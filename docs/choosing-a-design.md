@@ -296,6 +296,11 @@ discopt doe shift dhl.xlsx -o dhl2.xlsx --to-best max --limit T:300:430
 discopt doe add-factor dhl.xlsx -o dhl3.xlsx --input S:10:30     # old runs were at S = 20
 ```
 
+`--center` takes one `NAME=VALUE` per factor. A factor you leave out stays at
+the current design centre (the midpoint of its range), so `--center T=400` on
+this design moves along `T` only, to `T=400, P=3`. The centre that results must
+still be a point of the design's lattice.
+
 The browser app offers both under **Next Doehlert design** once a Doehlert
 workbook is analyzed, and so does the GUI (`discopt doe gui`). In Python,
 `shift_doehlert(design, new_center)` and `add_doehlert_factor(design, name,
