@@ -17,6 +17,7 @@ parts:
       - file: notebooks/maxpro-designs
       - file: notebooks/uniform-designs
       - file: notebooks/mixed-level-designs
+      - file: notebooks/doehlert-designs
   - caption: Model-Based & Sequential DoE
     chapters:
       - file: notebooks/model_based_doe
