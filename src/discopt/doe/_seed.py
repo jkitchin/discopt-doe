@@ -1,4 +1,4 @@
-"""One meaning for ``seed=`` across the design generators.
+"""One meaning for ``seed=`` across the package.
 
 The generators hand ``seed`` to ``random.Random``, ``numpy.random.default_rng``
 and ``scipy.stats.qmc``, and some offset it (``seed + k``) for an independent
@@ -23,8 +23,12 @@ import numpy as np
 # left for the small offsets some generators add.
 _SEED_SPAN = 2**63 - 2**20
 
-#: What a design generator's ``seed=`` accepts.
+#: What ``seed=`` accepts where ``None`` means "fresh entropy".
 SeedLike = int | np.integer | np.random.Generator | None
+
+#: What ``seed=`` accepts where the default is a fixed integer, so results are
+#: reproducible unless the caller asks otherwise.
+IntSeedLike = int | np.integer | np.random.Generator
 
 
 def normalize_seed(seed: object) -> int | None:

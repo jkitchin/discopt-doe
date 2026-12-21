@@ -42,6 +42,7 @@ from discopt.doe.linear_design import (
     is_maximized,
     normalize_criterion,
 )
+from discopt.doe._seed import IntSeedLike, normalize_seed
 
 __all__ = [
     "ExchangeDesignResult",
@@ -216,7 +217,7 @@ def candidate_exchange_design(
     allow_repeats: bool = True,
     n_starts: int = 10,
     max_sweeps: int = 100,
-    seed: int = 0,
+    seed: IntSeedLike = 0,
 ) -> ExchangeDesignResult:
     """Choose ``n`` runs from a finite candidate list by point exchange.
 
@@ -262,7 +263,11 @@ def candidate_exchange_design(
     Starts with fewer independent candidates than parameters are singular; the
     first sweeps then maximize a lightly regularized determinant, which fills
     in the missing directions, before the requested criterion takes over.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     crit = normalize_criterion(criterion)
     if crit not in _EXCHANGE_CRITERIA:
         raise ValueError(f"candidate exchange supports D, A, I and G, not {criterion!r}")

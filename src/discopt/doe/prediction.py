@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
+from discopt.doe._seed import SeedLike, normalize_seed
 
 __all__ = [
     "FDSResult",
@@ -296,7 +297,7 @@ def region_points(
     bounds: Mapping[str, tuple[float, float]] | None = None,
     mixture_total: float | None = None,
     mixture_bounds: Mapping[str, tuple[float, float]] | None = None,
-    seed: int | None = 0,
+    seed: SeedLike = 0,
 ) -> list[dict[str, float]]:
     """Sample a design region uniformly: a box, or a mixture simplex.
 
@@ -304,7 +305,11 @@ def region_points(
     ``sum(x) = total, x >= 0`` (optionally with per-component
     ``mixture_bounds``; bounded samples are clipped and rescaled, which is
     not exactly uniform over a tightly constrained region).
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     names = list(input_names)
     n = int(n_samples)
     if n < 1:
@@ -374,7 +379,7 @@ def fds_curve(
     mixture_bounds: Mapping[str, tuple[float, float]] | None = None,
     points: Rows | None = None,
     n_samples: int = 2000,
-    seed: int | None = 0,
+    seed: SeedLike = 0,
     template: str | None = None,
     template_args: Mapping[str, Any] | None = None,
     parameter_names: Sequence[str] | None = None,
@@ -391,7 +396,11 @@ def fds_curve(
     flatter, lower curve is a design that predicts evenly and well over more of
     the region (Zahran, Anderson-Cook & Myers 2003). Model arguments are as
     :func:`prediction_variance`.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     names = _infer_input_names(design_rows, input_names)
     if points is None:
         points = region_points(
@@ -456,7 +465,7 @@ def i_criterion(
     mixture_bounds: Mapping[str, tuple[float, float]] | None = None,
     points: Rows | None = None,
     n_samples: int = 4000,
-    seed: int | None = 0,
+    seed: SeedLike = 0,
     scaled: bool = False,
     template: str | None = None,
     template_args: Mapping[str, Any] | None = None,
@@ -470,7 +479,11 @@ def i_criterion(
 
     Estimated by the mean over ``points`` or over a uniform sample of the
     region. ``scaled=True`` multiplies by the run count (mean SPV).
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     names = _infer_input_names(design_rows, input_names)
     pts = _criterion_points(
         design_rows, names, points, bounds, mixture_total, mixture_bounds, n_samples, seed
@@ -497,7 +510,7 @@ def g_criterion(
     mixture_bounds: Mapping[str, tuple[float, float]] | None = None,
     points: Rows | None = None,
     n_samples: int = 4000,
-    seed: int | None = 0,
+    seed: SeedLike = 0,
     scaled: bool = False,
     template: str | None = None,
     template_args: Mapping[str, Any] | None = None,
@@ -514,7 +527,11 @@ def g_criterion(
     usually peaks). A sample can only under-estimate a maximum, so pass an
     explicit candidate grid when the exact value matters. ``scaled=True``
     multiplies by the run count.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     names = _infer_input_names(design_rows, input_names)
     pts = _criterion_points(
         design_rows, names, points, bounds, mixture_total, mixture_bounds, n_samples, seed

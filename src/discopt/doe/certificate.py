@@ -68,6 +68,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+from discopt.doe._seed import IntSeedLike, normalize_seed
 
 _CRITERIA = {
     "trace": "trace",
@@ -95,14 +96,18 @@ def _criterion_name(criterion: str) -> str:
 
 
 def default_candidates(
-    design_bounds: Mapping[str, tuple[float, float]], n: int | None = None, seed: int = 0
+    design_bounds: Mapping[str, tuple[float, float]], n: int | None = None, seed: IntSeedLike = 0
 ) -> list[dict[str, float]]:
     """A candidate grid over the design box.
 
     A regular grid in one or two inputs (201 or 41 x 41 points), a scrambled
     Sobol sample plus the box corners in more. Inputs spanning two or more
     decades with a positive lower bound get log-spaced points.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     names = list(design_bounds)
     k = len(names)
 

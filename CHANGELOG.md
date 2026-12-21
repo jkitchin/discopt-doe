@@ -283,6 +283,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to fail inside numpy, while `random.Random`-based ones accepted it). The
   signatures say so too: `seed` is annotated `SeedLike` (`int | np.integer |
   np.random.Generator | None`) and each docstring states the Generator rule.
+- **The same `seed=` rule now holds for every other public function that takes
+  a seed** (23 of them): optimal and batch-optimal experiments, the trade-off,
+  robust, exchange, linear and region designs, model discrimination (single,
+  compound and sequential), parameter estimation, prediction-variance criteria
+  (`region_points`, `fds_curve`, `i_criterion`, `g_criterion`), `optimize_round`
+  and `model_based_optimize_round`. The last raised `TypeError: unsupported
+  operand` for a `Generator` seed with `objectives=`, and the batch designs did
+  the same `seed + i` arithmetic internally. Functions whose seed defaults to a
+  fixed integer are annotated `IntSeedLike` (`SeedLike` without `None`); passing
+  `None` still behaves as before. A test now fails if any public function that
+  takes `seed` skips the normalization or the documentation.
 - `maxpro_criterion` and `design_discrepancy` no longer warn that the scores
   "assume unit-cube coordinates" just before refusing a matrix outside the unit
   cube; the error alone says to pass `bounds=`.

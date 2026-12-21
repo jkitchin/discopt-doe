@@ -44,6 +44,7 @@ import numpy as np
 
 from discopt.doe.simplex import DesignConstraint
 from discopt.estimate import Experiment
+from discopt.doe._seed import IntSeedLike, normalize_seed
 
 _SINGULAR = -1e30
 
@@ -351,7 +352,7 @@ def robust_optimal_experiment(
     equality_constraints: Sequence[DesignConstraint] = (),
     inequality_constraints: Sequence[DesignConstraint] = (),
     n_starts: int = 10,
-    seed: int = 0,
+    seed: IntSeedLike = 0,
     target: Any = None,
 ) -> RobustDesignResult:
     """Design experiments that are good across a set of parameter values.
@@ -400,7 +401,9 @@ def robust_optimal_experiment(
         when any are given, and the result is checked for feasibility.
     n_starts : int, default 10
         Random starts of the design search.
-    seed : int, default 0
+    seed : int or numpy.random.Generator, default 0
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
     target : Target, optional
         Judge every sample on the precision of these targets instead of all
         parameters (see :class:`~discopt.doe.Target`): ``"D"`` is then ``D_s``
@@ -417,6 +420,7 @@ def robust_optimal_experiment(
     built on. With few samples it can over-fit them; check its efficiency on
     fresh draws (``design_efficiencies``) before relying on the guarantee.
     """
+    seed = normalize_seed(seed)
     from scipy.optimize import minimize
 
     crit = _normalize_criterion(criterion)

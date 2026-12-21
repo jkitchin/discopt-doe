@@ -42,6 +42,7 @@ from discopt.doe.targets import (
     _check_target_criterion,
 )
 from discopt.estimate import Experiment
+from discopt.doe._seed import IntSeedLike, normalize_seed
 
 if TYPE_CHECKING:  # DesignRegion is imported lazily where it is built
     from discopt.doe.linear_design import DesignRegion
@@ -315,7 +316,7 @@ def experiment_region(
     bounds: Mapping[str, tuple[float, float]] | None = None,
     points: Sequence[Mapping[str, float]] | None = None,
     n_points: int = 256,
-    seed: int = 0,
+    seed: IntSeedLike = 0,
 ) -> "DesignRegion":
     """Where a design has to predict well, for the I and G criteria.
 
@@ -342,7 +343,11 @@ def experiment_region(
         Explicit points, used as given instead of sampling.
     n_points, seed
         Sample size and seed when sampling from ``bounds``.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     from discopt.doe.linear_design import DesignRegion
     from discopt.doe.prediction import region_points
 
@@ -429,7 +434,7 @@ def optimal_experiment(
     response_bounds: Mapping[str, tuple[float | None, float | None]] | None = None,
     scale_parameters: bool = False,
     target: Target | ResolvedTarget | None = None,
-    seed: int = 42,
+    seed: IntSeedLike = 42,
 ) -> DesignResult:
     """Find optimal experimental conditions by maximizing information gain.
 
@@ -522,14 +527,17 @@ def optimal_experiment(
         Refining only the single best candidate lands in a local optimum
         whenever the criterion is multimodal in the design, and can stall
         outright when the first step reaches a singular region.
-    seed : int, default 42
+    seed : int or numpy.random.Generator, default 42
         Random seed for reproducibility.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
 
     Returns
     -------
     DesignResult
         Optimal design, FIM, and metrics.
     """
+    seed = normalize_seed(seed)
     if response_bounds:
         inequality_constraints = list(inequality_constraints or []) + _response_bound_constraints(
             experiment, param_values, response_bounds
@@ -1382,7 +1390,7 @@ def batch_optimal_experiment(
     n_starts: int = 10,
     local_refine: bool = True,
     min_distance: float | None = None,
-    seed: int = 42,
+    seed: IntSeedLike = 42,
     exchange_passes: int = 2,
     response_bounds: Mapping[str, tuple[float | None, float | None]] | None = None,
     scale_parameters: bool = False,
@@ -1422,8 +1430,10 @@ def batch_optimal_experiment(
     min_distance : float, optional
         Minimum normalised distance between selected designs. Only used
         by ``"penalized"``; ignored otherwise.
-    seed : int, default 42
+    seed : int or numpy.random.Generator, default 42
         Random seed for reproducibility.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
     exchange_passes : int, default 2
         ``"greedy"`` only. Greedy selection never revisits an early pick, so
         the batch is polished by up to this many exchange sweeps: each run in
@@ -1450,6 +1460,7 @@ def batch_optimal_experiment(
     -------
     BatchDesignResult
     """
+    seed = normalize_seed(seed)
     if n_experiments < 1:
         raise ValueError(f"n_experiments must be >= 1, got {n_experiments}")
 

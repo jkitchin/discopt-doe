@@ -1,4 +1,4 @@
-"""``seed=`` means the same thing to every design generator.
+"""``seed=`` means the same thing everywhere in the package.
 
 Every generator used to pass ``seed`` straight to ``random.Random``, which
 refuses numpy integers and generators, so ``seed=np.int64(3)`` (what
@@ -192,3 +192,97 @@ def test_normalize_seed() -> None:
     assert normalize_seed(0) == 0
     with pytest.raises(ValueError, match="non-negative"):
         normalize_seed(np.int64(-1))
+
+
+# --- every other public function that takes a seed -----------------------------------------------
+
+# A public function or method that takes ``seed`` but must not normalize it, with the reason.
+NOT_NORMALIZED = {
+    # Stores the seed in the workbook; the CLI hands it an int, and every design built from
+    # the workbook normalizes the stored value when it uses it.
+    "workbook.Workbook.create",
+}
+
+
+def _seeded_public_callables():
+    """``module.qualname -> (function node, source)`` for public callables taking ``seed``."""
+    import ast
+    import pathlib
+
+    import discopt.doe as pkg
+
+    root = pathlib.Path(pkg.__path__[0])
+    found = {}
+    for path in sorted(root.rglob("*.py")):
+        if path.name == "_seed.py":
+            continue
+        mod = ".".join(path.relative_to(root).with_suffix("").parts)
+        src = path.read_text()
+        tree = ast.parse(src)
+        scopes = [(tree, "")] + [
+            (node, node.name + ".")
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and not node.name.startswith("_")
+        ]
+        for scope, prefix in scopes:
+            for node in scope.body:
+                if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+                    continue
+                if "seed" in [a.arg for a in node.args.args + node.args.kwonlyargs]:
+                    found[f"{mod}.{prefix}{node.name}"] = (node, src)
+    return found
+
+
+def test_every_public_seed_is_normalized_on_entry() -> None:
+    """A new public function taking ``seed`` must normalize it (or say here why not)."""
+    import ast
+
+    missing, annotated_int, undocumented = [], [], []
+    for name, (node, src) in _seeded_public_callables().items():
+        if name in NOT_NORMALIZED:
+            continue
+        if "normalize_seed(seed)" not in ast.get_source_segment(src, node):
+            missing.append(name)
+        arg = next(a for a in node.args.args + node.args.kwonlyargs if a.arg == "seed")
+        if ast.unparse(arg.annotation) not in ("SeedLike", "IntSeedLike"):
+            annotated_int.append(name)
+        if "numpy.random.Generator" not in (ast.get_docstring(node) or ""):
+            undocumented.append(name)
+    assert not missing, f"seed not normalized in {missing}"
+    assert not annotated_int, f"seed not annotated SeedLike/IntSeedLike in {annotated_int}"
+    assert not undocumented, f"docstring does not mention numpy.random.Generator in {undocumented}"
+    assert set(NOT_NORMALIZED) <= set(_seeded_public_callables())
+
+
+def _region(seed):
+    from discopt.doe.prediction import region_points
+
+    return region_points(["x", "y"], 8, bounds={"x": (0.0, 1.0), "y": (0.0, 2.0)}, seed=seed)
+
+
+def _candidates(seed):
+    from discopt.doe.certificate import default_candidates
+
+    return default_candidates({"a": (0.0, 1.0), "b": (0.0, 1.0), "c": (1.0, 2.0)}, 16, seed=seed)
+
+
+def _exchange(seed):
+    from discopt.doe.exchange import candidate_exchange_design
+
+    grid = np.linspace(-1.0, 1.0, 9)
+    rows = np.column_stack([np.ones_like(grid), grid, grid**2])
+    return candidate_exchange_design(grid.reshape(-1, 1), 4, model_rows=rows, n_starts=2, seed=seed)
+
+
+OTHERS = {"region_points": _region, "default_candidates": _candidates, "exchange": _exchange}
+
+
+@pytest.mark.parametrize("name", sorted(OTHERS))
+def test_other_seeded_functions_accept_numpy_seeds(name: str) -> None:
+    make = OTHERS[name]
+    assert repr(make(np.int64(3))) == repr(make(3))
+    assert repr(make(np.random.default_rng(7))) == repr(make(np.random.default_rng(7)))
+    with pytest.raises(ValueError, match="seed must be non-negative"):
+        make(-1)
+    with pytest.raises(TypeError, match="seed must be an integer"):
+        make(2.0)

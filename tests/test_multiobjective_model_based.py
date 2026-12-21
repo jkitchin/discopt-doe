@@ -227,3 +227,21 @@ def test_per_response_noise_override_changes_the_fit_weights(tmp_path) -> None:
     # Ten times the σ on cost: ten times the standard error of b; a unchanged.
     assert noisy.parameter_se["b"] == pytest.approx(10 * base.parameter_se["b"], rel=1e-3)
     assert noisy.parameter_se["a"] == pytest.approx(base.parameter_se["a"], rel=1e-3)
+
+
+def test_a_generator_seed_is_accepted_and_reproducible(tmp_path) -> None:
+    """``seed + 1`` on this path used to raise ``TypeError`` for a ``Generator`` seed."""
+    designs = []
+    for k in range(2):
+        (tmp_path / str(k)).mkdir()
+        result = model_based_optimize_round(
+            _workbook(tmp_path / str(k)),
+            experiment=TwoResponses(),
+            initial_guess={"a": 1.0, "b": 1.0},
+            objectives=OBJECTIVES,
+            batch_size=2,
+            n_candidates=64,
+            seed=np.random.default_rng(11),
+        )
+        designs.append(result.next_designs)
+    assert designs[0] == designs[1]

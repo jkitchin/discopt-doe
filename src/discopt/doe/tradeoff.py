@@ -74,6 +74,7 @@ from discopt.doe.design import (
 )
 from discopt.doe.fim import predict_responses
 from discopt.estimate import Experiment
+from discopt.doe._seed import IntSeedLike, normalize_seed
 
 
 @dataclass
@@ -262,7 +263,7 @@ def design_tradeoff(
     criterion: str = DesignCriterion.D_OPTIMAL,
     tradeoff_name: str | None = None,
     inequality_constraints: Sequence[Callable[[dict[str, float]], float]] | None = None,
-    seed: int = 42,
+    seed: IntSeedLike = 42,
     **optimal_experiment_kwargs: Any,
 ) -> TradeoffResult:
     """Sweep the information-vs-``tradeoff`` Pareto front by the ε-constraint method.
@@ -291,7 +292,9 @@ def design_tradeoff(
         Axis label; defaults to the response name or the callable's name.
     inequality_constraints : sequence of callable, optional
         Constraints ``h(design) >= 0`` that hold at every level.
-    seed : int, default 42
+    seed : int or numpy.random.Generator, default 42
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
     **optimal_experiment_kwargs
         Passed to every :func:`optimal_experiment` call (``prior_fim``,
         ``response_bounds``, ``n_starts``, ``scale_parameters``, ...).
@@ -314,6 +317,7 @@ def design_tradeoff(
     new experiment alone adds. ``response_bounds`` hold at every level, and the
     automatic level range is taken over designs that satisfy them.
     """
+    seed = normalize_seed(seed)
     if sense not in ("minimize", "maximize"):
         raise ValueError(f"sense must be 'minimize' or 'maximize', got {sense!r}")
     if "initial_designs" in optimal_experiment_kwargs:
