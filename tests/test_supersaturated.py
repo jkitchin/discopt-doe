@@ -288,3 +288,40 @@ def test_paley_lin_starts_attain_the_bound(n, k):
 def test_large_k_avoids_full_aliasing_up_to_the_limit(n, k):
     m = supersaturated_metrics(supersaturated_matrix(n, k, seed=0))
     assert m.balanced and m.max_abs_s < n
+
+
+@pytest.mark.slow
+def test_pure_noise_rarely_reports_a_factor():
+    # With nothing active, the default (subset search, pruning at 0.01 / k)
+    # should report a factor in only a few percent of experiments.
+    X = supersaturated_matrix(12, 22, seed=0)
+    rng = np.random.default_rng(0)
+    reported = 0
+    for _ in range(100):
+        rows, names, levels = _matrix_rows(X, 10 + rng.normal(size=12))
+        res = doe.lasso_screening(rows, "y", names, levels)
+        reported += bool(res.active)
+        assert res.prune == pytest.approx(0.01 / 22)
+    assert reported <= 10
+
+
+def test_default_prune_depends_on_the_search():
+    X = supersaturated_matrix(12, 20, seed=0)
+    rows, names, levels = _matrix_rows(X, 10 + 3 * X[:, 0])
+    assert doe.lasso_screening(rows, "y", names, levels).prune == pytest.approx(0.01 / 20)
+    assert doe.lasso_screening(rows, "y", names, levels, search="path").prune == 0.01
+    assert doe.lasso_screening(rows, "y", names, levels, prune=None).prune is None
+    with pytest.raises(ValueError, match="'auto'"):
+        doe.lasso_screening(rows, "y", names, levels, prune="strict")
+
+
+def test_noiseless_recovery_near_max_active():
+    # Every set is scored when they all fit in the budget, so a factor that
+    # enters the path late is still found.
+    X = supersaturated_matrix(12, 20, seed=0)
+    rng = np.random.default_rng(1)
+    for _ in range(20):
+        act = sorted(rng.choice(20, 4, replace=False))
+        y = 10 + X[:, act] @ (rng.choice([-1, 1], 4) * rng.uniform(1, 3, 4))
+        rows, names, levels = _matrix_rows(X, y)
+        assert set(doe.lasso_screening(rows, "y", names, levels).active) == {names[j] for j in act}

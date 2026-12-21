@@ -4298,6 +4298,25 @@ def _cmd_anova(args) -> int:
 # ──────────────────────────────────────────────────────────────────
 
 
+# 16-run fractions for 5-8 factors in base factors A-D (minimum aberration:
+# resolution V for 5 factors, IV for 6-8).
+_SIXTEEN_RUN_GENERATORS = {
+    5: ["ABCD"],
+    6: ["ABC", "BCD"],
+    7: ["ABC", "BCD", "ACD"],
+    8: ["BCD", "ACD", "ABC", "ABD"],
+}
+
+
+def _confirmation_generators(names: list[str]) -> list[str]:
+    """Generators of the 16-run confirmation fraction, in the factors' own names."""
+    base = dict(zip("ABCD", names[:4]))
+    return [
+        f"{added}=" + "*".join(base[c] for c in word)
+        for added, word in zip(names[4:], _SIXTEEN_RUN_GENERATORS[len(names)])
+    ]
+
+
 def do_screen(params: dict[str, Any]) -> dict[str, Any]:
     """Select the active factors of a two-level screening workbook with the Lasso.
 
@@ -4327,7 +4346,9 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
     levels = {f: (lv[f][0], lv[f][1]) for f in factors if f in lv}
     rows = [{**{f: r[f] for f in factors}, response: r[response]} for r in completed]
     n_total = len(wb.all_runs())
-    prune = None if params.get("no_prune") else params.get("prune", 0.01)
+    prune = None if params.get("no_prune") else params.get("prune", "auto")
+    if prune is None and not params.get("no_prune"):
+        prune = "auto"
     try:
         res = lasso_screening(
             rows,
@@ -4362,12 +4383,32 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
     elif m:
         follow_up_note = (
             "Confirm them with a replicated "
-            + ("two-level factorial" if m <= 8 else "Plackett-Burman design")
+            + (
+                "two-level factorial"
+                if m <= 4
+                else "16-run fractional factorial (resolution IV or better)"
+                if m <= 8
+                else "Plackett-Burman design"
+            )
             + " on just these factors."
         )
     else:
         follow_up_note = None
-    if 2 <= m <= 23:
+    follow_template = (
+        None
+        if not 2 <= m <= 23
+        else "factorial-2level"
+        if m <= 4
+        else "fractional-factorial"
+        if m <= 8
+        else "plackett-burman"
+    )
+    follow_generators = (
+        _confirmation_generators(list(res.active))
+        if follow_template == "fractional-factorial"
+        else None
+    )
+    if follow_template is not None:
 
         def _lvl(v: Any) -> str:
             return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
@@ -4379,7 +4420,8 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
         stem = Path(wb.path).with_suffix("")
         if response != "y":
             pairs += f" --response {shlex.quote(response)}"
-        follow_template = "factorial-2level" if m <= 8 else "plackett-burman"
+        for g in follow_generators or []:
+            pairs += f" --generator {shlex.quote(g)}"
         follow_up = (
             f"discopt doe new {follow_template} {pairs} --replicates 2 "
             f"-o {shlex.quote(str(stem) + '-confirm.xlsx')}"
@@ -4387,7 +4429,7 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
 
     lines = [
         f"Lasso screening ({res.selection}"
-        + (f", pruned at p > {prune:g}" if prune is not None else ", no pruning")
+        + (f", pruned at p > {res.prune:.3g}" if res.prune is not None else ", no pruning")
         + f") on {len(rows)} completed runs, {len(factors)} factors",
     ]
     if effects:
@@ -4420,7 +4462,7 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
         "n_observations": len(rows),
         "n_factors": len(factors),
         "selection": res.selection,
-        "prune": prune,
+        "prune": res.prune,
         "alpha": res.alpha,
         "active": list(res.active),
         "dropped": list(res.dropped),
@@ -4429,6 +4471,8 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
         "sigma": res.sigma,
         "follow_up_command": follow_up,
         "follow_up_note": follow_up_note,
+        "follow_up_template": follow_template,
+        "follow_up_generators": follow_generators,
         "next_command": follow_up,
         "summary": "\n".join(lines),
     }
@@ -5928,10 +5972,11 @@ def add_subparser(subparsers) -> None:
     prune_group.add_argument(
         "--prune",
         type=float,
-        default=0.01,
+        default=None,
         help=(
             "Drop selected factors whose refit p-value exceeds this, one at a time "
-            "(default 0.01). Lower means fewer false positives and more misses."
+            "(default 0.01 / number of factors). Lower means fewer false positives "
+            "and more misses."
         ),
     )
     prune_group.add_argument(

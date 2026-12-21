@@ -398,7 +398,7 @@ factors = {f"x{i}": (-1, 1) for i in range(22)}   # (low, high); strings allowed
 d = supersaturated_design(factors, n_runs=12, seed=0)
 m = supersaturated_metrics(d)    # e_s2, max_abs_s, lower_bound, efficiency, balanced
 # ... run the experiments, then put the response in each row: r["y"] = ...
-res = lasso_screening(d, "y")    # Lasso path + AICc + pruning (prune=0.01)
+res = lasso_screening(d, "y")    # subset search by AICc + pruning at 0.01/k
 res.active                       # factors kept, largest effect first
 res.dropped                      # chosen by the Lasso, then pruned
 res.effects                      # least-squares refit: effect, se, t, p, lasso_effect
@@ -416,17 +416,23 @@ res.effects                      # least-squares refit: effect, se, t, p, lasso_
   `max_abs_s` near `n_runs` means two factors are hard to tell apart.
 - Size the design so you expect **at most about `n_runs // 4` active
   factors** (the package's own simulations; Marley & Woods 2010 put the limit
-  at `n_runs / 3`). In a 12-run, 22-factor simulation, about three in four
-  active factors were found at `n_runs // 3` (the default `max_active`) and
-  far fewer beyond, so if more could matter, recommend more runs.
+  at `n_runs / 3`). In simulations with effects of 4-7 noise SDs, a 12-run,
+  22-factor design found 88% of 3 active factors but 63% of 4 (`n_runs // 3`,
+  the default `max_active`); a 16-run, 30-factor design found 94% of 4. If
+  more could matter, recommend more runs. In 6 runs expect to find one
+  factor: AICc's small-sample penalty almost never allows two there.
+- With nothing active, the default (pruning at `0.01 / k`) reports a factor
+  in about 3-4% of experiments. Say so when `screen` finds one factor with a
+  modest effect: confirmation is what settles it.
 - Missed factors are not only small ones: correlated columns can hide a large
   effect. Always recommend the confirmation experiment `screen` prints. With
   one factor selected there is no factorial to run; it prints advice to
   compare its two levels with replicates instead.
-- `prune=None` keeps every factor the Lasso + AICc chose: more power, but
-  typically one or more inert factors per experiment. A lower `prune` (e.g.
-  `0.05 / k`) gives fewer false positives and less power. `selection="bic"`
-  or `"ebic"` replace AICc.
+- `prune=None` keeps every factor AICc chose: more power, but typically one
+  or more inert factors per experiment. A looser `prune` (e.g. `0.05 / k`)
+  finds a few more factors near `n_runs // 3` active, at the cost of a
+  factor reported in about a quarter of pure-noise 12-run experiments.
+  `selection="bic"` or `"ebic"` replace AICc.
 - `effect` is HIGH mean minus LOW mean, as in `effects_estimates`. The refit
   `p` values ignore the selection step, so present them as a ranking, not a
   significance test. Do not use `effects_estimates` or `anova_report` on a

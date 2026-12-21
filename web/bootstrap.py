@@ -739,7 +739,8 @@ def _level_text(v: Any) -> str:
 
 # The confirmation design run_screen proposes: a replicated two-level factorial
 # on the selected factors, as long as the page's factorial editor takes them.
-CONFIRM_TEMPLATE = "factorial-2level"
+# Follow-up designs `screen` may propose that step 1 can set up.
+CONFIRM_TEMPLATES = ("factorial-2level", "fractional-factorial")
 
 
 @_guard
@@ -747,10 +748,10 @@ def run_screen(path: str = str(UPLOAD_PATH), options_json: str = "{}") -> str:
     """Select the active factors with the Lasso (see ``discopt doe screen``).
 
     Besides the CLI's result, returns ``confirm``: a spec in the shape
-    :func:`design_spec_from_workbook` gives, for a replicated two-level
-    factorial on the selected factors, so the page can set step 1 up for the
-    confirmation experiment. ``None`` when nothing was selected or when there
-    are more factors than the factorial editor takes.
+    :func:`design_spec_from_workbook` gives, so the page can set step 1 up for
+    the replicated confirmation experiment on the selected factors: the design ``screen`` proposes (a two-level
+    factorial for 2-4 factors, a 16-run fractional factorial for 5-8).
+    ``None`` when there is no such design (one factor, or more than 8).
     """
     from discopt.doe.cli import do_screen
     from discopt.doe.workbook import Workbook
@@ -760,24 +761,31 @@ def run_screen(path: str = str(UPLOAD_PATH), options_json: str = "{}") -> str:
         {
             "workbook": path,
             "selection": opts.get("selection") or "aicc",
-            "prune": float(opts["prune"]) if opts.get("prune") not in (None, "") else 0.01,
+            "prune": float(opts["prune"]) if opts.get("prune") not in (None, "") else "auto",
             "no_prune": bool(opts.get("no_prune")),
             "max_active": int(opts["max_active"]) if opts.get("max_active") else None,
         }
     )
     wb = Workbook.open(Path(path))
     levels = wb.template_args().get("levels") or {}
-    ui = TEMPLATE_UI[CONFIRM_TEMPLATE]
+    template = out.get("follow_up_template")
     confirm = None
-    if ui["min"] <= len(out["active"]) <= ui["max"]:
+    if template in CONFIRM_TEMPLATES:
+        options: dict[str, Any] = {
+            "replicates": 2,
+            "response": wb.response_name(),
+            "seed": wb.seed(),
+        }
+        if out.get("follow_up_generators"):
+            options["generators"] = ", ".join(out["follow_up_generators"])
         confirm = {
             "supported": True,
-            "template": CONFIRM_TEMPLATE,
+            "template": template,
             "factors": [
                 {"name": f, "low": _level_text(levels[f][0]), "high": _level_text(levels[f][1])}
                 for f in out["active"]
             ],
-            "options": {"replicates": 2, "response": wb.response_name(), "seed": wb.seed()},
+            "options": options,
         }
     out.pop("summary", None)
     # The workbook lives at a Pyodide path the user never sees; name the

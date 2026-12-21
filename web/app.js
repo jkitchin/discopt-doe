@@ -1351,7 +1351,7 @@ async function runScreen(out) {
       "Active factors (Lasso screening)",
       `${screen.n_observations} observations · ${screen.n_factors} candidate factors · ` +
         `chosen by ${{ aicc: "AICc", bic: "BIC", ebic: "EBIC" }[screen.selection] || screen.selection}` +
-        (screen.prune === null ? ", not pruned" : `, pruned at p > ${screen.prune}`),
+        (screen.prune === null ? ", not pruned" : `, pruned at p > ${Number(screen.prune.toPrecision(2))}`),
       (el) => {
         if (screen.effects.length) {
           const rows = screen.effects.map((e) => ({
@@ -1394,16 +1394,15 @@ async function runScreen(out) {
   const confirmBox = note("Confirm before acting on it", [
     "Screening narrows the list; a small experiment on just these factors tests it.",
     confirm
-      ? "A replicated two-level factorial estimates their effects and interactions " +
-        "cleanly. The button below sets step 1 up for it; generate, run, and drop that " +
-        "workbook here."
+      ? `${screen.follow_up_note} The button below sets step 1 up for it; generate, run, ` +
+        "and drop that workbook here."
       : screen.follow_up_note || `Build it in step 1 with ${screen.active.join(", ")}.`,
     ...(screen.follow_up_command ? [`At the command line: ${screen.follow_up_command}`] : []),
   ]);
   if (confirm) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.textContent = "Set up the confirmation factorial in step 1";
+    btn.textContent = "Set up the confirmation design in step 1";
     btn.addEventListener("click", () => fillDesignForm(confirm));
     confirmBox.appendChild(btn);
   }

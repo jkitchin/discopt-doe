@@ -155,6 +155,7 @@ const SCREEN = {
       { factor: "base", effect: 7.9, se: 0.5, p: 4e-5, lasso_effect: 0.37 },
     ],
     follow_up_command: "discopt doe new factorial-2level --factor temp:60:100 ...",
+    follow_up_note: "Confirm them with a replicated two-level factorial on just these factors.",
   },
   confirm: {
     supported: true,
@@ -653,12 +654,13 @@ await scenario(
     contains: [
       "Active factors (Lasso screening)",
       "12 observations · 22 candidate factors · chosen by AICc, pruned at p > 0.01",
+      "Confirm them with a replicated two-level factorial on just these factors. The button",
       "temp",
       "lasso_effect",
       "then dropped as too weak: vial_fill",
       "read them as a ranking, not a test",
       "Confirm before acting on it",
-      "Set up the confirmation factorial in step 1",
+      "Set up the confirmation design in step 1",
       "At the command line: discopt doe new factorial-2level",
     ],
     absent: ["Fitted coefficients", "ANOVA over factor levels", "did not run", "no stub"],
@@ -703,7 +705,7 @@ await scenario(
   },
   {
     contains: ["Confirm before acting on it", "several replicates at each of its two levels"],
-    absent: ["Set up the confirmation factorial", "At the command line", "Build it in step 1"],
+    absent: ["Set up the confirmation design", "At the command line", "Build it in step 1"],
   },
 );
 

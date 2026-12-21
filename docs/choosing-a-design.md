@@ -105,7 +105,7 @@ $n/4$. Confirm the survivors with a follow-up factorial. At the command line, `d
 workbook and `discopt doe screen` analyses it, printing the follow-up
 factorial command for the factors it selects. In the browser app, choose
 *Supersaturated* under Screening; uploading the filled workbook runs the same
-Lasso screening and offers to set up the confirmation factorial in step 1.
+Lasso screening and offers to set up the confirmation design in step 1.
 Worked through in {doc}`notebooks/supersaturated-designs`.
 
 A design with as many effects as runs leaves no residual degrees of freedom and

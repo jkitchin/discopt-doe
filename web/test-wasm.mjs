@@ -561,6 +561,30 @@ check("run_screen finds the active factors and proposes the confirmation factori
     throw new Error(`follow-up command ${screen.follow_up_command}`);
   }
 });
+check("a 5-8 factor confirmation is a 16-run fraction that builds here", () => {
+  const names = ["temp", "time", "base", "water", "x5", "x6", "x7"];
+  const gens = JSON.parse(
+    pyodide.runPython(
+      `import json; from discopt.doe.cli import _confirmation_generators; ` +
+        `json.dumps(_confirmation_generators(${JSON.stringify(names)}))`,
+    ),
+  );
+  if (gens.join(" ") !== "x5=temp*time*base x6=time*base*water x7=temp*base*water") {
+    throw new Error(`generators ${gens}`);
+  }
+  const out = call(
+    "create_design",
+    JSON.stringify({
+      template: "fractional-factorial",
+      factors: names.map((name) => ({ name, low: "0", high: "1" })),
+      generators: gens.join(", "),
+      replicates: 2,
+      response: "y",
+      seed: 1,
+    }),
+  );
+  if (out.new_run_ids.length !== 32) throw new Error(`got ${out.new_run_ids.length} runs`);
+});
 check("fit and anova refuse a supersaturated campaign as messages", () => {
   for (const fn of ["run_fit", "run_anova"]) {
     const py = pyodide.globals.get(fn);

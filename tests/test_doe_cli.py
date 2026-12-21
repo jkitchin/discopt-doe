@@ -1461,7 +1461,14 @@ def test_scheffe_rejects_infeasible_component_bounds(tmp_path):
 
 @pytest.mark.parametrize(
     "m, template",
-    [(2, "factorial-2level"), (8, "factorial-2level"), (9, "plackett-burman"), (24, None)],
+    [
+        (2, "factorial-2level"),
+        (4, "factorial-2level"),
+        (5, "fractional-factorial"),
+        (8, "fractional-factorial"),
+        (9, "plackett-burman"),
+        (24, None),
+    ],
 )
 def test_screen_follow_up_fits_the_number_selected(tmp_path, monkeypatch, m, template):
     import discopt.doe.supersaturated as ss
@@ -1501,5 +1508,23 @@ def test_screen_follow_up_fits_the_number_selected(tmp_path, monkeypatch, m, tem
         assert res["follow_up_command"] is None
         assert "too many" in res["follow_up_note"]
     else:
-        assert res["follow_up_command"].startswith(f"discopt doe new {template} ")
-        assert res["follow_up_command"].count("--factor ") == m
+        cmd = res["follow_up_command"]
+        assert cmd.startswith(f"discopt doe new {template} ")
+        assert cmd.count("--factor ") == m
+        assert res["follow_up_template"] == template
+        # The proposed command builds, and stays small.
+        import argparse
+        import shlex
+
+        from discopt.doe import cli
+
+        parser = argparse.ArgumentParser()
+        cli.add_subparser(parser.add_subparsers())
+        argv = shlex.split(cmd)[1:]
+        argv[argv.index("-o") + 1] = str(tmp_path / "confirm.xlsx")
+        assert cli.run(parser.parse_args(argv)) == 0
+        out = do_status({"workbook": str(tmp_path / "confirm.xlsx")})
+        n_runs = out["n_runs"] if "n_runs" in out else out["n_pending"]
+        assert n_runs <= {2: 8, 4: 32, 5: 32, 8: 32, 9: 24}[m]
+        if template == "fractional-factorial":
+            assert len(res["follow_up_generators"]) == m - 4

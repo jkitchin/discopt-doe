@@ -286,11 +286,15 @@ class LassoScreeningResult:
         Least-squares refit on ``active``: ``factor``, ``effect``, ``se``,
         ``t``, ``p``, ``df``, ``low``, ``high``, ``lasso_effect``. The ``p``
         values ignore the selection step, so they are optimistic: read them as
-        a ranking, not a test.
+        a ranking, not a test. ``lasso_effect`` is the shrunken effect at
+        ``alpha``; a factor that has only just entered there shows a value
+        near zero, however large its refit ``effect``.
     intercept : float
         Intercept of the refit (the mean response for a balanced design).
     sigma : float
         Residual standard deviation of the refit (``nan`` with no residual df).
+    prune : float or None
+        The pruning level used (``None``: no pruning).
     """
 
     factors: tuple[str, ...]
@@ -304,6 +308,7 @@ class LassoScreeningResult:
     effects: list[dict[str, Any]]
     intercept: float
     sigma: float
+    prune: float | None = None
 
     def predict(self, rows: Sequence[Mapping[str, object]]) -> np.ndarray:
         """Predict the response from the refit model (factors as coded here)."""
@@ -320,7 +325,7 @@ def lasso_screening(
     levels: Mapping[str, tuple[object, object]] | None = None,
     *,
     selection: str = "aicc",
-    prune: float | None = 0.01,
+    prune: float | str | None = "auto",
     max_active: int | None = None,
     alpha: float | None = None,
     n_alphas: int = 100,
@@ -335,10 +340,11 @@ def lasso_screening(
        log-spaced penalties ``alpha``.
     2. Score candidate sets of at most ``max_active`` factors with
        ``selection``, each refit by least squares, and keep the best. With
-       ``search="subsets"`` (the default) the candidates are every such subset
-       of the factors that enter the path before it holds ``2 * max_active``
-       (at most 20 000 sets; the earliest entrants are kept if there are more).
-       With ``search="path"`` they are only the active sets along the path.
+       ``search="subsets"`` (the default) the candidates are every such set of
+       factors, when there are at most 20 000 of them (6195 for 20 factors and
+       ``max_active=4``); otherwise every such set drawn from the factors in
+       the order they enter the path, as many as fit in that budget. With
+       ``search="path"`` they are only the active sets along the path.
     3. With ``prune``, drop the factor with the largest refit p-value while it
        exceeds ``prune``, refitting each time (backward elimination).
 
@@ -346,19 +352,37 @@ def lasso_screening(
     are correlated, so the Lasso path is not sign-consistent: an inert factor
     correlated with several active ones can enter first, and the true set may
     never appear on the path at a size that can be scored. Then the path alone
-    misses real factors however large their effects. In simulations of a
-    12-run, 20-factor design with three active factors, path-only selection
-    found 80-89% of them whether the effects were 2 or 10 noise SDs; the
-    subset search found 93-97%, for about 0.01 false positives per inert
-    factor (0.002-0.007 for the path alone).
+    misses real factors however large their effects.
 
-    The AICc step alone adds inert factors: about one to three per experiment
-    in simulations of 12- and 20-run designs. Pruning at the default 0.01 cuts
-    those several-fold. A stricter level such as
-    ``0.05 / k`` (Bonferroni) leaves almost no false positives, but once a real
-    factor is missed its effect inflates the residual and real factors start
-    to be pruned too. Pass ``prune=None`` when missing a factor is costlier
-    than carrying an extra one into the follow-up experiment.
+    Searching many sets also finds chance fits, and their refit p-values are
+    optimistic, so the subset search prunes at a Bonferroni level, ``0.01 / k``
+    by default (``prune="auto"``; it is 0.01 for ``search="path"`` and a fixed
+    ``alpha``). Simulations with effects of 4-7 noise SDs, the package's 12-run
+    22-factor and 16-run 30-factor designs, 150-200 experiments each:
+
+    ============  ==========================  ==========================
+    active         12 runs: power / false+     16 runs: power / false+
+    ============  ==========================  ==========================
+    0 (noise)      -- / 0.07 (4% report any)   -- / 0.04 (3% report any)
+    1              0.99 / 0.05                 --
+    2              0.97 / 0.01                 1.00 / 0.04
+    3              0.88 / 0.01                 --
+    4              0.63 / 0.00                 0.94 / 0.01
+    5              --                          0.81 / 0.00
+    ============  ==========================  ==========================
+
+    "false+" is inert factors reported per experiment. The old default (the
+    path, pruned at 0.01) did worse on both counts: under pure noise it
+    reported something in 34% (12 runs) and 51% (16 runs) of experiments, and
+    its power with 4 active factors was 0.47 and 0.81. Pruning at ``0.05 / k``
+    finds a few more factors at ``n / 3`` active (0.92 at 4 in 12 runs) but
+    reports something under pure noise in 26% (12 runs) and 9% (16 runs) of
+    experiments. Pass ``prune=None`` when missing a factor is costlier than
+    carrying an extra one into the follow-up experiment.
+
+    In 6 runs AICc's small-sample penalty is so steep (54 for two factors
+    against 24 for one) that it almost never chooses two factors: expect to
+    find one. ``selection="bic"`` is less strict there.
 
     Parameters
     ----------
@@ -378,9 +402,10 @@ def lasso_screening(
         Criterion for choosing the penalty: AICc (Hurvich & Tsai 1989), BIC, or
         the extended BIC of Chen & Chen (2008), which also charges for the
         number of candidate sets of each size.
-    prune : float or None, default 0.01
+    prune : float, "auto" or None, default "auto"
         p-value above which a selected factor is dropped in the
-        backward-elimination step; ``None`` skips the step.
+        backward-elimination step; ``"auto"`` is ``0.01 / k`` with the subset
+        search and 0.01 otherwise; ``None`` skips the step.
     max_active : int, optional
         Largest active set considered. Defaults to ``max(1, n // 3)``.
     alpha : float, optional
@@ -409,10 +434,12 @@ def lasso_screening(
         raise ValueError("no runs")
     if selection not in ("aicc", "bic", "ebic"):
         raise ValueError(f"selection must be 'aicc', 'bic' or 'ebic', got {selection!r}")
-    if prune is not None and not 0 < prune < 1:
-        raise ValueError(f"prune must be in (0, 1) or None, got {prune}")
     if search not in ("subsets", "path"):
         raise ValueError(f"search must be 'subsets' or 'path', got {search!r}")
+    if isinstance(prune, str) and prune != "auto":
+        raise ValueError(f"prune must be a number in (0, 1), 'auto' or None, got {prune!r}")
+    if prune is not None and not isinstance(prune, str) and not 0 < prune < 1:
+        raise ValueError(f"prune must be in (0, 1), 'auto' or None, got {prune}")
     if factors is None:
         skip = {response, "replicate", "run_order", "is_center", "block"}
         factors = [k for k in rows[0] if k not in skip]
@@ -474,6 +501,8 @@ def lasso_screening(
                     best = i
                     break
 
+    if prune == "auto":
+        prune = 0.01 / k if search == "subsets" and alpha is None else 0.01
     idx = _prune(X, y, chosen, prune) if prune is not None else chosen
     effects, intercept, sigma = _refit(X, y, idx)
     for e, j in zip(effects, idx):
@@ -492,6 +521,7 @@ def lasso_screening(
         effects=effects,
         intercept=intercept,
         sigma=sigma,
+        prune=None if prune is None else float(prune),
     )
 
 
@@ -546,17 +576,25 @@ def _best_subset(
     chosen: np.ndarray,
     score: float,
 ) -> np.ndarray:
-    """Best-scoring set of at most ``max_active`` factors among the path's entrants."""
-    entrants: list[int] = []
-    for b in coefs:
-        for j in np.flatnonzero(b):
-            if j not in entrants:
-                entrants.append(int(j))
-    pool: list[int] = []
-    for j in entrants:  # earliest entrants first, within the budget
-        if sum(comb(len(pool) + 1, m) for m in range(1, max_active + 1)) > _MAX_SUBSETS:
-            break
-        pool.append(j)
+    """Best-scoring set of at most ``max_active`` factors.
+
+    Every factor is a candidate when all the sets fit in ``_MAX_SUBSETS``;
+    otherwise the candidates are the factors in the order they enter the
+    path, as many as the budget allows."""
+
+    def n_sets(size: int) -> int:
+        return sum(comb(size, m) for m in range(1, max_active + 1))
+
+    if n_sets(X.shape[1]) <= _MAX_SUBSETS:
+        pool = list(range(X.shape[1]))
+    else:
+        pool = []
+        for b in coefs:
+            for j in np.flatnonzero(b):
+                if j not in pool:
+                    if n_sets(len(pool) + 1) > _MAX_SUBSETS:
+                        break
+                    pool.append(int(j))
     best, best_score = np.sort(chosen), score
     for m in range(1, min(max_active, len(pool)) + 1):
         for subset in combinations(sorted(pool), m):

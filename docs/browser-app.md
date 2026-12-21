@@ -54,8 +54,9 @@ not apply — a Latin square has no model to fit, and the ANOVA is its analysis.
 A supersaturated campaign has more factors than runs, so neither a fit nor an
 ANOVA can be run on it. Step 2 instead runs the Lasso screening of
 `discopt doe screen` and lists the factors it selects with their effects and
-p-values. Those are candidates: a button sets step 1 up for a replicated
-two-level factorial on them, to confirm them before you act on them.
+p-values. Those are candidates: for two to eight of them a button sets step 1
+up for a small replicated design on them (a full factorial up to four, a
+16-run fraction above), to confirm them before you act on them.
 
 Both steps write the model out as an equation — `yield = b0 + b1·T + b11·T² +
 b12·T·P` when the design is generated, and again with the fitted numbers in

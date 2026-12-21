@@ -133,7 +133,11 @@ for balanced designs {cite:p}`Nguyen1996,TangWu1997`,
 
 $$E(s^2) \ge \frac{n^2 (k - n + 1)}{(k - 1)(n - 1)} .$$
 
-An efficiency of 1 means no balanced design does better. For 12 runs and up to
+`supersaturated_metrics` rounds this up to a value $\sum s_{ij}^2$ can take
+(each $s_{ij}$ is 0 mod 4 when $n$ is, and 2 mod 4 otherwise)
+{cite:p}`BulutogluCheng2004`. An efficiency of 1 means no balanced design does
+better; the bound is not always attainable, so a lower value does not prove
+that a better design exists. For 12 runs and up to
 22 factors the construction starts from Lin's half of a 24-run Plackett-Burman
 design {cite:p}`Lin1993`, which meets the bound. For comparison, here is a
 balanced design whose columns are just shuffled at random."""
@@ -301,15 +305,15 @@ that a factor is real; the follow-up experiment is the test.
 
 ## 5. How reliable is it?
 
-Reusing this design, we repeat the experiment many times with 1 to 5 active
-factors chosen at random. Each has an effect of 4 to 7 noise SDs (coefficient
+Reusing this design, we repeat the experiment many times with 0 to 5 active
+factors chosen at random (0 means the response is pure noise). Each has an effect of 4 to 7 noise SDs (coefficient
 3 to 5, noise SD 1.5). Two numbers summarize each setting:
 
 * **power**: the share of the active factors that were found;
 * **false positives**: the average number of inert factors selected.
 
-We compare the Lasso + AICc alone (`prune=None`) with the default, which adds
-pruning.
+We compare AICc alone (`prune=None`) with the default, which adds pruning at
+$0.01/k$.
 
 """
 )
@@ -318,10 +322,10 @@ code(
     """sim_rng = np.random.default_rng(42)
 names = list(design.factors)
 n_reps = 40
-settings = {"AICc only": {"prune": None}, "AICc + pruning": {}}
+settings = {"AICc only": {"prune": None}, "AICc + pruning (default)": {}}
 power = {s: [] for s in settings}
 false_pos = {s: [] for s in settings}
-counts = range(1, 6)
+counts = range(0, 6)
 for n_active in counts:
     tally = {s: [0.0, 0.0] for s in settings}
     for rep in range(n_reps):
@@ -331,10 +335,10 @@ for n_active in counts:
         simulate(design.rows, coefs, seed=int(sim_rng.integers(1 << 30)))
         for s, kw in settings.items():
             found = set(lasso_screening(design, "yield", **kw).active)
-            tally[s][0] += len(found & chosen) / n_active
+            tally[s][0] += len(found & chosen) / n_active if n_active else 0.0
             tally[s][1] += len(found - chosen)
     for s in settings:
-        power[s].append(tally[s][0] / n_reps)
+        power[s].append(tally[s][0] / n_reps if n_active else np.nan)
         false_pos[s].append(tally[s][1] / n_reps)
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 3.6))
@@ -351,23 +355,28 @@ ax2.set_ylabel("false positives per experiment")
 fig.suptitle("12 runs, 22 candidate factors (dashed: n/3)")
 plt.tight_layout(); plt.show()
 for s in settings:
-    print(f"{s:15s} power {np.round(power[s], 2)}   false+ {np.round(false_pos[s], 2)}")
+    print(f"{s:26s} power {np.round(power[s], 2)}   false+ {np.round(false_pos[s], 2)}")
 """
 )
 
 md(
     """Three things to take from this:
 
-* With one or two active factors every one is found, and with three nearly
-  all are. At $n/3$ (here 4) about three in four are found, and past that a
-  12-run experiment cannot sort the real effects out from 22 candidates.
-  Plan the run count so that you expect at most about $n/4$ active factors.
-* AICc alone typically adds one or two inert factors to every experiment.
-  Pruning removes half or more of those. The price is some power once four or
-  more factors are active.
-* If missing a factor would be costlier than carrying an extra one into the
-  follow-up, use `prune=None`. For stricter control of false positives, lower
-  `prune` (e.g. `0.05 / k`), at some cost in power.
+* **When nothing is active**, the default reports a factor only rarely (0.02
+  false positives per experiment here; about 3-4% of experiments in larger
+  simulations). AICc alone is no use there: it scores every set of up to
+  four factors and nearly always finds one that fits the noise.
+* With one or two active factors nearly every one is found. At three (here
+  $n/4$) about four in five are, and at $n/3$ (here 4) about two in three;
+  past that a 12-run experiment cannot sort the real effects out from 22
+  candidates. Plan the run count so that you expect at most about $n/4$
+  active factors.
+* Pruning at $0.01/k$ is a Bonferroni correction: the subset search tries
+  thousands of sets, so the refit p-values of the winner are optimistic, and
+  a strict level is what keeps chance fits out. If missing a factor would be
+  costlier than carrying an extra one into the follow-up, loosen it (e.g.
+  `prune=0.05 / k`) or switch it off (`prune=None`) and lean on the
+  confirmation experiment.
 
 If you suspect more active factors, use more runs: the same call with
 `n_runs=16` or `20` costs a little more and tolerates more.
@@ -461,6 +470,9 @@ md(
   30, 42 or 46 factors). Other sizes use the exchange search and report their
   efficiency against a lower bound that is not always attainable: below 1 the
   design may still be optimal.
+* **In 6 runs, expect to find one factor.** AICc's small-sample penalty is
+  so steep there (54 for two factors against 24 for one) that it almost never
+  chooses two; `selection="bic"` is less strict.
 * **Look at `max_abs_s`, not only the efficiency.** E(s²) controls the
   *average* correlation. A pair with $|s_{ij}|$ close to $n$ cannot be told
   apart, whatever the analysis.
@@ -481,7 +493,8 @@ md(
 ## References
 
 * {cite:t}`BoothCox1962` introduced supersaturated designs and E(s²).
-* {cite:t}`Lin1993` gave the half-Plackett-Burman construction used here.
+* {cite:t}`Lin1993` gave the half-Hadamard construction used here (from a
+  Plackett-Burman or Paley matrix).
 * {cite:t}`LiWu1997` introduced the columnwise-pairwise exchange that
   improves it.
 * {cite:t}`Nguyen1996` and {cite:t}`TangWu1997` derived the E(s²) lower bound;

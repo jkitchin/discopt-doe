@@ -20,12 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against the Nguyen / Tang & Wu lower bound, rounded up to the values s_ij can
   take (Bulutoglu & Cheng 2004); the bound is not always attainable.
 - **`lasso_screening`** analyses a supersaturated (or any two-level) design. It
-  fits the Lasso path, scores every set of up to `max_active` factors among
-  those that enter the path by AICc (`selection="bic"` or `"ebic"` also
-  offered; `search="path"` scores only the path's own sets), prunes factors
-  whose refit p-value exceeds `prune`
-  (default 0.01), and refits the survivors by least squares for unshrunken
-  effects. The result carries the path, the criterion, the pruned factors and
+  fits the Lasso path, scores every set of up to `max_active` factors by AICc
+  (all factors when there are at most 20 000 such sets, else those that enter
+  the path; `selection="bic"` or `"ebic"` also offered; `search="path"` scores
+  only the path's own sets), prunes factors whose refit p-value exceeds
+  `prune` (default `0.01 / k`, a Bonferroni level, so pure noise yields a
+  factor in about 3-4% of experiments), and refits the survivors by least
+  squares for unshrunken effects. The result carries the path, the criterion, the pruned factors and
   `predict()`. A noiseless response is handled (the smallest exact-fit set
   wins). No scikit-learn needed.
 - **`supersaturated` workbook template and `discopt doe screen`.**
@@ -34,15 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--center-points`, `--replicates`) creates the campaign and reports the
   design's E(s²) efficiency. The new `screen` verb runs `lasso_screening` on any
   two-level workbook (`--selection`, `--prune`/`--no-prune`, `--max-active`)
-  and prints a replicated `factorial-2level` (2-8 factors) or
-  `plackett-burman` (9-23) command for the confirmation experiment, or advice
-  when one factor is selected. `status` points supersaturated campaigns to `screen`;
+  and prints a replicated confirmation design for the selected factors:
+  `factorial-2level` for 2-4, a 16-run `fractional-factorial` (resolution IV
+  or better, explicit generators) for 5-8, `plackett-burman` for 9-23, and
+  advice for one factor or more than 23. `status` points supersaturated campaigns to `screen`;
   `anova`, `fit` and `extend` refuse them with a pointer to it.
 - **Supersaturated designs in the browser app.** *Supersaturated* is offered
   under Screening (6-100 factors, `runs`, centre points, replicates); the design
   summary shows its E(s²) efficiency. Uploading a filled supersaturated workbook
   runs the Lasso screening instead of a model fit and offers a button that sets
-  up the replicated confirmation factorial on the selected factors.
+  up the replicated confirmation design on the selected factors (2-8 of them).
 - `discopt doe new` refuses repeated `--factor` names instead of keeping the
   last one.
 - The browser app shows numeric two-level factor levels as `60`, not `60.0`,
