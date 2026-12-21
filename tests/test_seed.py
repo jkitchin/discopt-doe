@@ -20,12 +20,13 @@ from discopt.doe import (
     screening,
     screening_designs,
 )
-from discopt.doe import spacefilling
+from discopt.doe import spacefilling, supersaturated
 from discopt.doe._seed import normalize_seed
 
 BOX2 = {"T": (300.0, 400.0), "P": (1.0, 5.0)}
 BOX3 = {"T": (300.0, 400.0), "P": (1.0, 5.0), "F": (0.1, 2.0)}
 TWO = {"A": (-1, 1), "B": (-1, 1), "C": (-1, 1)}
+SEVEN = {f"x{i}": (-1, 1) for i in range(7)}
 LEVELS = {"A": ["a1", "a2", "a3"], "B": ["b1", "b2", "b3"], "C": ["c1", "c2", "c3"]}
 
 
@@ -83,6 +84,8 @@ GENERATORS = {
         LEVELS, 3, seed=s
     ),
     "plackett_burman_design": lambda s: screening_designs.plackett_burman_design(TWO, seed=s),
+    "supersaturated_design": lambda s: supersaturated.supersaturated_design(SEVEN, 6, seed=s),
+    "supersaturated_matrix": lambda s: supersaturated.supersaturated_matrix(6, 7, seed=s),
 }
 
 
@@ -101,6 +104,7 @@ def test_every_generator_with_a_seed_is_covered() -> None:
         screening,
         screening_designs,
         spacefilling,
+        supersaturated,
     ):
         found |= _seeded_public_functions(mod, ast, inspect)
     assert found == set(GENERATORS)
@@ -170,6 +174,7 @@ def _find(name: str):
         screening,
         screening_designs,
         spacefilling,
+        supersaturated,
     ):
         if hasattr(mod, name):
             return getattr(mod, name)

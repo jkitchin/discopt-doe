@@ -67,6 +67,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from scipy import stats
 
+from discopt.doe._seed import SeedLike, normalize_seed
 from discopt.doe.screening import FactorialDesign
 from discopt.doe.screening_designs import (
     _PB_GENERATORS,
@@ -116,7 +117,7 @@ def supersaturated_design(
     replicates: int = 1,
     restarts: int = 20,
     max_sweeps: int = 100,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> FactorialDesign:
     """Build a randomized E(s^2)-optimal two-level supersaturated design.
 
@@ -139,8 +140,10 @@ def supersaturated_design(
         is always tried in addition).
     max_sweeps : int, default 100
         Cap on passes over all columns per restart.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Seed for the restarts and the run-order randomization.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different designs). Must be non-negative.
 
     Returns
     -------
@@ -148,6 +151,7 @@ def supersaturated_design(
         Works with :func:`~discopt.doe.effects_estimates`, but see the module
         notes: use a sparsity-assuming analysis, not full least squares.
     """
+    seed = normalize_seed(seed)
     names, lows, highs, _ = _two_level_factors(factors, center_points)
     X = supersaturated_matrix(
         n_runs, len(names), restarts=restarts, max_sweeps=max_sweeps, seed=seed
@@ -161,9 +165,15 @@ def supersaturated_matrix(
     *,
     restarts: int = 20,
     max_sweeps: int = 100,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> np.ndarray:
-    """Coded ``n_runs x n_factors`` (+/-1) E(s^2)-optimal balanced matrix."""
+    """Coded ``n_runs x n_factors`` (+/-1) E(s^2)-optimal balanced matrix.
+
+    ``seed`` is as in :func:`supersaturated_design`: an integer, or a
+    ``numpy.random.Generator`` from which one integer is drawn. Must be
+    non-negative.
+    """
+    seed = normalize_seed(seed)
     n, k = n_runs, n_factors
     if n < 6 or n % 2:
         # 4 runs hold only 3 distinct balanced columns, fewer than the 4 factors a
