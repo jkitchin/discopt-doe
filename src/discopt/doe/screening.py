@@ -549,8 +549,8 @@ def _warn_lenth_nonorthogonal(columns: Sequence[np.ndarray], n_runs: int) -> Non
         return
     if len(columns) > n_runs - 1:
         what = (
-            f"{len(columns)} effects from {n_runs} runs (a supersaturated design: "
-            "more effects than the runs can estimate)"
+            f"{len(columns)} effects from {n_runs} runs (more effects than the runs can "
+            "estimate: a supersaturated design, or a saturated one with runs missing)"
         )
     else:
         what = f"{len(columns)} effects whose columns are not orthogonal"
@@ -558,8 +558,9 @@ def _warn_lenth_nonorthogonal(columns: Sequence[np.ndarray], n_runs: int) -> Non
         f"effects_estimates fell back to Lenth's method on {what}; the largest "
         f"|correlation| between effect columns is {max_r:.2f}. Lenth's pseudo "
         "standard error assumes orthogonal contrasts, so inert factors correlated "
-        "with active ones can get spuriously small p-values. For a supersaturated "
-        "design use discopt.doe.lasso_screening instead.",
+        "with active ones can get spuriously small p-values. If runs are missing, "
+        "complete them; for a supersaturated design use discopt.doe.lasso_screening "
+        "instead.",
         UserWarning,
         stacklevel=3,
     )

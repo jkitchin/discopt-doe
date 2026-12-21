@@ -93,6 +93,15 @@ matrix, without factor names.
   effect. Always recommend the confirmation experiment `screen` prints. With
   one factor selected there is no factorial to run; it prints advice to
   compare its two levels with replicates instead.
+- **An empty result is not "nothing is active".** Read the warnings
+  (`lasso_screening`) or `notes` (`screen` JSON / summary) before reporting
+  one. A note that the cap hides a larger model means more factors than
+  `max_active` are active: rerun with the `max_active` it names. A note that
+  pruning removed every selected factor (also the usual outcome under pure
+  noise) means look at the unpruned model (`--no-prune` / `prune=None`) and
+  recommend more runs. Even with no note, an empty screen only says that
+  these runs could not pick factors out; with about `n_runs - 4` or more
+  active factors nothing can be fit.
 - `prune=None` keeps every factor AICc chose: more power, but typically one
   or more inert factors per experiment. A looser `prune` (e.g. `0.05 / k`)
   finds a few more factors near `n_runs // 3` active, at the cost of a

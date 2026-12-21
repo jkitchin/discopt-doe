@@ -4911,12 +4911,11 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
             )
     except ValueError as e:
         raise DoEError(str(e)) from e
-    notes = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
-    if not res.active and res.dropped:
-        notes.append(
-            f"{len(res.dropped)} factor(s) ({', '.join(res.dropped)}) were selected and "
-            "then pruned, so none is reported; rerun with --no-prune to see them"
-        )
+    notes = [
+        str(w.message).replace("prune=None", "--no-prune")
+        for w in caught
+        if issubclass(w.category, UserWarning)
+    ]
 
     def _num(v: Any) -> Any:
         return (

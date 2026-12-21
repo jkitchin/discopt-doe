@@ -17,14 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ODE solve, and the criterion's derivative is in closed form. This applies to
   every explicit model and every criterion, including targets and prediction
   regions. Models with constraints or implicit states, which have no such
-  gradient, are still differenced (#93).
+  gradient, are still differenced (#93). The discrimination, robust and certificate
+  searches still use scipy's default step.
 - `optimal_experiment` with design constraints could return an unrefined start: a
   refinement that ended slightly infeasible displaced the feasible ones and was then
   dropped. Infeasible refinements are now skipped, and a constrained search is
   restarted from its result while that helps, since SLSQP stalls on the kink of a
   constraint such as `max(times) <= limit`.
 - `level_means` returns least-squares (adjusted) means whenever the level counts are
-  unequal, not only when frequencies are non-proportional. With the dummy levels of
+  unequal (with two or more factors), not only when frequencies are non-proportional. With the dummy levels of
   an orthogonal array, plain means carry a constant offset per factor (#91).
 - `effects_estimates` warns when it falls back to Lenth's method on correlated effect
   columns (a supersaturated design, or interactions partially aliased with main
@@ -33,9 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lasso_screening` warns when the `max_active` cap hides a better, larger model:
   with more active factors than the cap it returned nothing, silently. When the
   selected set is empty or at the cap, it repeats the selection with the largest cap
-  the runs allow (same pruning) and names the factors that model keeps.
-  `discopt doe screen` reports this, and a model that was selected and then pruned
-  away, as notes instead of just "no factor stands out from the noise" (#89).
+  the runs allow (same pruning) and names the factors that model keeps. It also
+  warns when pruning removes every selected factor, so an empty result says why
+  (under pure noise that is the usual outcome as well). `discopt doe screen`
+  reports both as notes instead of just "no factor stands out from the noise" (#89).
 
 ### Changed
 - `ODEExperiment.check_accuracy` on a fixed-step method now suggests

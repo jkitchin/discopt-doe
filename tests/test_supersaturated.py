@@ -382,6 +382,16 @@ def test_lasso_cap_probe_is_quiet_under_pure_noise():
     rng = np.random.default_rng(0)
     for _ in range(20):
         rows = [dict(r, y=rng.normal()) for r in s.rows]
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             doe.lasso_screening(rows, "y", names)
+        assert not any("cap lifted" in str(w.message) for w in caught)
+
+
+def test_lasso_warns_when_pruning_removes_every_selected_factor():
+    # Review of the issue 89 fix: an empty result with a non-empty `dropped`
+    # must say so in Python too, not only in the CLI.
+    rows, names = _five_active_pb_rows()
+    with pytest.warns(UserWarning, match="pruning at p > .* removed all of them"):
+        res = doe.lasso_screening(rows, "y", names, max_active=5, prune=1e-30)
+    assert res.active == () and len(res.dropped) == 5
