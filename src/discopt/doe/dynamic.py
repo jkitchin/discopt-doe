@@ -510,7 +510,10 @@ class ODEExperiment(Experiment):
             advice = "tighten the solver rtol/atol"
         else:
             fine = dataclasses.replace(self, n_steps=2 * int(self.n_steps))
-            advice = "increase n_steps, or use method='trapezoid' for a stiff system"
+            advice = (
+                "increase n_steps; for a stiff system use method='diffrax' "
+                "(pip install discopt-doe[diffrax]) or method='trapezoid'"
+            )
         change = 0.0
         nonfinite = None  # "coarse" or "fine" when that integration gave inf/nan
         for coarse_val, fine_val in (

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `ODEExperiment.check_accuracy` on a fixed-step method now suggests
+  `method='diffrax'` (the adaptive stiff integrator) as well as `method='trapezoid'`
+  for a stiff system (#92).
+
 ## [0.9.0] - 2026-12-20
 
 ### Added
