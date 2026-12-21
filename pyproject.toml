@@ -79,6 +79,9 @@ dev = [
     "sphinxcontrib-bibtex",
     # lint/format hooks (see .pre-commit-config.yaml)
     "pre-commit>=3",
+    # `make lint` runs `uv run ruff`; without this pin it silently used any ruff
+    # on PATH. Keep it equal to the ruff-pre-commit `rev` that CI's lint job runs.
+    "ruff==0.15.13",
 ]
 
 # discopt.doe is a PEP 420 namespace subpackage: it merges into the ``discopt``

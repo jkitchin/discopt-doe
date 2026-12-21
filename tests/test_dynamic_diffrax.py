@@ -75,24 +75,31 @@ def test_decay_fim_matches_analytic_in_both_ad_modes(solver) -> None:
     assert exp.fim({"k": k}, {"t1": t})[0, 0] == pytest.approx(exact, rel=1e-6)
 
 
-def test_consecutive_reaction_fim_matches_analytic_solution() -> None:
-    times = (0.5, 1.0, 2.0, 4.0, 8.0)
-    k1, k2 = 0.8, 0.3
-    fim = compute_fim(_consecutive(times), {"k1": k1, "k2": k2}).fim
+_CONSECUTIVE_TIMES = (0.5, 1.0, 2.0, 4.0, 8.0)
 
+
+def _consecutive_analytic_fim(k1=0.8, k2=0.3):
     def analytic(theta):
         a, b = theta
-        t = jnp.asarray(times)
+        t = jnp.asarray(_CONSECUTIVE_TIMES)
         A = jnp.exp(-a * t)
         B = a / (b - a) * (jnp.exp(-a * t) - jnp.exp(-b * t))
         return jnp.stack([A, B], axis=1).reshape(-1)
 
     J = np.asarray(jax.jacfwd(analytic)(jnp.array([k1, k2])))
+    return J.T @ J / SIGMA**2
+
+
+def test_consecutive_reaction_fim_matches_analytic_solution() -> None:
+    """Forward mode (ODEExperiment.fim) compiles in ~3 s here, against ~40 s for
+    compute_fim's reverse mode through DirectAdjoint; the decay test covers that."""
+    theta = {"k1": 0.8, "k2": 0.3}
+    exact = _consecutive_analytic_fim()
     # Error control acts on the states, not the sensitivities: at rtol=1e-8 the
     # FIM is good to ~1e-6, and it converges as the tolerance tightens.
-    np.testing.assert_allclose(fim, J.T @ J / SIGMA**2, rtol=1e-5)
-    tight = compute_fim(_consecutive(times, rtol=1e-11, atol=1e-13), {"k1": k1, "k2": k2}).fim
-    np.testing.assert_allclose(tight, J.T @ J / SIGMA**2, rtol=1e-7)
+    np.testing.assert_allclose(_consecutive(_CONSECUTIVE_TIMES).fim(theta), exact, rtol=1e-5)
+    tight = _consecutive(_CONSECUTIVE_TIMES, rtol=1e-11, atol=1e-13)
+    np.testing.assert_allclose(tight.fim(theta), exact, rtol=1e-8)
 
 
 def test_unsorted_sampling_times_keep_their_responses() -> None:
@@ -209,7 +216,8 @@ def test_failed_solve_gives_nan_and_check_accuracy_reports_it() -> None:
     assert np.all(np.isnan(list(exp.predict(th).values())))
     # The sensitivities must be NaN too, not zero: a zero FIM would pass silently.
     assert np.all(np.isnan(exp.jacobian(th)))
-    assert np.all(np.isnan(compute_fim(exp, th).fim))
+    with pytest.warns(UserWarning, match="max_steps"):  # diffrax-specific advice
+        assert np.all(np.isnan(compute_fim(exp, th).fim))
     with pytest.warns(UserWarning, match="not converged"):
         assert exp.check_accuracy(th) == float("inf")
 

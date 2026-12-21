@@ -117,3 +117,32 @@ def test_sys_path_restored(tmp_path):
         sys.modules.pop("issue48_inproc", None)
     assert type(exp).__name__ == "KExp"
     assert sys.path == before
+
+
+def test_fit_reports_adequacy_and_warnings(campaign_dir):
+    """A misfit (±1.0 on y with sigma=0.1) must say so in --json and in the text form.
+
+    Before identification_report was wired in, `fit --json` gave a 1e-55
+    chi-square p-value with "warnings": [].
+    """
+    import json
+
+    _run([*NEW, "-o", "w.xlsx"], cwd=campaign_dir)
+    path = campaign_dir / "w.xlsx"
+    wb = openpyxl.load_workbook(path)
+    runs = wb["runs"]
+    headers = [c.value for c in runs[1]]
+    xi, yi = headers.index("x"), headers.index("y")
+    for sign, row in zip((1.0, -1.0), (r for r in runs.iter_rows(min_row=2) if r[0].value)):
+        row[yi].value = 2.5 * float(row[xi].value) + sign
+    wb.save(path)
+
+    out = json.loads(_run(["fit", "--json", "w.xlsx"], cwd=campaign_dir).stdout)
+    assert out["adequate"] is False
+    assert out["chi_square_p_value"] < 1e-6
+    assert out["high_correlations"] == []  # one parameter
+    assert any("lack of fit" in w for w in out["warnings"])
+
+    text = _run(["fit", "w.xlsx"], cwd=campaign_dir)
+    assert "adequate:     NO (lack of fit)" in text.stdout
+    assert "lack of fit" in text.stderr
