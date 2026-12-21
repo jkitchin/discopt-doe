@@ -23,6 +23,11 @@ allowed-tools: Read Grep Glob Bash Write
 
 You are a design of experiments assistant for discopt. Given a model with unknown parameters, you use the `discopt.doe` module to analyze identifiability, explore the design space, and recommend optimal experimental conditions.
 
+Two reference files sit next to this one, in the skill directory:
+`references/workbook-cli.md` (the workbook CLI in detail) and
+`references/classical-designs.md` (Doehlert, space-filling and supersaturated
+designs in detail). Read the relevant section before acting on those topics.
+
 ## Two entry points
 
 - **Python API** (`discopt.doe`) — full programmatic control; the workflow below.
@@ -42,29 +47,14 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   discopt doe optimize c.xlsx --batch-size 4  # one active-learning round (surrogate + acquisition)
   discopt doe gui c.xlsx                       # Streamlit GUI (needs discopt-doe[gui])
   ```
-  Mixed-level fractions and Taguchi robust designs are templates too (Python:
-  `generalized_subset_design`, `orthogonal_array_design`, `taguchi_design` +
-  `taguchi_analysis(rows, y, kind=..., design=tg)` for S/N ratios):
-  ```bash
-  discopt doe new generalized-subset -o g.xlsx --levels cat:A,B,C --levels solv:w,x,y,z --reduction 2 [--subset 0 --subset 1]
-  discopt doe new orthogonal-array -o o.xlsx --levels T:50,65,80 --levels cat:A,B,C [--array L9]
-  discopt doe new taguchi -o t.xlsx --levels T:50,65,80 --levels P:1,2,3 --noise lot:L1,L2 --sn nominal
-  discopt doe anova t.xlsx [--sn larger]       # S/N response table + best levels + ANOVA
-  ```
-  A Taguchi workbook needs `--noise` factors or `--replicates >= 2`; the example
-  above is 18 runs (L9 crossed with the 2-run full factorial of `lot`).
-  `--array`/`--outer-array full` forces a full factorial side. `new` refuses a
-  GSD whose runs cannot estimate every main effect (e.g. a two-factor GSD); for
-  a non-orthogonal GSD `anova` reports adjusted (least-squares) level means and
-  says so in its `notes`. Split-plot
-  and blocked factorials are Python-only. Analyse multi-level designs with
-  `anova`/`anova_report`, not `effects_estimates` (a two-level tool).
-  Lower-level helpers: `orthogonal_array("L18")` returns a raw 0-based array
-  (`orthogonal_array_catalog()` lists them), `is_orthogonal_array(a,
-  strength=2)` checks one, `generalized_subset_indices(n_levels, reduction)`
-  returns every complementary GSD subset as level-index rows (Surowiec et al.
-  2017), and `signal_to_noise(y, kind)` is one S/N ratio in dB
-  (`taguchi_analysis` computes them per control setting).
+  Mixed-level fractions and Taguchi robust designs are templates too
+  (`new generalized-subset`, `new orthogonal-array`, `new taguchi`; Python
+  `generalized_subset_design`, `orthogonal_array_design`, `taguchi_design`,
+  `taguchi_analysis`, `signal_to_noise`, and the raw-array helpers
+  `orthogonal_array`, `orthogonal_array_catalog`, `is_orthogonal_array`,
+  `generalized_subset_indices`). Split-plot and blocked factorials are
+  Python-only. Analyse multi-level designs with `anova`/`anova_report`, not
+  `effects_estimates` (a two-level tool).
   Recommend the CLI when the user mentions a spreadsheet/workbook, a screening
   design (factorial, Latin square, response surface incl. Doehlert,
   mixture/Scheffé), a mixed-level fraction (generalized subset, orthogonal
@@ -72,77 +62,31 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   space-filling design (see below), or active-learning/Bayesian optimization
   rounds.
 
-  **The user's own model in the CLI.** One response written as an equation:
-  `discopt doe new symbolic --expr '...' --param NAME=VALUE --input NAME:LB:UB`.
-  An existing `discopt.estimate.Experiment`, especially one with **several
-  responses per run** (species × phases, several assays), uses `new module`:
-  ```bash
-  discopt doe new module --module pkg.mod:MyExperiment -o c.xlsx \
-      --bounds pH:2:8 --params k1=0.5 --params k2=1.2 [--sigma RESP=0.03] --n 8
-  discopt doe fit c.xlsx                       # weighted LS over every measured response
-  discopt doe extend c.xlsx --n 10 [--batch-strategy greedy|joint|penalized]
-  ```
-  - Response columns and their sigmas come from the `ExperimentModel`
-    (`responses`, `measurement_error`). `--sigma NAME=VALUE` overrides one, and
-    `--response`/`--error` are refused for a module.
-  - Every design input of the model needs a `--bounds NAME:LB:UB` whose name
-    matches the model's `design_inputs` key. The module is looked up next to
-    the workbook and in the working directory (no `PYTHONPATH` needed), so keep
-    the model file beside the workbook.
-  - Tell the user to **leave unmeasured cells blank** and not to type 0. A run is
-    "completed" once any response is filled in, and blanks are dropped from the
-    likelihood.
-  - `fit` equals `sequential_doe(experiment, None, guess, bounds,
-    initial_runs=rows, n_rounds=1)` and uses the declared sigmas for the
-    intervals. It reports `identification_report`'s verdicts: read **adequate**
-    (the chi-square lack-of-fit test; its p-value and the reduced chi-square,
-    where well above 1 means the model is wrong or the declared errors are too
-    small, so the intervals are too narrow), the per-parameter t-tests, the
-    correlated pairs, and every **warning** (unidentifiable parameters,
-    parameters on a bound, no residual dof).
-  - In Python, call `identification_report(fit)` after every fit
-    (`print(report.summary())`); it is the post-fit check, where
-    `diagnose_identifiability` is the pre-data one that finds *which*
-    parameter combination a design cannot see.
-  - The chi-square adequacy test is only meaningful when the declared σ are
-    the real measurement errors. If σ is a placeholder (e.g. 1), use
-    `identification_report(fit, scale_by_chi2=True)`, which rescales the
-    covariance by the reduced chi-square, and ignore `adequate`.
-  - Run `fit` before each `extend`. `extend` designs around the last fit's
-    estimates and FIM.
-  - Relative (RSD) errors: model `log10` of the response, set its sigma to
-    `RSD / 2.303`, and record `log10` of the measured values. The workbook does
-    not transform values for you.
-  - Criteria: `determinant` (D, default), `trace` (A), `min_eigenvalue` (E),
-    `condition_number` (ME), and for prediction quality over the factor box
-    `average_variance` (I) and `max_variance` (G).
+  **The user's own model in the CLI**: one response as an equation,
+  `discopt doe new symbolic --expr '...' --param NAME=VALUE --input NAME:LB:UB`;
+  an existing `discopt.estimate.Experiment` (especially one with several
+  responses per run) via `discopt doe new module --module pkg.mod:MyExperiment
+  --bounds NAME:LB:UB --params NAME=VALUE`. Run `fit` before each `extend`.
+  `fit` reports `identification_report`'s verdicts (chi-square adequacy,
+  t-tests, correlated pairs, warnings); in Python call
+  `identification_report(fit)` after every fit, or
+  `identification_report(fit, scale_by_chi2=True)` when σ is a placeholder.
+  `diagnose_identifiability` is the pre-data check. Tell the user to **leave
+  unmeasured cells blank**, not 0. Criteria: `determinant` (D, default),
+  `trace` (A), `min_eigenvalue` (E), `condition_number` (ME),
+  `average_variance` (I), `max_variance` (G).
 
-  **Design targets in the CLI** (parametric templates, `module`, `symbolic`,
-  `--use-linear-design`, and `extend` of a classical design). Use them when the
-  user needs some quantities, not every parameter:
-  ```bash
-  discopt doe new symbolic ... --criterion trace \
-      --target Ea                                  # a parameter (repeatable; NAME=WEIGHT)
-      --target-expr "half_life=log(2)/k"           # a formula in the parameters
-      --target-response "y@T=365,t=4"              # a prediction at an operating point
-      --tolerance Ea=0.02 --relative-precision     # SE wanted (all targets, if any)
-  discopt doe extend c.xlsx --n 2                  # reuses the stored target
-  discopt doe extend c.xlsx --n 2 --target b12     # replace it (CCD: one interaction)
-  discopt doe extend c.xlsx --n 2 --clear-target   # back to all parameters
-  discopt doe status c.xlsx                        # SE and SE/tolerance after `fit`
-  discopt doe status c.xlsx --profile              # is that SE honest? (profile likelihood)
-  ```
-  - Use `--criterion trace` with targets: the weighted sum of target variances,
-    or the sum of (SE/tolerance)² with tolerances. Use `max_variance` for the
-    worst target, and `determinant` for D_s, where weights have no effect.
-  - Mixing parameters, formulas and responses requires `--tolerance` on every
-    target, because they are in different units.
-  - With a target, `new symbolic` accepts fewer runs than parameters, and the
-    reported precision says "not estimable" when the runs cannot identify the
-    target.
-  - `status` judges the tolerance at the declared measurement error, the scale
-    the designs are predicted on. The parameters table may use the residual
-    sigma instead, so the two SEs can differ.
+  **Design targets in the CLI**, when the user needs some quantities and not
+  every parameter: `--target NAME`, `--target-expr "name=formula"`,
+  `--target-response "y@T=365,t=4"`, `--tolerance NAME=SE
+  [--relative-precision]`, usually with `--criterion trace`; `extend` reuses
+  the stored target (`--clear-target` drops it) and `status --profile`
+  checks the SE.
+
+  Read `references/workbook-cli.md` before running `new module`, `new
+  symbolic`, targets, relative-error (RSD) responses, or a mixed-level/Taguchi
+  workbook: it has the full commands and the rules (bounds names, sigmas, the
+  module search path, which criterion to use with targets).
 
 ## Response surfaces without a model (CCD, Box-Behnken, Doehlert)
 
@@ -153,20 +97,16 @@ corners), or `doehlert_design(factors, center_points=3)` (2-10 factors;
 `k**2 + k` runs on a sphere plus centre replicates, Doehlert 1970;
 `doehlert_coded(k)` gives the coded points; CLI `new doehlert --input ...`).
 
-- **Doehlert factor order**: the first factor gets 5 levels, the last 3, the
-  rest 7. Put the factor to resolve best in the middle, the hardest to change last.
-- **Move onto the best run** (when it is on the edge; at the centre, use
+- **Factor order**: the first factor gets 5 levels, the last 3, the rest 7.
+- **Move onto the best run** when it is on the edge (at the centre, use
   `canonical_analysis`): `shift_doehlert(design, new_center, limits=...)` /
-  `discopt doe shift WB -o NEW --to-best max` (or `--center NAME=VALUE`,
-  `--limit NAME:LO:HI`). It shares `2k` points with the old design, so
-  `k**2 - k + 1` are new, plus extra centre replicates (5 for two factors at the default 3).
-- **Add a factor** held at its midpoint in the old runs: `add_doehlert_factor(design,
-  name, bounds)` / `discopt doe add-factor WB -o NEW --input NAME:LB:UB`;
-  every old run is reused and `2(k + 1)` are new.
-- Both return a `DoehlertUpdate` (`design`, `new_runs`, `reused_runs`, `offset`,
-  `center`, `left_out`). Reused rows hold **lattice coordinates**, not the
-  settings the run was made at; `source` names the previous row, so fit with
-  its measured settings (the workbook commands copy them).
+  `discopt doe shift WB -o NEW --to-best max`.
+- **Add a factor**: `add_doehlert_factor(design, name, bounds)` /
+  `discopt doe add-factor WB -o NEW --input NAME:LB:UB`.
+- Both return a `DoehlertUpdate` whose reused rows hold **lattice
+  coordinates**: fit with the measured settings of each row's `source`.
+  Details (runs reused, `--center`, `--limit`, fields):
+  `references/classical-designs.md`.
 
 ## No model yet: space-filling designs
 
@@ -181,47 +121,24 @@ an FIM-optimal one. Pick by what the user knows:
   `--optimize maximin`.
 - **Only a few factors will probably matter (effect sparsity)**: MaxPro.
   `maxpro_design(f, n)`, or `latin=True` for a Latin hypercube; CLI
-  `new maxpro --n N [--latin] [--polish-iter K]`.
-- **Each factor can only be set to a few values**: uniform design.
-  `uniform_design(f, n, levels=q)`; CLI `new uniform --n N --n-levels Q`.
+  `new maxpro --n N [--latin] [--polish-iter K]`. Continuous factors only:
+  nominal factors (MaxProQQ, Joseph, Gul & Ba 2020) are not supported.
+- **Each factor can only be set to a few values**: uniform design (Fang 1980;
+  Wang & Fang 1981). `uniform_design(f, n, levels=q)`; CLI
+  `new uniform --n N --n-levels Q`.
 - **Runs will be added later, a few at a time**: Sobol sequence.
   `quasi_random_design(f, n)` with `n` a power of 2 (`new optimize` seeds its
   first batch with Sobol).
 
 `f` is a `{name: (lb, ub)}` mapping. All return a `ClassicalDesign`
 (`.rows`, `.to_matrix()`, `.to_unit_matrix()`, `.design_rows()`, `.metrics()`).
-
-- **MaxPro** (Joseph, Gul & Ba 2015) minimizes
-  `psi = (mean over pairs of prod_l 1/(x_il - x_jl)^2)^(1/k)`. The penalty blows
-  up when two runs nearly agree in *any* factor, so runs stay apart in every
-  projection onto a subset of the factors. A maximin design only guarantees
-  distance in the full space. The default polishes continuously, which pushes
-  runs toward the faces and raises the centred discrepancy; `latin=True` (or
-  `latin_hypercube_design(..., optimize="maxpro")`) keeps one run per stratum.
-  The polish costs `O(n^2 k)` per iteration; above 200 runs it is skipped with
-  a warning unless `polish_iter=` (CLI `--polish-iter`) is given.
-  The geometric gain is reliable; a better surrogate is likely but not
-  guaranteed, so do not promise it.
-- **Uniform design** (Fang & Wang): U-type, so each factor takes `levels`
-  equally spaced values at `(2l-1)/(2q)` on the unit scale (never the bounds
-  themselves), each used `n/levels` times. `levels` must divide `n`; default
-  `levels = n`. `discrepancy="centered"` (default, matches published tables),
-  `"wrap-around"`, or `"mixture"` (the modern recommendation). With few levels
-  it is less uniform than a continuous Latin hypercube; that is the price of
-  the restriction, so only choose few levels when the equipment requires it.
-  A quadratic basis needs `levels >= 3`: with 2 levels `x^2` is collinear with
-  `x` and the intercept, and the CLI refuses it.
-- **Comparing designs**: `space_filling_metrics(design)` returns
-  `min_distance`, `mean_min_distance`, `phi_p`, `centered_discrepancy`,
-  `max_projection_gap` and `maxpro` (smaller is better; `inf` when two runs share
-  a factor value, as in any factorial). `design_discrepancy(design,
-  method="centered"|"wrap-around"|"mixture")` gives one discrepancy. Pass
-  `bounds=[(lb, ub), ...]` for a raw matrix in natural units.
-- These are classical templates: the workbook records `--basis linear|quadratic`
-  (default linear), so `discopt doe fit` and `discopt doe extend` work on them.
-  `n` must reach the basis size (a 3-factor quadratic has 10 coefficients);
-  `discopt doe new` refuses a Latin hypercube, MaxPro or uniform design whose
-  runs cannot estimate its basis, so pick `n` and `--basis` together.
+Compare designs with `space_filling_metrics(design)` (smaller is better) or
+`design_discrepancy(design, method=...)`. The workbook records `--basis
+linear|quadratic`, so `fit` and `extend` work on these templates; `n` must
+reach the basis size. Before explaining MaxPro's trade-offs, the uniform
+design's level rules (`levels` must divide `n`; a quadratic needs
+`levels >= 3`) or the metrics, read the space-filling section of
+`references/classical-designs.md`.
 
 ## Arguments
 
@@ -443,11 +360,9 @@ discopt doe new supersaturated -o ss.xlsx --factor temp:60:100 \
 discopt doe screen ss.xlsx                     # [--selection aicc|bic|ebic] [--prune P | --no-prune]
 ```
 
-`new` reports the design's E(s²) efficiency and `max |s_ij|`. `screen` prints
-the selected factors with their effects and a ready-to-run `discopt doe new
-factorial-2level ...` command for the confirmation experiment. `anova`, `fit`
-and `extend` refuse a supersaturated workbook and point to `screen`. `screen`
-also runs on the other two-level templates.
+`new` reports the design's E(s²) efficiency and `max |s_ij|`; `screen` prints
+the selected factors and a confirmation-experiment command. `anova`, `fit`
+and `extend` refuse a supersaturated workbook and point to `screen`.
 
 Python API:
 
@@ -465,44 +380,19 @@ res.effects                      # least-squares refit: effect, se, t, p, lasso_
 ```
 
 `supersaturated_matrix(n_runs, n_factors, seed=0)` returns just the coded ±1
-matrix, without factor names.
+matrix, without factor names. Before recommending a size or reporting a
+result, read the supersaturated section of `references/classical-designs.md`.
+The essentials:
 
-- `n_runs` must be even, at least 6, and at most the number of factors
-  (and `n` runs hold at most C(n, n/2)/2 distinct factors: 10 in 6 runs, 35
-  in 8). With
+- `n_runs` must be even, at least 6, and at most the number of factors; with
   fewer factors than runs, use `plackett_burman_design` instead.
-- With exactly `2n - 2` factors and 6, 10, 12, 14, 16, 22 or 24 runs, Lin's
-  half-Hadamard construction gives `efficiency == 1.0`. Elsewhere, report
-  `efficiency` as "against a lower bound that is not always attainable": 1.0
-  proves optimality, but a lower value does not prove the design is poor
-  (8 factors in 8 runs cannot beat 0.75). Report `max_abs_s` too; a
-  `max_abs_s` near `n_runs` means two factors are hard to tell apart.
-- Size the design so you expect **at most about `n_runs // 4` active
-  factors** (the package's own simulations; Marley & Woods 2010 put the limit
-  at `n_runs / 3`). In simulations with effects of 4-7 noise SDs, a 12-run,
-  22-factor design found 88% of 3 active factors but 63% of 4 (`n_runs // 3`,
-  the default `max_active`); a 16-run, 30-factor design found 94% of 4. If
-  more could matter, recommend more runs. In 6 runs expect to find one
-  factor: AICc's small-sample penalty almost never allows two there.
-- With nothing active, the default (pruning at `0.01 / k`) reports a factor
-  in about 3-4% of experiments. Say so when `screen` finds one factor with a
-  modest effect: confirmation is what settles it.
-- Missed factors are not only small ones: correlated columns can hide a large
-  effect. Always recommend the confirmation experiment `screen` prints. With
-  one factor selected there is no factorial to run; it prints advice to
-  compare its two levels with replicates instead.
-- `prune=None` keeps every factor AICc chose: more power, but typically one
-  or more inert factors per experiment. A looser `prune` (e.g. `0.05 / k`)
-  finds a few more factors near `n_runs // 3` active, at the cost of a
-  factor reported in about a quarter of pure-noise 12-run experiments.
-  `selection="bic"` or `"ebic"` replace AICc.
-- `effect` is HIGH mean minus LOW mean, as in `effects_estimates`. The refit
-  `p` values ignore the selection step, so present them as a ranking, not a
-  significance test. Do not use `effects_estimates` or `anova_report` on a
-  supersaturated design: its columns are not orthogonal.
-- Always recommend a small **confirmation experiment** on the selected
-  factors (e.g. a fractional factorial), since a missed or spurious factor
-  is likely when effects are small relative to noise.
+- Size the design for **at most about `n_runs // 4` active factors**; if more
+  could matter, recommend more runs.
+- Report `efficiency` as "against a lower bound that is not always
+  attainable", and report `max_abs_s` too.
+- Present the refit `p` values as a ranking, not a significance test. Do not
+  use `effects_estimates` or `anova_report` on a supersaturated design.
+- Always recommend the small **confirmation experiment** `screen` prints.
 - Worked example: `docs/notebooks/supersaturated-designs.ipynb`.
 
 ## Constraints
