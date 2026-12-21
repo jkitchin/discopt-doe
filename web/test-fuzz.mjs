@@ -305,7 +305,13 @@ for (const t of TEMPLATES) {
     if (app.state.analyzing) problems.push("the page was left marked busy");
 
     // Whichever analysis applies to this design has to be the one shown.
-    if (COMBINATORIAL.includes(t.name)) {
+    if (t.name === "supersaturated") {
+      // More factors than runs: Lasso screening, never a fit or an ANOVA.
+      if (!shown.includes("Active factors (Lasso screening)")) problems.push("no screening");
+      if (/Fitted coefficients|ANOVA over factor levels|did not run/.test(shown)) {
+        problems.push("a fit or ANOVA was attempted on a supersaturated design");
+      }
+    } else if (COMBINATORIAL.includes(t.name)) {
       if (!shown.includes("ANOVA over factor levels")) problems.push("no factor-level ANOVA");
       if (t.name === "taguchi" && !shown.includes("Signal-to-noise")) {
         problems.push("no S/N response table");

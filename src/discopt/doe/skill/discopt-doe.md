@@ -6,10 +6,11 @@ description: >-
   conditions for a model with unknown parameters, or *targeted* designs that
   make only chosen quantities precise (some parameters, a formula, a prediction
   at an operating point) with tolerances, certified efficiency and robustness.
-  Supports sequential/active-learning DoE, and space-filling designs (Latin
-  hypercube, MaxPro, uniform design, Sobol) when there is no model yet. Use to
-  decide which experiments to run next; use /estimate to fit parameters from
-  data.
+  Supports sequential/active-learning DoE, space-filling designs (Latin
+  hypercube, MaxPro, uniform design, Sobol) when there is no model yet, and
+  screening more factors than runs (supersaturated designs analysed with the
+  Lasso). Use to decide which experiments to run next; use /estimate to fit
+  parameters from data.
 license: EPL-2.0
 argument-hint: '[model + design vars + nominal params, e.g. "y=A*exp(-Ea/(R*T)) design T in [300,500]"]'
 allowed-tools: Read Grep Glob Bash Write
@@ -34,6 +35,7 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   discopt doe shift c.xlsx -o d.xlsx --to-best max         # move a Doehlert design onto its best run
   discopt doe add-factor c.xlsx -o d.xlsx --input S:10:30  # add a factor to a Doehlert design
   discopt doe anova c.xlsx                     # ANOVA for level designs (Latin, screening, mixed-level; Taguchi S/N tables)
+  discopt doe screen c.xlsx                    # Lasso factor selection (supersaturated designs)
   discopt doe optimize c.xlsx --batch-size 4  # one active-learning round (surrogate + acquisition)
   discopt doe gui c.xlsx                       # Streamlit GUI (needs discopt-doe[gui])
   ```
@@ -379,6 +381,78 @@ for r in history:
     print(f"  CI widths: { {k: f'{hi-lo:.4f}' for k, (lo,hi) in ci.items()} }")
     print(f"  Next design: {r.design.design}")
 ```
+
+## Supersaturated screening mode
+
+Use this when the user has **more candidate factors than runs they can
+afford** (e.g. 20 factors, 12 runs) and expects only a few to matter.
+
+Workbook CLI (recommend when the user records results in a spreadsheet):
+
+```bash
+discopt doe new supersaturated -o ss.xlsx --factor temp:60:100 \
+    --factor solvent:toluene:dioxane ...       # --runs N (default: smallest N with 2N-2 >= k)
+discopt doe screen ss.xlsx                     # [--selection aicc|bic|ebic] [--prune P | --no-prune]
+```
+
+`new` reports the design's E(s²) efficiency and `max |s_ij|`. `screen` prints
+the selected factors with their effects and a ready-to-run `discopt doe new
+factorial-2level ...` command for the confirmation experiment. `anova`, `fit`
+and `extend` refuse a supersaturated workbook and point to `screen`. `screen`
+also runs on the other two-level templates.
+
+Python API:
+
+```python
+from discopt.doe import supersaturated_design, supersaturated_metrics, lasso_screening
+
+factors = {f"x{i}": (-1, 1) for i in range(22)}   # (low, high); strings allowed
+d = supersaturated_design(factors, n_runs=12, seed=0)
+m = supersaturated_metrics(d)    # e_s2, max_abs_s, lower_bound, efficiency, balanced
+# ... run the experiments, then put the response in each row: r["y"] = ...
+res = lasso_screening(d, "y")    # subset search by AICc + pruning at 0.01/k
+res.active                       # factors kept, largest effect first
+res.dropped                      # chosen by the Lasso, then pruned
+res.effects                      # least-squares refit: effect, se, t, p, lasso_effect
+```
+
+- `n_runs` must be even, at least 6, and at most the number of factors
+  (and `n` runs hold at most C(n, n/2)/2 distinct factors: 10 in 6 runs, 35
+  in 8). With
+  fewer factors than runs, use `plackett_burman_design` instead.
+- With exactly `2n - 2` factors and 6, 10, 12, 14, 16, 22 or 24 runs, Lin's
+  half-Hadamard construction gives `efficiency == 1.0`. Elsewhere, report
+  `efficiency` as "against a lower bound that is not always attainable": 1.0
+  proves optimality, but a lower value does not prove the design is poor
+  (8 factors in 8 runs cannot beat 0.75). Report `max_abs_s` too; a
+  `max_abs_s` near `n_runs` means two factors are hard to tell apart.
+- Size the design so you expect **at most about `n_runs // 4` active
+  factors** (the package's own simulations; Marley & Woods 2010 put the limit
+  at `n_runs / 3`). In simulations with effects of 4-7 noise SDs, a 12-run,
+  22-factor design found 88% of 3 active factors but 63% of 4 (`n_runs // 3`,
+  the default `max_active`); a 16-run, 30-factor design found 94% of 4. If
+  more could matter, recommend more runs. In 6 runs expect to find one
+  factor: AICc's small-sample penalty almost never allows two there.
+- With nothing active, the default (pruning at `0.01 / k`) reports a factor
+  in about 3-4% of experiments. Say so when `screen` finds one factor with a
+  modest effect: confirmation is what settles it.
+- Missed factors are not only small ones: correlated columns can hide a large
+  effect. Always recommend the confirmation experiment `screen` prints. With
+  one factor selected there is no factorial to run; it prints advice to
+  compare its two levels with replicates instead.
+- `prune=None` keeps every factor AICc chose: more power, but typically one
+  or more inert factors per experiment. A looser `prune` (e.g. `0.05 / k`)
+  finds a few more factors near `n_runs // 3` active, at the cost of a
+  factor reported in about a quarter of pure-noise 12-run experiments.
+  `selection="bic"` or `"ebic"` replace AICc.
+- `effect` is HIGH mean minus LOW mean, as in `effects_estimates`. The refit
+  `p` values ignore the selection step, so present them as a ranking, not a
+  significance test. Do not use `effects_estimates` or `anova_report` on a
+  supersaturated design: its columns are not orthogonal.
+- Always recommend a small **confirmation experiment** on the selected
+  factors (e.g. a fractional factorial), since a missed or spurious factor
+  is likely when effects are small relative to noise.
+- Worked example: `docs/notebooks/supersaturated-designs.ipynb`.
 
 ## Constraints
 

@@ -662,6 +662,7 @@ TEMPLATE_NAMES = (
     "factorial-2level",
     "fractional-factorial",
     "plackett-burman",
+    "supersaturated",
     "definitive-screening",
     "latin-hypercube",
     "maxpro",
@@ -687,6 +688,7 @@ COMBINATORIAL_TEMPLATES = frozenset(
         "factorial-2level",
         "fractional-factorial",
         "plackett-burman",
+        "supersaturated",
     }
 )
 
@@ -697,8 +699,11 @@ COMBINATORIAL_TEMPLATES = frozenset(
 MIXED_LEVEL_TEMPLATES = frozenset({"generalized-subset", "orthogonal-array", "taguchi"})
 
 # Two-level screening designs built from --factor NAME:LOW:HIGH pairs and
-# analysed with `anova` (a subset of the combinatorial family).
-TWO_LEVEL_TEMPLATES = frozenset({"factorial-2level", "fractional-factorial", "plackett-burman"})
+# analysed with `anova`, or `screen` for the supersaturated one, which has more
+# factors than runs (a subset of the combinatorial family).
+TWO_LEVEL_TEMPLATES = frozenset(
+    {"factorial-2level", "fractional-factorial", "plackett-burman", "supersaturated"}
+)
 
 # Classical designs over a continuous factor box (see discopt.doe.classical).
 # Like the combinatorial family these skip the FIM search, but unlike it they

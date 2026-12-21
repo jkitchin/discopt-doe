@@ -212,6 +212,7 @@ discopt doe new linear -o run.xlsx --input T:300:400 --n 8
 discopt doe status run.xlsx
 discopt doe fit run.xlsx              # fit parameters to completed rows
 discopt doe anova run.xlsx           # ANOVA F-table (latin/factorial designs)
+discopt doe screen screen.xlsx       # Lasso selection of active factors (supersaturated)
 discopt doe extend run.xlsx --n 4     # design the next batch
 discopt doe foldover screen.xlsx      # de-alias a 2-level screening design
 discopt doe shift dhl.xlsx -o next.xlsx --to-best max   # move a Doehlert design
@@ -260,6 +261,17 @@ discopt doe new fractional-factorial -o screen.xlsx \
     --factor a:-1:1 --factor b:-1:1 --factor c:-1:1 --factor d:-1:1 --factor e:-1:1 \
     --generator d=ab --generator e=ac          # resolution III, 8 runs
 discopt doe foldover screen.xlsx              # + 8 mirror runs: resolution IV
+```
+
+With more candidate factors than runs, a `supersaturated` design screens them
+on the assumption that only a few matter. There is no ANOVA for it, so analyse
+it with `screen`, which selects the active factors with the Lasso and prints a
+follow-up factorial on them to confirm the result:
+
+```bash
+discopt doe new supersaturated -o ss.xlsx \
+    --factor x1:0:10 --factor x2:0:10 ... --factor x22:0:10   # 12 runs by default
+discopt doe screen ss.xlsx      # active factors, effects, and the follow-up command
 ```
 
 Central-composite keeps every run inside the bounds you give by default; pass

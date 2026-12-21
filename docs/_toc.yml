@@ -11,6 +11,7 @@ parts:
   - caption: Classical Designs
     chapters:
       - file: notebooks/factor-screening
+      - file: notebooks/supersaturated-designs
       - file: notebooks/mixture-designs
       - file: notebooks/latin-designs
       - file: notebooks/maxpro-designs

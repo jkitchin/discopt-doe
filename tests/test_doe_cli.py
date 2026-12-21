@@ -8,6 +8,8 @@ test.
 
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +21,7 @@ pytestmark = pytest.mark.smoke
 openpyxl = pytest.importorskip("openpyxl")
 
 from discopt.doe.cli import (  # noqa: E402
+    do_screen,
     DoEError,
     ExtendParams,
     NewParams,
@@ -77,6 +80,7 @@ def test_templates_lists_all():
         "factorial-2level",
         "fractional-factorial",
         "plackett-burman",
+        "supersaturated",
         "definitive-screening",
         "latin-hypercube",
         "maxpro",
@@ -985,6 +989,152 @@ def test_saturated_plackett_burman_reports_lenth_effects(tmp_path):
     assert "saturated" in out["summary"]
 
 
+def _supersaturated_workbook(tmp_path, k=14, **kw):
+    pairs = {f"X{i}": (0.0, 10.0) for i in range(1, k - 1)}
+    pairs["solvent"] = ("tol uene", "dioxane")  # a space, to exercise quoting
+    pairs["base"] = ("K2CO3", "Cs2CO3")
+    out = do_new(_screen_params(tmp_path, "supersaturated", factor_pairs=pairs, **kw))
+    return tmp_path / "supersaturated.xlsx", out
+
+
+def test_supersaturated_workbook_round_trip(tmp_path):
+    path, out = _supersaturated_workbook(tmp_path)
+    assert len(out["new_run_ids"]) == 8  # default: smallest even N with 2N - 2 >= 14
+    assert out["design_quality"]["efficiency"] == pytest.approx(1.0)
+    assert out["next_command"] == f"discopt doe screen {path}"
+    assert out["criterion"] == "screen"
+    status = do_status({"workbook": str(path)})
+    assert "discopt doe screen" in status["next_command"]
+
+    rng = np.random.default_rng(0)
+    _fill_response(
+        path,
+        "y",
+        lambda r: (
+            50
+            + 4.0 * (1 if r["X3"] == 10 else -1)
+            - 3.0 * (1 if r["base"] == "Cs2CO3" else -1)
+            + rng.normal(0, 0.5)
+        ),
+    )
+    res = do_screen({"workbook": str(path)})
+    assert set(res["active"]) == {"X3", "base"}
+    fx = {e["factor"]: e["effect"] for e in res["effects"]}
+    assert fx["X3"] == pytest.approx(8.0, abs=1.0)
+    assert fx["base"] == pytest.approx(-6.0, abs=1.0)
+    assert res["follow_up_command"].startswith("discopt doe new factorial-2level ")
+    assert "--factor X3:0:10" in res["follow_up_command"]
+    assert "--factor base:K2CO3:Cs2CO3" in res["follow_up_command"]
+    assert "--response" not in res["follow_up_command"]  # the default name, y
+    assert do_status({"workbook": str(path)})["next_command"] == f"discopt doe screen {path}"
+
+    with pytest.raises(DoEError, match="screen"):
+        do_anova({"workbook": str(path)})
+
+
+def test_supersaturated_options_and_errors(tmp_path):
+    path, out = _supersaturated_workbook(tmp_path, runs=10, center_points=1, replicates=2)
+    # the centre run is made at each of the 4 solvent x base combinations
+    assert len(out["new_run_ids"]) == 2 * (10 + 4)
+    wb = Workbook.open(path)
+    assert wb.template_args()["runs"] == 10
+    with pytest.raises(DoEError, match="plackett-burman"):
+        _supersaturated_workbook(tmp_path, runs=16, force=True)
+    with pytest.raises(DoEError, match="at least 6 factors"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                "supersaturated",
+                factor_pairs={f"X{i}": (0, 1) for i in range(5)},
+                force=True,
+            )
+        )
+    with pytest.raises(DoEError, match="up to 100"):
+        do_new(
+            _screen_params(
+                tmp_path,
+                "supersaturated",
+                factor_pairs={f"X{i}": (0, 1) for i in range(101)},
+                force=True,
+            )
+        )
+
+
+def test_screen_quotes_levels_and_runs_on_other_two_level_designs(tmp_path):
+    pairs = {f"X{i}": (-1.0, 1.0) for i in range(1, 8)}
+    pairs["solvent"] = ("tol uene", "dioxane")
+    do_new(
+        _screen_params(
+            tmp_path, "plackett-burman", factor_pairs=pairs, runs=12, response_name="purity"
+        )
+    )
+    path = tmp_path / "plackett-burman.xlsx"
+    rng = np.random.default_rng(3)
+    _fill_response(
+        path,
+        "purity",
+        lambda r: 4.0 * (1 if r["solvent"] == "dioxane" else -1) + rng.normal(0, 0.3),
+    )
+    res = do_screen({"workbook": str(path), "no_prune": True})
+    assert "solvent" in res["active"] and res["prune"] is None
+    assert "'solvent:tol uene:dioxane'" in res["follow_up_command"]
+    assert "--response purity" in res["follow_up_command"]
+
+
+def test_screen_rejects_non_two_level_workbooks(tmp_path):
+    do_new(
+        _screen_params(
+            tmp_path,
+            "latin-square",
+            levels={"A": ["a1", "a2", "a3"], "B": [1, 2, 3], "C": ["x", "y", "z"]},
+        )
+    )
+    with pytest.raises(DoEError, match="two-level"):
+        do_screen({"workbook": str(tmp_path / "latin-square.xlsx")})
+
+
+def test_supersaturated_cli_entry_points(tmp_path, capsys):
+    import argparse
+
+    from discopt.doe import cli
+
+    parser = argparse.ArgumentParser()
+    cli.add_subparser(parser.add_subparsers())
+    out = tmp_path / "ss.xlsx"
+    factors = [a for i in range(10) for a in ("--factor", f"F{i}:0:1")]
+    args = parser.parse_args(["doe", "new", "supersaturated", *factors, "-o", str(out)])
+    assert cli.run(args) == 0
+    assert "efficiency" in capsys.readouterr().out
+    _fill_response(out, "y", lambda r: 3 * r["F2"])
+    args = parser.parse_args(["doe", "screen", str(out), "--selection", "ebic", "--json"])
+    assert cli.run(args) == 0
+    res = json.loads(capsys.readouterr().out)
+    # A noiseless response: the exact one-factor model is found, and with one
+    # factor there is no factorial to propose, only advice.
+    assert res["active"] == ["F2"]
+    assert res["follow_up_command"] is None
+    assert "replicates at each of its two levels" in res["follow_up_note"]
+    args = parser.parse_args(["doe", "screen", str(out)])
+    assert cli.run(args) == 0
+    text = capsys.readouterr().out
+    assert "F2" in text and "two levels" in text and "discopt doe new" not in text
+
+
+def test_new_rejects_repeated_factor_names(tmp_path, capsys):
+    import argparse
+
+    from discopt.doe import cli
+
+    parser = argparse.ArgumentParser()
+    cli.add_subparser(parser.add_subparsers())
+    factors = [a for i in [0, 1, 2, 3, 4, 4, 5] for a in ("--factor", f"F{i}:0:1")]
+    out = tmp_path / "dup.xlsx"
+    args = parser.parse_args(["doe", "new", "supersaturated", *factors, "-o", str(out)])
+    assert cli.run(args) != 0
+    assert "factor 'F4' is given twice" in capsys.readouterr().err
+    assert not out.exists()
+
+
 def test_fractional_factorial_from_generators(tmp_path):
     pairs = {n: (-1.0, 1.0) for n in "ABCD"}
     out = do_new(
@@ -1310,3 +1460,74 @@ def test_scheffe_rejects_infeasible_component_bounds(tmp_path):
                 mixture_total=1.0,
             )
         )
+
+
+@pytest.mark.parametrize(
+    "m, template",
+    [
+        (2, "factorial-2level"),
+        (4, "factorial-2level"),
+        (5, "fractional-factorial"),
+        (8, "fractional-factorial"),
+        (9, "plackett-burman"),
+        (24, None),
+    ],
+)
+def test_screen_follow_up_fits_the_number_selected(tmp_path, monkeypatch, m, template):
+    import discopt.doe.supersaturated as ss
+
+    path, _ = _supersaturated_workbook(tmp_path, k=30)
+    _fill_response(path, "y", lambda r: 1.0)
+    names = [f"X{i}" for i in range(1, 29)][:m]
+    fake = ss.LassoScreeningResult(
+        factors=tuple(names),
+        alphas=np.array([1.0]),
+        path=np.zeros((1, m)),
+        criterion=np.zeros(1),
+        selection="aicc",
+        alpha=1.0,
+        active=tuple(names),
+        dropped=(),
+        effects=[
+            {
+                "factor": f,
+                "effect": 1.0,
+                "se": 0.1,
+                "t": 10.0,
+                "p": 0.001,
+                "df": 1,
+                "low": 0.0,
+                "high": 10.0,
+                "lasso_effect": 0.5,
+            }
+            for f in names
+        ],
+        intercept=0.0,
+        sigma=0.1,
+    )
+    monkeypatch.setattr(ss, "lasso_screening", lambda *a, **k: fake)
+    res = do_screen({"workbook": str(path)})
+    if template is None:
+        assert res["follow_up_command"] is None
+        assert "too many" in res["follow_up_note"]
+    else:
+        cmd = res["follow_up_command"]
+        assert cmd.startswith(f"discopt doe new {template} ")
+        assert cmd.count("--factor ") == m
+        assert res["follow_up_template"] == template
+        # The proposed command builds, and stays small.
+        import argparse
+        import shlex
+
+        from discopt.doe import cli
+
+        parser = argparse.ArgumentParser()
+        cli.add_subparser(parser.add_subparsers())
+        argv = shlex.split(cmd)[1:]
+        argv[argv.index("-o") + 1] = str(tmp_path / "confirm.xlsx")
+        assert cli.run(parser.parse_args(argv)) == 0
+        out = do_status({"workbook": str(tmp_path / "confirm.xlsx")})
+        n_runs = out["n_runs"] if "n_runs" in out else out["n_pending"]
+        assert n_runs <= {2: 8, 4: 32, 5: 32, 8: 32, 9: 24}[m]
+        if template == "fractional-factorial":
+            assert len(res["follow_up_generators"]) == m - 4

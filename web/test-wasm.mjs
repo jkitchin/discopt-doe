@@ -126,6 +126,7 @@ check(`${names.length} templates offered`, () => {
     "central-composite",
     "box-behnken",
     "factorial-2level",
+    "supersaturated",
     "response-surface-2d",
   ]) {
     if (!names.includes(need)) throw new Error(`missing ${need}`);
@@ -199,6 +200,14 @@ const CASES = [
       replicates: 1,
     },
     9,
+  ],
+  [
+    // 22 factors: the default run count is 12 (smallest N with 2N - 2 >= 22).
+    "supersaturated",
+    {
+      factors: Array.from({ length: 22 }, (_, i) => ({ name: `x${i + 1}`, low: "0", high: "10" })),
+    },
+    12,
   ],
 ];
 
@@ -500,6 +509,91 @@ check("anova runs", () => {
   if (!anova.rows.length) throw new Error("no anova rows");
 });
 
+say("\n── supersaturated: design → fill → screen ──");
+
+const SS_FACTORS = [
+  ...Array.from({ length: 20 }, (_, i) => ({ name: `x${i + 1}`, low: "0", high: "10" })),
+  { name: "solvent", low: "toluene", high: "dioxane" },
+  { name: "base", low: "K2CO3", high: "Cs2CO3" },
+];
+check("a supersaturated design reports its efficiency", () => {
+  const out = call(
+    "create_design",
+    JSON.stringify({ template: "supersaturated", factors: SS_FACTORS, response: "yield", seed: 0 }),
+  );
+  if (Math.abs(out.design_quality.efficiency - 1) > 1e-9) {
+    throw new Error(`efficiency ${out.design_quality.efficiency}`);
+  }
+});
+pyodide.runPython(`
+import shutil, openpyxl
+shutil.copy("/work/design.xlsx", "/work/upload.xlsx")
+book = openpyxl.load_workbook("/work/upload.xlsx")
+sheet = book["runs"]
+head = [c.value for c in sheet[1]]
+ycol = head.index("yield")
+for i, row in enumerate(sheet.iter_rows(min_row=2)):
+    vals = dict(zip(head, [c.value for c in row]))
+    if vals.get("run_id") is None:
+        continue
+    x3 = 1 if float(vals["x3"]) == 10 else -1
+    base = 1 if vals["base"] == "Cs2CO3" else -1
+    row[ycol].value = 70 + 6 * x3 - 4 * base + 0.3 * ((-1) ** i)
+book.save("/work/upload.xlsx")
+`);
+check("inspect_workbook routes a supersaturated campaign to screening", () => {
+  const out = call("inspect_workbook", "/work/upload.xlsx");
+  if (!out.screen) throw new Error("screen flag not set");
+});
+check("run_screen finds the active factors and proposes the confirmation factorial", () => {
+  const { screen, confirm } = call("run_screen", "/work/upload.xlsx", "{}");
+  const active = [...screen.active].sort().join(",");
+  if (active !== "base,x3") throw new Error(`active ${active}`);
+  const x3 = screen.effects.find((e) => e.factor === "x3");
+  if (Math.abs(x3.effect - 12) > 1) throw new Error(`x3 effect ${x3.effect}`);
+  if (confirm?.template !== "factorial-2level") throw new Error("no confirmation spec");
+  const names = confirm.factors.map((f) => `${f.name}:${f.low}:${f.high}`).sort().join(" ");
+  if (names !== "base:K2CO3:Cs2CO3 x3:0:10") throw new Error(`confirm factors ${names}`);
+  if (confirm.options.response !== "yield" || confirm.options.replicates !== 2) {
+    throw new Error(`confirm options ${JSON.stringify(confirm.options)}`);
+  }
+  if (!/ -o confirm\.xlsx$/.test(screen.follow_up_command) || /\/work\//.test(screen.follow_up_command)) {
+    throw new Error(`follow-up command ${screen.follow_up_command}`);
+  }
+});
+check("a 5-8 factor confirmation is a 16-run fraction that builds here", () => {
+  const names = ["temp", "time", "base", "water", "x5", "x6", "x7"];
+  const gens = JSON.parse(
+    pyodide.runPython(
+      `import json; from discopt.doe.cli import _confirmation_generators; ` +
+        `json.dumps(_confirmation_generators(${JSON.stringify(names)}))`,
+    ),
+  );
+  if (gens.join(" ") !== "x5=temp*time*base x6=time*base*water x7=temp*base*water") {
+    throw new Error(`generators ${gens}`);
+  }
+  const out = call(
+    "create_design",
+    JSON.stringify({
+      template: "fractional-factorial",
+      factors: names.map((name) => ({ name, low: "0", high: "1" })),
+      generators: gens.join(", "),
+      replicates: 2,
+      response: "y",
+      seed: 1,
+    }),
+  );
+  if (out.new_run_ids.length !== 32) throw new Error(`got ${out.new_run_ids.length} runs`);
+});
+check("fit and anova refuse a supersaturated campaign as messages", () => {
+  for (const fn of ["run_fit", "run_anova"]) {
+    const py = pyodide.globals.get(fn);
+    const out = JSON.parse(py("/work/upload.xlsx"));
+    py.destroy();
+    if (out.ok || !/screen/.test(out.error)) throw new Error(`${fn}: ${JSON.stringify(out)}`);
+  }
+});
+
 say("\n── a workbook describes the design that made it ──");
 
 for (const [template, spec, expect] of [
@@ -529,6 +623,11 @@ for (const [template, spec, expect] of [
       replicates: 2,
     },
     { factors: [{ name: "A", low: "lo", high: "hi" }], options: { replicates: 2 } },
+  ],
+  [
+    "supersaturated",
+    { factors: SS_FACTORS, runs: 14 },
+    { factors: [{ name: "x1", low: "0", high: "10" }], options: { runs: 14 } },
   ],
 ]) {
   check(`${template} round-trips into the design form`, () => {

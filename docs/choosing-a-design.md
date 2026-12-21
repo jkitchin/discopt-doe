@@ -17,6 +17,7 @@ the CLI takes as `discopt doe new --template NAME`.
 | Which of these factors actually matter? | 2-level factorial | `factorial-2level` |
 | …and there are too many of them for every combination | Fractional factorial, Plackett-Burman | `fractional-factorial`, `plackett-burman` |
 | …and some may act through curvature | Definitive screening | `definitive-screening` |
+| …and there are more of them than runs I can afford | Supersaturated | `supersaturated` |
 | …and they have three or more levels (catalysts, solvents, …) | Generalized subset, orthogonal array | `generalized-subset`, `orthogonal-array` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
@@ -84,6 +85,28 @@ interaction thinly over many columns rather than onto one.
 orthogonal to every two-factor interaction *and* every quadratic effect, so a
 curved factor is not mistaken for an inert one {cite:p}`jones2011`. Analyse it
 with `fit` and the default linear model, then follow up on what is active.
+
+**Supersaturated designs** go further still: fewer runs than factors, e.g.
+22 factors in 12 runs {cite:p}`BoothCox1962,Lin1993`. Not every main effect
+can then be estimated, so the design only works when few factors are active.
+`supersaturated_design(factors, n_runs)` builds a balanced design whose
+columns are as close to orthogonal as possible, minimizing $E(s^2)$, the mean
+squared inner product of pairs of columns. `supersaturated_metrics` reports its
+efficiency against a lower bound
+{cite:p}`Nguyen1996,TangWu1997,BulutogluCheng2004`; 1 proves the design
+optimal, but the bound is not always attainable. Analyse the
+results with `lasso_screening`, not with `effects_estimates` or ANOVA, whose
+contrasts assume orthogonal columns. It selects factors with the Lasso and
+AICc {cite:p}`Tibshirani1996,HurvichTsai1989`, prunes weak ones, and refits
+the rest. {cite:t}`MarleyWoods2010` found that this works while about $n/3$
+or fewer factors are active; the simulations in
+{doc}`notebooks/supersaturated-designs` suggest sizing the design for about
+$n/4$. Confirm the survivors with a follow-up factorial. At the command line, `discopt doe new supersaturated` creates the
+workbook and `discopt doe screen` analyses it, printing the follow-up
+factorial command for the factors it selects. In the browser app, choose
+*Supersaturated* under Screening; uploading the filled workbook runs the same
+Lasso screening and offers to set up the confirmation design in step 1.
+Worked through in {doc}`notebooks/supersaturated-designs`.
 
 A design with as many effects as runs leaves no residual degrees of freedom and
 so no ANOVA. `discopt doe anova` then reports the effects against Lenth's

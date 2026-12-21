@@ -718,6 +718,10 @@ async function generate() {
       (out.n_parameters
         ? ` · <strong>${out.n_parameters}</strong> parameters (${out.parameter_names.join(", ")})`
         : "") +
+      (out.design_quality
+        ? ` · E(s²) efficiency <strong>${num(out.design_quality.efficiency)}</strong>` +
+          ` (1 = provably optimal; the bound is not always attainable), largest column overlap |s| = ${out.design_quality.max_abs_s}`
+        : "") +
       // The orthogonal array the runs came from (the inner and outer arrays
       // of a Taguchi design), and anything the design itself warned about.
       (out.array ? ` · array <strong>${escapeHtml(out.array)}</strong>` : "") +
@@ -972,6 +976,27 @@ function dataTable(el, columns, rows, { scroll = false, cellClass } = {}) {
   el.appendChild(div);
 }
 
+/** Set step 1's template, factors and options from a spec in the shape
+ *  `design_spec_from_workbook` returns. */
+function fillDesignForm(spec) {
+  $("template").value = spec.template;
+  selectTemplate(); // rebuilds the editors this template needs
+
+  if (spec.factors?.length) state.factorRows = spec.factors.map((row) => ({ ...row }));
+  if (typeof spec.expression === "string") $("expression").value = spec.expression;
+  if (spec.parameters?.length) state.paramRows = spec.parameters.map((p) => ({ ...p }));
+  renderFactors();
+  renderParams();
+
+  for (const [key, value] of Object.entries(spec.options ?? {})) {
+    const input = $(`opt-${key}`);
+    if (!input) continue;
+    if (input.type === "checkbox") input.checked = Boolean(value);
+    else input.value = value;
+  }
+  if (state.current?.model_editor) checkModel();
+}
+
 /**
  * Fill step 1 in from an uploaded campaign.
  *
@@ -1004,22 +1029,7 @@ function syncDesignFrom(file) {
     return;
   }
 
-  $("template").value = spec.template;
-  selectTemplate(); // rebuilds the editors this template needs
-
-  if (spec.factors?.length) state.factorRows = spec.factors.map((row) => ({ ...row }));
-  if (typeof spec.expression === "string") $("expression").value = spec.expression;
-  if (spec.parameters?.length) state.paramRows = spec.parameters.map((p) => ({ ...p }));
-  renderFactors();
-  renderParams();
-
-  for (const [key, value] of Object.entries(spec.options ?? {})) {
-    const input = $(`opt-${key}`);
-    if (!input) continue;
-    if (input.type === "checkbox") input.checked = Boolean(value);
-    else input.value = value;
-  }
-  if (state.current?.model_editor) checkModel();
+  fillDesignForm(spec);
 
   box.appendChild(
     note(`Filled in from ${file.name}`, [
@@ -1167,6 +1177,14 @@ async function runAnalyses(out, pending, diag) {
         "Fix those, save, and drop the file here again for the complete analysis.",
       ]),
     );
+  }
+
+  // More factors than runs: no model can be fitted and there is no ANOVA, so
+  // the Lasso screening is the whole analysis.
+  if (out.screen) {
+    await runScreen(out);
+    setStatus("");
+    return;
   }
 
   setStatus("Fitting the model…");
@@ -1419,6 +1437,87 @@ async function runAnalyses(out, pending, diag) {
   }
 
   setStatus("");
+}
+
+/** Lasso screening of a supersaturated campaign, and the confirmation design. */
+async function runScreen(out) {
+  const box = $("analyze-result");
+  setStatus("Selecting the active factors…");
+  await paint();
+  let res;
+  try {
+    res = call("run_screen", state.analyzePath, "{}");
+  } catch (err) {
+    box.appendChild(
+      note("The screening did not run", [
+        err.message,
+        "It needs a filled-in response for most runs; the message above says what was missing.",
+      ]),
+    );
+    return;
+  }
+  const { screen, confirm } = res;
+  box.appendChild(
+    block(
+      "Active factors (Lasso screening)",
+      `${screen.n_observations} observations · ${screen.n_factors} candidate factors · ` +
+        `chosen by ${{ aicc: "AICc", bic: "BIC", ebic: "EBIC" }[screen.selection] || screen.selection}` +
+        (screen.prune === null ? ", not pruned" : `, pruned at p > ${Number(screen.prune.toPrecision(2))}`),
+      (el) => {
+        if (screen.effects.length) {
+          const rows = screen.effects.map((e) => ({
+            factor: e.factor,
+            effect: e.effect,
+            se: e.se,
+            p: e.p,
+            lasso_effect: e.lasso_effect,
+          }));
+          dataTable(el, ["factor", "effect", "se", "p", "lasso_effect"], rows);
+        } else {
+          el.appendChild(
+            note("No factor stands out from the noise", [
+              "Either no factor matters over these ranges, or the effects are too small for " +
+                "this many runs to separate them from the scatter.",
+            ]),
+          );
+        }
+        if (screen.dropped.length) {
+          const p = document.createElement("p");
+          p.className = "hint";
+          p.textContent =
+            `Also chosen by the Lasso, then dropped as too weak: ${screen.dropped.join(", ")}.`;
+          el.appendChild(p);
+        }
+        const legend = document.createElement("p");
+        legend.className = "hint";
+        legend.textContent =
+          "A supersaturated design has more factors than runs, so it cannot estimate every " +
+          "effect. These are the few that best explain the response. The effect is the mean " +
+          "at the high level minus the mean at the low level, refitted without shrinkage; " +
+          "lasso_effect is the shrunken value. The p-values ignore that the factors were " +
+          "chosen from these same data, so read them as a ranking, not a test.";
+        el.appendChild(legend);
+      },
+    ),
+  );
+
+  if (!screen.active.length) return;
+  const confirmBox = note("Confirm before acting on it", [
+    "Screening narrows the list; a small experiment on just these factors tests it.",
+    confirm
+      ? `${screen.follow_up_note} The button below sets step 1 up for it; generate, run, ` +
+        "and drop that workbook here."
+      : screen.follow_up_note || `Build it in step 1 with ${screen.active.join(", ")}.`,
+    ...(screen.follow_up_command ? [`At the command line: ${screen.follow_up_command}`] : []),
+  ]);
+  if (confirm) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Set up the confirmation design in step 1";
+    btn.addEventListener("click", () => fillDesignForm(confirm));
+    confirmBox.appendChild(btn);
+  }
+  box.appendChild(confirmBox);
 }
 
 // ───────────────────────── Doehlert next design ─────────────────────────

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import traceback
 from pathlib import Path
 from typing import Any, Callable
@@ -59,6 +60,7 @@ TEMPLATE_GROUPS = [
             "factorial-2level",
             "fractional-factorial",
             "plackett-burman",
+            "supersaturated",
             "definitive-screening",
             "latin-square",
             "graeco-latin",
@@ -154,6 +156,13 @@ TEMPLATE_UI: dict[str, dict[str, Any]] = {
         "options": ["runs", "center_points", "replicates"],
         "min": 2,
         "max": 23,
+    },
+    # More factors than runs; analysed with run_screen (the Lasso), not ANOVA.
+    "supersaturated": {
+        "factors": "levels2",
+        "options": ["runs", "center_points", "replicates"],
+        "min": 6,
+        "max": 100,
     },
     "definitive-screening": {
         "factors": "bounds",
@@ -558,6 +567,9 @@ def inspect_workbook(path: str = str(UPLOAD_PATH)) -> str:
             # are fitted instead, and the coefficient t-tests are their
             # significance test.
             "combinatorial": (status.get("template") or "") in COMBINATORIAL_TEMPLATES,
+            # A supersaturated design has more factors than runs: neither the fit
+            # nor the ANOVA can run, and run_screen is its analysis.
+            "screen": status.get("template") == "supersaturated",
         }
     )
 
@@ -622,7 +634,9 @@ def design_spec_from_workbook(path: str = str(UPLOAD_PATH)) -> str:
         for s in specs:
             pair = list(levels.get(s.name) or ["", ""])
             pair += [""] * (2 - len(pair))
-            factors.append({"name": s.name, "low": str(pair[0]), "high": str(pair[1])})
+            factors.append(
+                {"name": s.name, "low": _level_text(pair[0]), "high": _level_text(pair[1])}
+            )
     else:
         factors = [{"name": s.name, "low": s.lb, "high": s.ub} for s in specs]
 
@@ -846,6 +860,70 @@ def run_anova(path: str = str(UPLOAD_PATH), interactions_json: str = "[]") -> st
     return _ok(
         {"anova": do_anova({"workbook": path, "interactions": pairs, "include_replicate": False})}
     )
+
+
+def _level_text(v: Any) -> str:
+    """A level as the factorial editor shows it: 60, not 60.0."""
+    return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+
+
+# The confirmation design run_screen proposes: a replicated two-level factorial
+# on the selected factors, as long as the page's factorial editor takes them.
+# Follow-up designs `screen` may propose that step 1 can set up.
+CONFIRM_TEMPLATES = ("factorial-2level", "fractional-factorial")
+
+
+@_guard
+def run_screen(path: str = str(UPLOAD_PATH), options_json: str = "{}") -> str:
+    """Select the active factors with the Lasso (see ``discopt doe screen``).
+
+    Besides the CLI's result, returns ``confirm``: a spec in the shape
+    :func:`design_spec_from_workbook` gives, so the page can set step 1 up for
+    the replicated confirmation experiment on the selected factors: the design ``screen`` proposes (a two-level
+    factorial for 2-4 factors, a 16-run fractional factorial for 5-8).
+    ``None`` when there is no such design (one factor, or more than 8).
+    """
+    from discopt.doe.cli import do_screen
+    from discopt.doe.workbook import Workbook
+
+    opts = json.loads(options_json or "{}")
+    out = do_screen(
+        {
+            "workbook": path,
+            "selection": opts.get("selection") or "aicc",
+            "prune": float(opts["prune"]) if opts.get("prune") not in (None, "") else "auto",
+            "no_prune": bool(opts.get("no_prune")),
+            "max_active": int(opts["max_active"]) if opts.get("max_active") else None,
+        }
+    )
+    wb = Workbook.open(Path(path))
+    levels = wb.template_args().get("levels") or {}
+    template = out.get("follow_up_template")
+    confirm = None
+    if template in CONFIRM_TEMPLATES:
+        options: dict[str, Any] = {
+            "replicates": 2,
+            "response": wb.response_name(),
+            "seed": wb.seed(),
+        }
+        if out.get("follow_up_generators"):
+            options["generators"] = ", ".join(out["follow_up_generators"])
+        confirm = {
+            "supported": True,
+            "template": template,
+            "factors": [
+                {"name": f, "low": _level_text(levels[f][0]), "high": _level_text(levels[f][1])}
+                for f in out["active"]
+            ],
+            "options": options,
+        }
+    out.pop("summary", None)
+    # The workbook lives at a Pyodide path the user never sees; name the
+    # output file plainly instead.
+    for key in ("follow_up_command", "next_command"):
+        if out.get(key):
+            out[key] = re.sub(r"(-o )\S+$", r"\1confirm.xlsx", out[key])
+    return _ok({"screen": out, "confirm": confirm})
 
 
 @_guard
