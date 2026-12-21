@@ -302,6 +302,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cube; the error alone says to pass `bounds=`.
 
 ### Tests
+- `tests/test_skill_coverage.py`: every name in `discopt.doe.__all__` must be mentioned in the packaged skill or an agent (result types are allowlisted), and the skill's `description` must fit the 1024-character spec; the skill and `doe-expert` now cover Doehlert designs, mixed-level and orthogonal-array helpers, diffrax ODE integration, `scale_by_chi2` and the `seed=` rule.
 - The diffrax A→B→C FIM test uses forward mode (`ODEExperiment.fim`): about 6 s
   instead of about 75 s. The time was `compute_fim`'s reverse-mode compile through
   `DirectAdjoint` (about 40 s), not the tight tolerance. Reverse mode stays covered
