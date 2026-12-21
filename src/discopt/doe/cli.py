@@ -2436,11 +2436,14 @@ def _require_estimable_basis(
 
     names = list(factors)
     p = len(parameter_names)
+    basis = template_args.get("basis")
+    # Only point to a linear basis when the basis is not already linear.
+    or_linear = "" if basis == "linear" else ", or --basis linear"
     if len(rows) < p:
         raise DoEError(
-            f"a {template_args.get('basis')} model in {len(names)} factors has {p} "
+            f"a {basis} model in {len(names)} factors has {p} "
             f"coefficients but the design has only {len(rows)} runs; use --n {p} or "
-            "more, or --basis linear"
+            f"more{or_linear}"
         )
     coded = [
         {n: 2.0 * (float(r[n]) - lo) / (hi - lo) - 1.0 for n, (lo, hi) in factors.items()}
@@ -2449,10 +2452,10 @@ def _require_estimable_basis(
     X = np.array([design_row(template, template_args, parameter_names, names, r) for r in coded])
     rank = int(np.linalg.matrix_rank(X))
     if rank < p:
+        hint = "add runs or levels" + (", or use --basis linear" if or_linear else "")
         raise DoEError(
             f"these {len(rows)} runs cannot estimate all {p} coefficients of the "
-            f"{template_args.get('basis')} model (rank {rank}); add runs or levels, or "
-            "use --basis linear"
+            f"{basis} model (rank {rank}); {hint}"
         )
 
 
@@ -6217,8 +6220,8 @@ def add_subparser(subparsers) -> None:
         help="Design of experiments with Excel-workbook campaigns",
         description=(
             "Optimal experimental design. Verbs: templates, new, status, "
-            "fit, anova, screen, extend, foldover, optimize, gui. Each accepts --json for "
-            "machine-readable output."
+            "fit, anova, screen, extend, foldover, optimize, shift, add-factor, gui. "
+            "Each accepts --json for machine-readable output."
         ),
     )
     doe_sub = p.add_subparsers(dest="doe_cmd", metavar="<verb>", required=True)

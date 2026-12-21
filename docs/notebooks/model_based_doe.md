@@ -173,7 +173,7 @@ Key entry points:
 |---------|------------|-------------|
 | Sensitivity Jacobian | Finite differences (relative step $10^{-3}\theta$) | Exact JAX autodiff |
 | Design search | One simultaneous NLP solved by Ipopt, single start | Multistart scan + L-BFGS-B / SLSQP |
-| Dynamic models | `pyomo.dae` discretization + finite differences | RK4 / trapezoid integration, autodiff |
+| Dynamic models | `pyomo.dae` discretization + finite differences | RK4 / trapezoid, or adaptive (stiff) solvers via diffrax; autodiff |
 | Multi-experiment (batch) designs | Not supported | Greedy, joint and penalized |
 | GPU acceleration | No | Yes (JAX backend) |
 | Parameter estimation | Separate package (parmest) | Integrated (`discopt.estimate`) |

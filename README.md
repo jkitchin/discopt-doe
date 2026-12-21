@@ -72,6 +72,7 @@ everything:
 pip install discopt-doe            # core
 pip install "discopt-doe[gui]"     # + Streamlit workbook GUI
 pip install "discopt-doe[ml]"      # + scikit-learn surrogates
+pip install "discopt-doe[diffrax]" # + adaptive / stiff ODE solvers (prototype)
 ```
 
 Or with uv:
@@ -88,7 +89,7 @@ From source, to work on the package itself:
 ```bash
 git clone https://github.com/jkitchin/discopt-doe
 cd discopt-doe
-uv sync --all-extras        # core + gui + ml + dev
+uv sync --all-extras        # core + gui + ml + diffrax + dev
 ```
 
 ## Quick start

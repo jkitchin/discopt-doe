@@ -1248,6 +1248,25 @@ def test_maxpro_template_builds_a_classical_workbook(tmp_path):
         assert 300.0 <= d["T"] <= 400.0 and 1.0 <= d["P"] <= 5.0
 
 
+def test_maxpro_too_few_runs_hint_depends_on_basis(tmp_path):
+    # Suggest --basis linear only when the basis is not already linear.
+    inputs = [("T", 300.0, 400.0), ("P", 1.0, 5.0)]
+    with pytest.raises(DoEError, match="only 2 runs") as linear:
+        do_new(
+            _screen_params(
+                tmp_path, "maxpro", n=2, inputs=inputs, criterion="classical", basis="linear"
+            )
+        )
+    assert "--n 3 or more" in str(linear.value)
+    assert "--basis linear" not in str(linear.value)
+    with pytest.raises(DoEError, match="--basis linear"):
+        do_new(
+            _screen_params(
+                tmp_path, "maxpro", n=4, inputs=inputs, criterion="classical", basis="quadratic"
+            )
+        )
+
+
 def test_maxpro_template_latin_flag_is_recorded(tmp_path):
     out = do_new(
         _screen_params(

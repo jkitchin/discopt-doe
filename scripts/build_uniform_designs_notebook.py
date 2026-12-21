@@ -179,7 +179,7 @@ allows, not from the table.
 
 The search is not guaranteed to find the global optimum, but on a problem small
 enough to enumerate (8 runs, 4 levels, 2 factors: 2520 designs) it finds it
-from every seed; the test suite checks this."""
+from each seed the test suite tries."""
 )
 
 md(
@@ -268,7 +268,7 @@ print("uniform designs (5 seeds):", np.round(ud_err, 4))
 print(f"random designs: median {np.median(rand_err):.4f}, "
       f"90th percentile {np.percentile(rand_err, 90):.4f}")
 for s, e in enumerate(ud_err):
-    print(f"  seed {s}: worse than {np.mean(rand_err > e):.0%} of random designs")
+    print(f"  seed {s}: better than {np.mean(rand_err > e):.0%} of random designs")
 
 fig, ax = plt.subplots(figsize=(6, 3.5))
 ax.hist(rand_err, bins=40, color="0.7", label="random balanced designs")

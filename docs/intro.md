@@ -19,7 +19,10 @@ different question:
 
 2. **"Does this factor matter?"** — 2-level full and fractional factorial
    screening designs {cite:p}`BoxHunter2005,Montgomery2017`, signed
-   main-effect estimates, and ANOVA F-tables {cite:p}`Fisher1935`. Factors
+   main-effect estimates, and ANOVA F-tables {cite:p}`Fisher1935`. When there
+   are more factors than runs to spare, supersaturated designs
+   {cite:p}`BoothCox1962,Lin1993` are analysed by Lasso screening
+   {cite:p}`Tibshirani1996` (see {doc}`notebooks/supersaturated-designs`). Factors
    with more than two levels get generalized subset designs
    {cite:p}`Surowiec2017` and orthogonal arrays {cite:p}`Hedayat1999`, and
    Taguchi crossed arrays with signal-to-noise analysis
@@ -28,6 +31,14 @@ different question:
    {cite:p}`Scheffe1958,Cornell2002` and Latin / Graeco-Latin squares
    {cite:p}`Cochran1957` round out the classical toolbox.
 
+   For mapping a response, there are response-surface designs (central
+   composite, Box-Behnken {cite:p}`Box1951,BoxBehnken1960`, and Doehlert
+   designs {cite:p}`Doehlert1970`, which can be moved toward the optimum or
+   given a new factor while reusing the runs already made) and space-filling
+   designs: Latin hypercubes {cite:p}`McKay1979`, maximum projection (MaxPro)
+   designs {cite:p}`joseph2015` and uniform designs {cite:p}`fang2000`. See
+   {doc}`choosing-a-design`.
+
 3. **"How precisely can I estimate the model parameters?"** — exact
    D/A/E-optimal design {cite:p}`Atkinson2007,Franceschini2008` using the
    Fisher Information Matrix computed with JAX autodiff, plus
@@ -35,7 +46,12 @@ different question:
    estimability {cite:p}`yao2003-estimability,brun2001-collinearity`
    diagnostics, model discrimination
    {cite:p}`hunter1965,buzzi-ferraris-1984`, and sequential model-based DoE
-   {cite:p}`galvanin2009-online,franceschini-macchietto-2008`.
+   {cite:p}`galvanin2009-online,Franceschini2008`. After each fit,
+   `identification_report` gives the standard post-fit checks: per-parameter
+   t-tests and confidence intervals, and a chi-square adequacy test
+   {cite:p}`Franceschini2008,BatesWatts1988`. Dynamic models are integrated
+   with fixed-step RK4 or trapezoid schemes, or, for stiff systems, with
+   adaptive solvers through the optional diffrax extra.
 
 Parameter estimation itself (`discopt.estimate`) lives in the base discopt
 package; both share the same `Experiment` interface.
@@ -49,6 +65,7 @@ Both `discopt-doe` and its `discopt>=0.17` dependency are published on
 pip install discopt-doe            # core: FIM design, screening, workbooks
 pip install "discopt-doe[gui]"     # + Streamlit workbook GUI
 pip install "discopt-doe[ml]"      # + scikit-learn surrogates for active learning
+pip install "discopt-doe[diffrax]" # + adaptive / stiff ODE solvers (prototype)
 ```
 
 Or with uv:
@@ -70,11 +87,12 @@ To work on the package itself, install from source:
 ```bash
 git clone https://github.com/jkitchin/discopt-doe
 cd discopt-doe
-uv sync --all-extras        # core + gui + ml + dev
+uv sync --all-extras        # core + gui + ml + diffrax + dev
 ```
 
 The `discopt doe ...` command-line workflow (workbook campaigns:
-`templates`, `new`, `status`, `fit`, `extend`, `optimize`, `anova`, `gui`)
+`templates`, `new`, `status`, `fit`, `anova`, `screen`, `extend`, `foldover`,
+`optimize`, `shift`, `add-factor`, `gui`)
 registers itself with the base discopt CLI automatically when this package
 is installed.
 

@@ -387,6 +387,12 @@ def test_taguchi_design_errors():
         taguchi_design({"replicate": [1, 2]})
     with pytest.raises(ValueError, match="replicates"):
         taguchi_design({"A": [1, 2]}, replicates=0)
+    # One response per control setting could never be analysed (the CLI refuses
+    # it too); the same design with replicates or noise factors is fine.
+    for noise in (None, {}):
+        with pytest.raises(ValueError, match="noise factors or replicates >= 2"):
+            taguchi_design({"A": [1, 2], "B": [1, 2]}, noise)
+    assert len(taguchi_design({"A": [1, 2], "B": [1, 2]}, replicates=2)) == 8
 
 
 def _robust_rows(design, seed=0):

@@ -6,13 +6,17 @@ After a fit, the standard post-fit steps of model-based design of experiments
 experiment is needed:
 
 1. **Is each parameter significantly determined?** A t-test of ``θ_i / se_i``
-   against the two-sided reference ``t_ref = t(1 - α/2, N - p)``, the ``1 - α``
+   against the two-sided reference ``t_ref = t(1 - α/2, N - r)``, the ``1 - α``
    confidence interval ``θ_i ± t_ref se_i``, and its relative half-width.
 2. **Does the model fit as well as the measurement errors allow?** A chi-square
    adequacy (lack-of-fit) test: with correct errors the weighted residual sum
-   of squares ``χ² = Σ ((y - ŷ)/σ)²`` follows ``χ²(N - p)``, so a value above the
+   of squares ``χ² = Σ ((y - ŷ)/σ)²`` follows ``χ²(N - r)``, so a value above the
    ``1 - α`` quantile means the model, or the declared errors, are wrong. The
-   reduced chi-square ``χ²/(N - p)`` should be near 1.
+   reduced chi-square ``χ²/(N - r)`` should be near 1.
+
+Here ``N`` is the number of observations and ``r`` the number of parameter
+directions the data determine: the rank of the free parameters' Fisher
+information, or the number of free parameters when the fit carries no FIM.
 3. **Can the parameters be told apart?** The Fisher information of the free
    parameters is checked for rank, in Jacobi-scaled form (unit diagonal), so
    the verdict depends neither on parameter units nor on the estimates' values:
@@ -32,14 +36,17 @@ Conventions
 * **Known errors, Student-t quantile.** By default the uncertainty is on the
   *declared* measurement-error scale (``covariance = FIM⁻¹``), as the rest of
   discopt-doe uses it, and the intervals and t-tests use the Student-t
-  quantile with ``N - p`` degrees of freedom. That is the usual MBDoE
-  convention and matches :attr:`EstimationResult.confidence_intervals`, but
-  with ``σ`` known ``θ/se`` is standard normal, so the t-quantile is
-  *conservative*: intervals cover more than ``1 - α`` (markedly so at small
-  ``N - p``) and the t-tests reject less often than ``α``. The chi-square test
-  is exact in either case.
+  quantile with ``N - r`` degrees of freedom. That is the usual MBDoE
+  convention. For a full-rank fit with no fixed parameters and none on a
+  bound, ``r`` equals the number of parameters and the intervals match
+  :attr:`EstimationResult.confidence_intervals`; otherwise they differ,
+  because that attribute counts every declared parameter. With ``σ`` known,
+  ``θ/se`` is standard normal, so the t-quantile is *conservative*: intervals
+  cover more than ``1 - α`` (markedly so at small ``N - r``) and the t-tests
+  reject less often than ``α``. The chi-square test is exact for a model
+  linear in its parameters with Gaussian errors, and asymptotic otherwise.
 * **``scale_by_chi2=True``** multiplies the covariance by the reduced
-  chi-square ``s² = χ²/(N - p)``: the residual estimate of a common error
+  chi-square ``s² = χ²/(N - r)``: the residual estimate of a common error
   scale (Bard 1974, *Nonlinear Parameter Estimation*; Bates & Watts 1988,
   *Nonlinear Regression Analysis and Its Applications*). The Student-t
   quantile is then the exact one. It is applied as is, *not* as

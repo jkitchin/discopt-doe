@@ -246,8 +246,10 @@ edge midpoint, so no single run combines the extreme level of *every* factor
 or simply outside what the equipment will do. It needs 3–5 factors (a central
 composite handles 2–6).
 
-**`doehlert`** spreads its runs evenly over a sphere: every run is the same
-distance from its nearest neighbours {cite:p}`Doehlert1970`. With two factors it
+**`doehlert`** spreads its runs evenly over a sphere: in coded units, every run
+is the same distance from its nearest neighbours {cite:p}`Doehlert1970`. (Each
+factor is then scaled to its own range, so in natural units the sphere becomes
+an ellipsoid.) With two factors it
 is a hexagon around the centre. It needs `k² + k` runs plus centre points, which
 for 2–4 factors is as few as a central composite or Box-Behnken design, or
 fewer. Two properties set it apart:
@@ -264,9 +266,11 @@ inside the ranges you typed.
 
 **Moving the design.** When the best run is on the edge of the region, the
 optimum is probably outside it {cite:p}`Ferreira2004`. Move the centre onto that run and the new
-design shares `2k` runs with the old one: the old centre, the new centre, and
-the runs next to both. With two factors only 3 runs are new; with three
-factors, 7. The step sizes stay the same, so the new region is the old one
+design shares `2k` design points with the old one: the old centre, the new
+centre, and the runs next to both. With a single centre point, only 3 runs are
+new with two factors and 7 with three. At the default of 3 centre points the
+new centre's two extra replicates are new runs as well (5 and 9 in all), while
+the old centre's replicates are carried over. The step sizes stay the same, so the new region is the old one
 translated, and some new runs fall outside the bounds you first typed. Give a
 hard limit for any factor that cannot go further. If the best run is the
 centre, the optimum is inside the region: fit the quadratic and locate it with
@@ -430,7 +434,7 @@ A nonlinear model's information depends on the parameter values, so the design
 is only optimal *around* the numbers you supply. This is not a flaw to work
 around, it is the loop: design around a guess, run it, fit, then re-centre the
 next batch on the fitted values with `discopt doe extend`
-{cite:p}`franceschini-macchietto-2008,galvanin2009-online`. Several turns of
+{cite:p}`Franceschini2008,galvanin2009-online`. Several turns of
 that loop are worked through in {doc}`notebooks/model-based-active-learning`.
 ```
 

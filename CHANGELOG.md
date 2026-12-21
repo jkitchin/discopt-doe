@@ -101,7 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update. `design_discrepancy` scores any design. CLI:
   `discopt doe new uniform --n-levels Q --discrepancy {centered,wrap-around,mixture}`.
 - Both are classical templates: the workbook records a regression basis, so
-  `fit` and `extend` work on them, and they are in the browser app and the GUI.
+  `fit` and `extend` work on them. The browser app creates them; the GUI opens
+  and extends them but does not create them.
   `discopt doe new` refuses a `latin-hypercube`, `maxpro` or `uniform` design
   whose runs cannot estimate the chosen basis (too few runs, or a quadratic
   basis on a 2-level uniform design), instead of leaving `fit` to report no
@@ -118,8 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   points.
 - **Moving a Doehlert design and adding a factor to it.**
   `shift_doehlert(design, new_center)` moves the design to a new centre,
-  usually its best run. A one-step move reuses `2k` runs, which leaves 3 new
-  runs for two factors and 7 for three; step sizes are kept.
+  usually its best run. A one-step move shares `2k` design points with the old
+  design. With `center_points=1` that leaves 3 new runs for two factors and 7
+  for three; at the default `center_points=3` the new centre's two extra
+  replicates are new runs too (5 and 9). Step sizes are kept.
   `add_doehlert_factor(design, name, bounds)` brings in a factor that was held
   at the midpoint of `bounds`. It reuses every old run and adds `2(k + 1)` new
   ones. Both return a `DoehlertUpdate` with `new_runs`, `reused_runs` and the
@@ -159,7 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responses *and* NaN sensitivities, never a silently zero FIM.
   `check_accuracy` compares against tolerances 100x tighter. On Robertson
   kinetics, where RK4 and the trapezoid rule give NaN even at 400 steps, the
-  sensitivities match a Radau plus central-difference reference to about 1e-9.
+  sensitivities match a Radau plus central-difference reference to about 2e-8
+  (the test allows 1e-7).
 - **Generalized subset designs** (Surowiec et al. 2017). The new
   `generalized_subset_design(levels, reduction, subset=...)` fractions any
   mixed-level factorial by an integer `reduction`. Every level of every factor
@@ -171,9 +175,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pyDOE3.gsd` run for run.
 - **Orthogonal arrays.** The new `orthogonal_array(name)` and
   `orthogonal_array_catalog()` cover L4, L8, L9, L12, L16, L16b (4^5), L18
-  (2^1 3^7), L25, L27, L32, L49, L64, L64b (4^21) and L81. Columns use Taguchi's
-  standard numbering, and each array records the defining contrast of every
-  column. `orthogonal_array_design(levels, array=..., columns=...)` assigns named
+  (2^1 3^7), L25, L27, L32, L49, L64, L64b (4^21) and L81. The two-level arrays
+  and L9/L27 use Taguchi's standard column numbering; L12 is the cyclic
+  Plackett-Burman array, equivalent to but not row-for-row Taguchi's printed L12.
+  Each array records the defining contrast of every column. `orthogonal_array_design(levels, array=..., columns=...)` assigns named
   factors to columns. By default it fills the basic columns first and then the
   highest-order interaction columns. `is_orthogonal_array` checks the strength of
   any array.
@@ -273,9 +278,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`seed=` accepts numpy integers and generators in every design generator.**
   `seed=np.int64(3)` (what `rng.integers` returns) and
   `seed=np.random.default_rng(0)` used to fail deep inside `random.Random` with
-  a `TypeError` naming neither the argument nor the function. All 24 public
-  generators (classical, space-filling, factorial, screening, Latin-square,
-  orthogonal-array, Taguchi, blocked and split-plot) now normalize `seed` on
+  a `TypeError` naming neither the argument nor the function. All 26 public
+  generators (classical, space-filling, factorial, screening, supersaturated,
+  Latin-square, orthogonal-array, Taguchi, blocked and split-plot) now normalize `seed` on
   entry: a numpy integer gives the same design as the equal Python `int`, and
   a `Generator` gives a design reproducible from its state. Any other type
   (`bool`, `float`, `str`) raises a `TypeError` that says what `seed` accepts,
@@ -300,6 +305,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `maxpro_criterion` and `design_discrepancy` no longer warn that the scores
   "assume unit-cube coordinates" just before refusing a matrix outside the unit
   cube; the error alone says to pass `bounds=`.
+- `discopt doe new latin-hypercube|maxpro|uniform` with too few runs for the
+  basis no longer suggests `--basis linear` when the basis already is linear.
+  `discopt doe --help` now lists the `shift` and `add-factor` verbs.
+- `ode_experiment(..., method="diffrax")` refuses an infinite or NaN `rtol` or
+  `atol` (an infinite one used to fail later inside lineax with an opaque error)
+  and a `max_steps` that is not an integer (`1.5` was silently truncated and
+  `True` taken as 1), with a `ValueError` naming the argument.
+- `taguchi_design(control)` with no noise factors and `replicates=1` raises a
+  `ValueError`, as the CLI already did: with one response per control setting
+  `taguchi_analysis` could never analyse it.
+- Documentation: the *Uniform Designs* notebook labelled each seed's share of
+  worse random designs as "worse than"; it now says "better than". The
+  `identification` module docstring gives the residual dof as `N - r` (the
+  FIM rank), as the code computes it, and says when its intervals match
+  `EstimationResult.confidence_intervals`. The *Identifiability and
+  Estimability* notebook no longer says two of α, k1, k2 are identifiable
+  (only their product is). The install instructions list the `[diffrax]`
+  extra, the introduction covers the space-filling, Doehlert, supersaturated
+  and identification features and every CLI verb, and the browser-app page
+  says that its Doehlert move goes only to the best run with no hard limits.
+  A duplicate bibliography entry for Franceschini & Macchietto (2008) was
+  merged.
 
 ### Tests
 - The diffrax A→B→C FIM test uses forward mode (`ODEExperiment.fim`): about 6 s

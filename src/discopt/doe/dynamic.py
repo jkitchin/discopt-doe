@@ -837,10 +837,17 @@ def ode_experiment(
         _diffrax()  # fail here, with install advice, not at the first evaluation
         if solver not in _DIFFRAX_SOLVERS:
             raise ValueError(f"solver must be one of {_DIFFRAX_SOLVERS}, got {solver!r}")
-        if not (rtol > 0 and atol > 0):
-            raise ValueError("rtol and atol must be positive")
-        if int(max_steps) < 1:
-            raise ValueError("max_steps must be >= 1")
+        for name, tol in (("rtol", rtol), ("atol", atol)):
+            try:
+                value = float(tol)
+            except (TypeError, ValueError):
+                value = float("nan")
+            if isinstance(tol, bool) or not (np.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be a finite positive number, got {tol!r}")
+        if isinstance(max_steps, bool) or not isinstance(max_steps, (int, np.integer)):
+            raise ValueError(f"max_steps must be an integer >= 1, got {max_steps!r}")
+        if max_steps < 1:
+            raise ValueError(f"max_steps must be an integer >= 1, got {max_steps!r}")
     design = {k: (float(v[0]), float(v[1])) for k, v in (design_inputs or {}).items()}
     for k, (lo, hi) in design.items():
         if not hi > lo:
