@@ -750,7 +750,9 @@ class DoehlertUpdate:
         Factor-only dicts for the runs still to do, in run order, ready for
         ``Workbook.append_runs``.
     reused_runs : list of dict
-        Factor-only dicts for the runs the previous design already did.
+        Factor-only dicts for the runs the previous design already did. Like
+        every row of ``design``, they hold lattice coordinates, not the values
+        the runs were made at (see :func:`shift_doehlert`).
     offset : dict
         How far the centre moved, per factor, in natural units. All zeros for
         :func:`add_doehlert_factor`.
@@ -952,6 +954,12 @@ def shift_doehlert(
     still count as done. Every previous run that is a point of the new design
     is carried, replicates included; the rest are listed in ``left_out``.
 
+    A reused row holds the lattice point, not the settings the run was made
+    at, which may differ by up to that quarter step: a run done at T = 305 on
+    a 25 K step is listed at T = 300. Its ``source`` names the previous row.
+    To fit a model, use the measured settings from that row (the workbook
+    commands copy them), not the lattice coordinates.
+
     Parameters
     ----------
     design : ClassicalDesign
@@ -1064,7 +1072,8 @@ def add_doehlert_factor(
     of ``bounds``. The new factor becomes the last one and gets 3 levels; the
     factor that was last goes from 3 levels to 7. The old factors keep their
     step sizes. Previous runs are matched as in :func:`shift_doehlert`, so
-    every replicate is carried.
+    every replicate is carried, and reused rows hold lattice coordinates: fit
+    a model with the measured settings from each row's ``source``.
 
     Parameters
     ----------
