@@ -1,8 +1,10 @@
 """Install the bundled Claude skill and expert agents.
 
 Console script ``discopt-doe-install-skill``: copies the packaged skill into a
-Claude skills directory as ``SKILL.md`` (auto-discovered by Claude Code) and the
-bundled expert agents into the matching ``agents`` directory.
+Claude skills directory as ``SKILL.md`` (auto-discovered by Claude Code), its
+reference files into ``references/`` beside it (the skill body points to them
+by that relative path), and the bundled expert agents into the matching
+``agents`` directory.
 
 The packaged skill is ``skill/discopt-doe.md`` rather than ``skill/SKILL.md`` so
 that the repository holds exactly one ``SKILL.md`` (``skills/discopt-doe/``, a
@@ -23,7 +25,7 @@ def _skill_root():
 
 
 def install_skill(claude_dir: Path, force: bool = False) -> list[Path]:
-    """Install SKILL.md and agents/*.md under ``claude_dir`` (a .claude dir)."""
+    """Install SKILL.md, references/*.md and agents/*.md under ``claude_dir``."""
     installed: list[Path] = []
 
     dest = Path(claude_dir) / "skills" / SKILL_NAME / "SKILL.md"
@@ -36,6 +38,20 @@ def install_skill(claude_dir: Path, force: bool = False) -> list[Path]:
         )
         print(f"installed skill -> {dest}")
         installed.append(dest)
+
+    # Supporting files the skill body names as ``references/<file>.md``.
+    refs_dir = dest.parent / "references"
+    for ref in _skill_root().joinpath("references").iterdir():
+        if not ref.name.endswith(".md"):
+            continue
+        rdest = refs_dir / ref.name
+        if rdest.exists() and not force:
+            print(f"skill reference already installed: {rdest} (use --force to overwrite)")
+            continue
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        rdest.write_text(ref.read_text(encoding="utf-8"), encoding="utf-8")
+        print(f"installed skill reference -> {rdest}")
+        installed.append(rdest)
 
     agents_dir = Path(claude_dir) / "agents"
     agents_dir.mkdir(parents=True, exist_ok=True)

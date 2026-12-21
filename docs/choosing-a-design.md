@@ -353,11 +353,13 @@ By default the design is polished continuously and runs may leave the Latin
 strata; **Keep it a Latin hypercube** (`--latin`) keeps one run per stratum.
 The polish costs $O(n^2 k)$ per iteration, so above 200 runs it is skipped
 unless you ask for it (`polish_iter=`, `--polish-iter`).
+Every factor must be continuous: the MaxPro extension to nominal (categorical)
+factors {cite:p}`joseph2020` is not implemented.
 Choose it over `latin-hypercube` when you expect effect sparsity, for example
 before a Gaussian-process surrogate with a length scale per factor. See
 {doc}`notebooks/maxpro-designs`.
 
-**`uniform`.** A uniform design {cite:p}`fang2000` puts each factor on
+**`uniform`.** A uniform design {cite:p}`fang1980,wang1981,fang2000` puts each factor on
 **Levels per factor** equally spaced values, each used equally often, and
 chooses how to combine them so that the runs cover the box as evenly as
 possible, measured by a **discrepancy**: `centered` or `wrap-around`
@@ -514,7 +516,7 @@ templates, because there the factor box is mostly blends that cannot be made.
 - **Response surface**: set by the template ($2^k + 2k +$ centres for a central
   composite).
 - **Latin hypercube, MaxPro, uniform**: your call. A common starting point for
-  surrogate work is 10 runs per factor. A uniform design's run count must be a
+  surrogate work is 10 runs per factor {cite:p}`loeppky2009`. A uniform design's run count must be a
   multiple of its level count.
 - **Optimal designs**: at least the coefficient count from the tables above, and
   more if you want to test lack of fit rather than only estimate coefficients.

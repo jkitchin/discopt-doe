@@ -1,7 +1,8 @@
 """The packaged skill and agents must point to every public function.
 
 A new public name in ``discopt.doe.__all__`` has to be mentioned in the skill
-(``skill/discopt-doe.md``) or one of the agents (``skill/agents/*.md``), or be
+(``skill/discopt-doe.md``), its reference files (``skill/references/*.md``) or
+one of the agents (``skill/agents/*.md``), or be
 added to ``ALLOWLIST`` below with a reason. Without this, the skill drifts
 behind the API and Claude never learns that a new function exists.
 """
@@ -18,6 +19,7 @@ import discopt.doe as doe
 SKILL_DIR = Path(doe.__file__).parent / "skill"
 SKILL = SKILL_DIR / "discopt-doe.md"
 AGENTS = sorted((SKILL_DIR / "agents").glob("*.md"))
+REFERENCES = sorted((SKILL_DIR / "references").glob("*.md"))
 
 # Names that need not be mentioned. Only types belong here: each is the result
 # or input type of a function the skill or an agent does describe, and is
@@ -72,7 +74,7 @@ ALLOWLIST = {
 
 
 def _skill_text() -> str:
-    return "\n".join(p.read_text(encoding="utf-8") for p in [SKILL, *AGENTS])
+    return "\n".join(p.read_text(encoding="utf-8") for p in [SKILL, *REFERENCES, *AGENTS])
 
 
 def _mentioned(name: str, text: str) -> bool:
@@ -90,12 +92,18 @@ def test_skill_files_exist():
     }
 
 
+def test_skill_names_only_existing_reference_files():
+    named = set(re.findall(r"references/([\w.-]+\.md)", SKILL.read_text(encoding="utf-8")))
+    assert named, "the skill body should point to its reference files"
+    assert named == {p.name for p in REFERENCES}
+
+
 def test_every_public_name_is_in_the_skill_or_an_agent():
     text = _skill_text()
     missing = [n for n in doe.__all__ if n not in ALLOWLIST and not _mentioned(n, text)]
     assert not missing, (
-        "public names not mentioned in src/discopt/doe/skill/discopt-doe.md or "
-        f"skill/agents/*.md (mention them, or allowlist a result type): {missing}"
+        "public names not mentioned in src/discopt/doe/skill/discopt-doe.md, "
+        f"skill/references/*.md or skill/agents/*.md (mention them, or allowlist a result type): {missing}"
     )
 
 

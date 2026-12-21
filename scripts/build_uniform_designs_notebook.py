@@ -26,7 +26,7 @@ def code(text: str) -> None:
 md(
     r"""# Uniform Designs
 
-A **uniform design** {cite:p}`fang2000,fang2018` spreads $n$ runs over the
+A **uniform design** {cite:p}`fang1980,wang1981,fang2000,fang2018` spreads $n$ runs over the
 factor box as evenly as possible, measured by a *discrepancy*: how far the
 fraction of runs in each sub-box is from that sub-box's share of the volume.
 Two things set it apart from a Latin hypercube:
