@@ -152,7 +152,7 @@ def test_agrees_with_rk4_on_a_piecewise_temperature_profile() -> None:
     np.testing.assert_allclose(dfx.fim(theta), ref.fim(theta), rtol=1e-6)
 
 
-def _robertson(**kw):
+def _robertson(sample_times=(0.4, 4.0, 40.0, 400.0), **kw):
     def rhs(t, x, p, u):
         a, b, c = x["A"], x["B"], x["C"]
         return {
@@ -166,7 +166,7 @@ def _robertson(**kw):
         states={"A": 1.0, "B": 0.0, "C": 0.0},
         parameters={"k1": 0.04, "k2": 3e7, "k3": 1e4},
         measured=["A", "C"],
-        sample_times=[0.4, 4.0, 40.0, 400.0],
+        sample_times=list(sample_times),
         measurement_error=SIGMA,
         **kw,
     )
@@ -338,3 +338,57 @@ def test_bad_tolerances_and_step_limits_name_the_argument(kwargs, match) -> None
 
 def test_numpy_integer_max_steps_is_accepted() -> None:
     _decay(max_steps=np.int64(100))
+
+
+def test_refine_uses_a_finite_difference_step_above_the_solver_noise(monkeypatch) -> None:
+    """Issue 93: scipy's default 1.5e-8 step measures diffrax's error, not the slope."""
+    import discopt.doe.design as design_mod
+
+    exp = _decay()
+    assert design_mod._adaptive_solver_fd_step(exp) == pytest.approx(np.sqrt(exp.rtol))
+    assert design_mod._adaptive_solver_fd_step(_decay(method="rk4")) is None
+    from discopt.doe.fim import ParameterScaledExperiment
+
+    wrapped = ParameterScaledExperiment(exp, np.array([0.5]))
+    assert design_mod._adaptive_solver_fd_step(wrapped) == pytest.approx(np.sqrt(exp.rtol))
+
+    seen = []
+    real_minimize = design_mod.minimize
+
+    def spy(fun, x0, **kw):
+        seen.append((np.asarray(x0, dtype=float).copy(), kw.get("bounds"), kw))
+        return real_minimize(fun, x0, **kw)
+
+    monkeypatch.setattr(design_mod, "minimize", spy)
+    design = optimal_experiment(
+        exp, {"k": 0.5}, {"t1": (0.05, 10.0)}, n_starts=1, initial_designs=[{"t1": 5.0}]
+    )
+    assert design.design["t1"] == pytest.approx(2.0, rel=1e-4)
+    x0, bounds, kw = seen[0]
+    # bounds-normalized coordinates, central differences at sqrt(rtol) of the range
+    assert bounds == [(0.0, 1.0)]
+    assert x0[0] == pytest.approx((5.0 - 0.05) / (10.0 - 0.05))
+    assert kw["jac"] == "3-point"
+    assert kw["options"] == {"finite_diff_rel_step": pytest.approx(1e-4)}
+
+
+_ROB = {"k1": 0.04, "k2": 3e7, "k3": 1e4}
+
+
+@pytest.mark.slow
+def test_optimal_sampling_time_on_robertson_moves_off_its_start() -> None:
+    """Issue 93: the refinement returned its start (t4 = 400) on stiff Robertson kinetics.
+
+    log det rises from t4 = 400 s to a maximum near 925 s; the slope there is
+    ~5e-4 per second, far below the solver noise seen by a 1.5e-8 s step.
+    """
+    m = _robertson(
+        sample_times=(0.4, 4.0, 40.0, "t4"),
+        design_inputs={"t4": (1.0, 4000.0)},
+        method="diffrax",
+    )
+    d = optimal_experiment(
+        m, _ROB, {"t4": (1.0, 4000.0)}, n_starts=1, seed=0, initial_designs=[{"t4": 400.0}]
+    )
+    assert 880.0 < d.design["t4"] < 970.0
+    assert d.criterion_value > -47.881

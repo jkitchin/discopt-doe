@@ -1173,6 +1173,28 @@ def _top_candidates(
     return [d for _, d in scored[:k]]
 
 
+def _adaptive_solver_fd_step(experiment: Experiment) -> float | None:
+    """Finite-difference step, in bounds-normalized units, for an adaptive solver.
+
+    ``None`` for every model whose criterion is smooth to round-off. For an
+    ODE experiment integrated with ``method="diffrax"`` the criterion carries
+    error of order the solver's ``rtol``; a step of ``sqrt(rtol)`` of the
+    design range balances that noise against the truncation error.
+    """
+    # Look through wrappers such as ParameterScaledExperiment (scale_parameters=True).
+    seen = 0
+    while getattr(experiment, "method", None) != "diffrax":
+        inner = getattr(experiment, "experiment", None)
+        if inner is None or seen > 8:
+            return None
+        experiment, seen = inner, seen + 1
+    try:
+        rtol = float(getattr(experiment, "rtol", 1e-8))
+    except (TypeError, ValueError):
+        rtol = 1e-8
+    return float(np.clip(np.sqrt(max(rtol, 1e-16)), 1e-6, 1e-2))
+
+
 def _refine_single_design(
     experiment: Experiment,
     param_values: dict[str, float],
@@ -1234,34 +1256,91 @@ def _refine_single_design(
             return _log_objective(crit, maximize)
         return -crit if maximize else crit
 
+    # An adaptive ODE solver (method="diffrax") makes the criterion smooth only
+    # down to its error tolerance: scipy's default finite-difference step
+    # (1.5e-8, absolute) then measures solver noise, not the slope -- on a
+    # sampling time in [1, 4000] s the difference quotient was 2.06 against a
+    # true 5.5e-4, and the refinement stopped at its start. Refine such models
+    # in bounds-normalized coordinates with central differences at a step above
+    # the noise.
+    fd_eps = _adaptive_solver_fd_step(experiment)
+    if fd_eps is not None:
+        lo = np.array([b[0] for b in bounds], dtype=float)
+        span = np.array([b[1] - b[0] for b in bounds], dtype=float)
+        span[span == 0] = 1.0
+
+        def to_x(z: np.ndarray) -> np.ndarray:
+            return np.clip(lo + np.asarray(z, dtype=float) * span, lo, lo + span)
+
+        def from_x(x: np.ndarray) -> np.ndarray:
+            return (np.asarray(x, dtype=float) - lo) / span
+
+        search_bounds = [(0.0, 1.0)] * len(bounds)
+        # Central differences: the large step costs no accuracy (O(h^2)).
+        fd_kwargs: dict[str, Any] = {
+            "jac": "3-point",
+            "options": {"finite_diff_rel_step": fd_eps},
+        }
+    else:
+
+        def to_x(z: np.ndarray) -> np.ndarray:
+            return np.asarray(z, dtype=float)
+
+        from_x = to_x
+        search_bounds = bounds
+        fd_kwargs = {}
+
+    def search_objective(z: np.ndarray) -> float:
+        return objective(to_x(z))
+
+    z0 = from_x(x0)
     has_constraints = bool(equality_constraints) or bool(inequality_constraints)
     if has_constraints:
         scipy_cons = [
-            {"type": "eq", "fun": (lambda x, g=g: float(g(to_design(x))))}
+            {"type": "eq", "fun": (lambda z, g=g: float(g(to_design(to_x(z)))))}
             for g in equality_constraints
         ] + [
-            {"type": "ineq", "fun": (lambda x, h=h: float(h(to_design(x))))}
+            {"type": "ineq", "fun": (lambda z, h=h: float(h(to_design(to_x(z)))))}
             for h in inequality_constraints
         ]
         try:
-            res = minimize(objective, x0, method="SLSQP", bounds=bounds, constraints=scipy_cons)
+            res = minimize(
+                search_objective,
+                z0,
+                method="SLSQP",
+                bounds=search_bounds,
+                constraints=scipy_cons,
+                **fd_kwargs,
+            )
         except Exception:
             return None
     else:
         try:
-            res = minimize(objective, x0, method="L-BFGS-B", bounds=bounds)
+            res = minimize(
+                search_objective,
+                z0,
+                method="L-BFGS-B",
+                bounds=search_bounds,
+                **fd_kwargs,
+            )
             if eigen:
                 for tau in (0.01, 0.001):
                     temperature[0] = tau
-                    res = minimize(objective, np.asarray(res.x), method="L-BFGS-B", bounds=bounds)
-                res = _nelder_mead_polish(objective, res, bounds)
+                    res = minimize(
+                        search_objective,
+                        np.asarray(res.x),
+                        method="L-BFGS-B",
+                        bounds=search_bounds,
+                        **fd_kwargs,
+                    )
+                res = _nelder_mead_polish(search_objective, res, search_bounds)
         except Exception:
             return None
 
     if not res.success and not np.isfinite(res.fun):
         return None
 
-    design = to_design(np.asarray(res.x))
+    design = to_design(to_x(np.asarray(res.x)))
     try:
         fim_result = eval_fim(design)
     except Exception:

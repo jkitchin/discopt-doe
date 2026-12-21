@@ -55,6 +55,20 @@ def test_orthogonal_designs_give_plain_means():
     assert "A            1: 2, 2: 4, 3: 6" in t.summary()
 
 
+def test_dummy_levels_give_least_squares_means():
+    # Issue 91: proportional but unequal frequencies (a dummy level) make every
+    # plain mean of a factor carry the same offset; the LS means do not.
+    with pytest.warns(UserWarning, match="more than the 12-run full factorial"):
+        oa = orthogonal_array_design({"A": ["a1", "a2", "a3", "a4"], "T": [60, 80, 100]}, seed=0)
+    effect = {60: -5.0, 80: 1.0, 100: 4.0}
+    rows = [dict(r, y=60 + effect[r["T"]]) for r in oa.rows]
+    t = level_means(rows, "y", levels={"A": ["a1", "a2", "a3", "a4"]})
+    assert t.kind == "adjusted"
+    assert t["A"].means == pytest.approx([60.0] * 4)
+    assert t["T"].as_dict() == pytest.approx({60: 55.0, 80: 61.0, 100: 64.0})
+    assert t["T"].rank == 1
+
+
 def test_errors():
     rows = [{"A": 1, "B": 1, "y": 1.0}, {"A": 2, "B": 2, "y": 2.0}]
     with pytest.raises(ValueError, match="cannot separate"):

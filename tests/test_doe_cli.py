@@ -1081,6 +1081,27 @@ def test_screen_quotes_levels_and_runs_on_other_two_level_designs(tmp_path):
     assert "--response purity" in res["follow_up_command"]
 
 
+def test_screen_notes_a_hidden_model_and_a_pruned_away_one(tmp_path):
+    # Issue 89: an empty screen must say why, not just "no factor stands out".
+    pairs = {f"X{i}": (-1.0, 1.0) for i in range(11)}
+    do_new(_screen_params(tmp_path, "plackett-burman", factor_pairs=pairs, runs=12))
+    path = tmp_path / "plackett-burman.xlsx"
+    rng = np.random.default_rng(0)
+    _fill_response(
+        path,
+        "y",
+        lambda r: 3 * (r["X0"] + r["X1"] - r["X2"] + r["X3"] + r["X4"]) + rng.normal(0, 0.1),
+    )
+    res = do_screen({"workbook": str(path)})
+    assert res["active"] == []
+    assert any("max_active=5" in n for n in res["notes"])
+    assert "note: " in res["summary"]
+
+    res = do_screen({"workbook": str(path), "max_active": 5, "prune": 1e-30})
+    assert res["active"] == [] and len(res["dropped"]) == 5
+    assert any("--no-prune" in n for n in res["notes"])
+
+
 def test_screen_rejects_non_two_level_workbooks(tmp_path):
     do_new(
         _screen_params(

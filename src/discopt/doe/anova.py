@@ -584,9 +584,11 @@ class LevelMeansTable:
         The response analysed.
     kind : {"marginal", "adjusted"}
         ``"marginal"``: plain level means, unconfounded because every pair of
-        factors has proportional frequencies. ``"adjusted"``: least-squares
-        (adjusted) means from the main-effects model, because plain means
-        would mix in the other factors' effects.
+        factors has proportional frequencies and every level is run equally
+        often. ``"adjusted"``: least-squares (adjusted) means from the
+        main-effects model, because plain means would mix in the other
+        factors' effects (non-orthogonal runs, or unequal level counts such
+        as the dummy levels of an orthogonal array).
     factors : tuple of FactorLevelMeans
         One entry per factor, in the order given.
     """
@@ -643,12 +645,16 @@ def level_means(
 
     The table that ranks factors in a mixed-level screen (a Taguchi response
     table for the mean). When every pair of factors has proportional
-    frequencies (a full factorial, an orthogonal array, dummy levels
-    included) the plain level means are unconfounded, and they are returned
-    (``kind="marginal"``). Otherwise, as in most generalized subset designs
-    (:func:`~discopt.doe.generalized_subset_design`), a plain mean mixes in
-    the other factors' effects: a level that happens to be run mostly with
-    a good catalyst looks good. The table then holds least-squares
+    frequencies and every factor's levels are run equally often (a full
+    factorial, an orthogonal array without dummy levels) the plain level
+    means are unconfounded, and they are returned (``kind="marginal"``).
+    Otherwise a plain mean mixes in the other factors' effects. In most
+    generalized subset designs (:func:`~discopt.doe.generalized_subset_design`)
+    a level that happens to be run mostly with a good catalyst looks good.
+    With dummy levels in an orthogonal array (proportional but unequal
+    frequencies) every plain mean of a factor carries the same offset, the
+    other factors' effects averaged with the unequal weights, so the deltas
+    and ranks are right but the means are not. In both cases the table holds least-squares
     ("adjusted") means from the additive main-effects model
     ``y = mu + sum_f alpha_f[level] + e`` (sum-to-zero coding):
     ``mu + alpha_f[level]``, each level compared at the average of the other
@@ -741,7 +747,13 @@ def _level_means_table(
     counts = {
         f: [sum(1 for r in rows if _same_level(r[f], lvl)) for lvl in lvls[f]] for f in factors
     }
-    if _proportional_frequencies(rows, factors):
+    # Plain means equal the LS (population marginal) means only when the
+    # design is orthogonal *and* every factor's levels are run equally often.
+    # With proportional but unequal frequencies (dummy levels of an orthogonal
+    # array) each plain mean is offset by the other factors' effects averaged
+    # with the unequal weights: deltas and ranks survive, the means do not.
+    balanced = all(len(set(c)) <= 1 for c in counts.values())
+    if balanced and _proportional_frequencies(rows, factors):
         kind = "marginal"
         means = {
             f: [

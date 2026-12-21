@@ -325,3 +325,63 @@ def test_noiseless_recovery_near_max_active():
         y = 10 + X[:, act] @ (rng.choice([-1, 1], 4) * rng.uniform(1, 3, 4))
         rows, names, levels = _matrix_rows(X, y)
         assert set(doe.lasso_screening(rows, "y", names, levels).active) == {names[j] for j in act}
+
+
+def test_effects_estimates_warns_that_lenth_is_invalid_on_a_supersaturated_design():
+    # Issue 90: Lenth's PSE assumes orthogonal contrasts; in a supersaturated
+    # design inert factors correlated with active ones get small p-values.
+    names = [chr(65 + i) for i in range(22)]
+    s = supersaturated_design({n: (-1, 1) for n in names}, 12, seed=8)
+    rng = np.random.default_rng(12)
+    rows = [dict(r, y=10 + 5 * r["B"] + 4 * r["H"] - 3 * r["Q"] + rng.normal()) for r in s.rows]
+    with pytest.warns(UserWarning, match="supersaturated.*lasso_screening"):
+        eff = doe.effects_estimates(rows, "y", names)
+    assert {e["method"] for e in eff} == {"lenth"}
+
+
+def test_effects_estimates_on_a_saturated_orthogonal_design_does_not_warn():
+    import warnings
+
+    names = [f"x{i}" for i in range(11)]
+    d = doe.plackett_burman_design({n: (-1, 1) for n in names}, n_runs=12, seed=0)
+    rng = np.random.default_rng(0)
+    rows = [dict(r, y=r["x0"] + rng.normal()) for r in d.rows]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        eff = doe.effects_estimates(rows, "y", names)
+    assert eff[0]["method"] == "lenth"
+
+
+def _five_active_pb_rows():
+    names = [f"x{i}" for i in range(11)]
+    d = doe.plackett_burman_design({n: (-1, 1) for n in names}, n_runs=12, seed=0)
+    rng = np.random.default_rng(0)
+    rows = [
+        dict(r, y=3 * (r["x0"] + r["x1"] - r["x2"] + r["x3"] + r["x4"]) + rng.normal(0, 0.1))
+        for r in d.rows
+    ]
+    return rows, names
+
+
+def test_lasso_warns_when_more_factors_than_max_active_are_active():
+    # Issue 89: five strong factors against the default cap of 12 // 3 = 4 gave
+    # an empty result with no warning.
+    rows, names = _five_active_pb_rows()
+    with pytest.warns(UserWarning, match="max_active=5"):
+        res = doe.lasso_screening(rows, "y", names)
+    assert res.active == ()
+    res = doe.lasso_screening(rows, "y", names, max_active=5)
+    assert set(res.active) == {"x0", "x1", "x2", "x3", "x4"}
+
+
+def test_lasso_cap_probe_is_quiet_under_pure_noise():
+    import warnings
+
+    names = [f"F{i}" for i in range(22)]
+    s = supersaturated_design({n: (-1, 1) for n in names}, 12, seed=1)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        rows = [dict(r, y=rng.normal()) for r in s.rows]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            doe.lasso_screening(rows, "y", names)

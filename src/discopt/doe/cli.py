@@ -4444,8 +4444,9 @@ def _level_means(
             "no level-means table: the completed runs cannot separate every main effect",
         )
     note = (
-        "the factors are not orthogonal in these runs, so a plain level mean would mix "
-        "in the other factors' effects; the level-means table holds least-squares "
+        "the factors are not orthogonal in these runs, or their levels are not run "
+        "equally often (dummy levels), so a plain level mean would mix in the other "
+        "factors' effects; the level-means table holds least-squares "
         "(adjusted) means from the main-effects model instead"
         if table.kind == "adjusted"
         else None
@@ -4894,18 +4895,28 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
     prune = None if params.get("no_prune") else params.get("prune", "auto")
     if prune is None and not params.get("no_prune"):
         prune = "auto"
+    import warnings
+
     try:
-        res = lasso_screening(
-            rows,
-            response,
-            factors,
-            levels,
-            selection=params.get("selection", "aicc"),
-            prune=prune,
-            max_active=params.get("max_active"),
-        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = lasso_screening(
+                rows,
+                response,
+                factors,
+                levels,
+                selection=params.get("selection", "aicc"),
+                prune=prune,
+                max_active=params.get("max_active"),
+            )
     except ValueError as e:
         raise DoEError(str(e)) from e
+    notes = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+    if not res.active and res.dropped:
+        notes.append(
+            f"{len(res.dropped)} factor(s) ({', '.join(res.dropped)}) were selected and "
+            "then pruned, so none is reported; rerun with --no-prune to see them"
+        )
 
     def _num(v: Any) -> Any:
         return (
@@ -4988,6 +4999,8 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
         lines.append("  no factor stands out from the noise")
     if res.dropped:
         lines.append(f"  pruned: {', '.join(res.dropped)}")
+    for note in notes:
+        lines.append(f"  note: {note}")
     lines.append(
         "  effect = mean(HIGH) - mean(LOW) from a least-squares refit; p ignores the "
         "selection step, so read it as a ranking. Confirm before acting on it."
@@ -5011,6 +5024,7 @@ def do_screen(params: dict[str, Any]) -> dict[str, Any]:
         "alpha": res.alpha,
         "active": list(res.active),
         "dropped": list(res.dropped),
+        "notes": notes,
         "effects": effects,
         "intercept": res.intercept,
         "sigma": res.sigma,
