@@ -183,6 +183,7 @@ import numpy as np
 from discopt.doe.acquisition import call_acquisition, resolve_acquisition
 from discopt.doe.surrogate import Surrogate, coerce_surrogate
 from discopt.doe.workbook import Workbook
+from discopt.doe._seed import SeedLike, normalize_seed
 
 
 class OptimizationCriterion(str, Enum):
@@ -522,7 +523,7 @@ def optimize_round(
     bounds: Sequence[tuple[float, float]] | None = None,
     input_names: Sequence[str] | None = None,
     standardize_inputs: bool = True,
-    seed: int | None = None,
+    seed: SeedLike = None,
     acquisition_kwargs: dict[str, Any] | None = None,
     infeasible_runs: Sequence[int] | None = None,
     feasibility_column: str | None = None,
@@ -568,8 +569,10 @@ def optimize_round(
         unit variance (computed on the completed runs). Acquisition is
         evaluated in the standardized space; recommended points are
         unstandardized before being written back.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible candidate sampling.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
     acquisition_kwargs : dict, optional
         Extra kwargs forwarded to the acquisition function (e.g.
         ``{"xi": 0.01}`` for EI, ``{"kappa": 2.5}`` for UCB).
@@ -622,6 +625,7 @@ def optimize_round(
         A workbook column marking each finished run as feasible (1, True,
         "yes") or not (0, False, "no", "fail", "infeasible").
     """
+    seed = normalize_seed(seed)
     crit = OptimizationCriterion(criterion) if isinstance(criterion, str) else criterion
     direction = crit.direction
     acq_fn = resolve_acquisition(acquisition)

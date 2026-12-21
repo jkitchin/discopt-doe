@@ -34,6 +34,7 @@ from typing import Any
 import numpy as np
 
 from discopt.doe._logging import quiet_solver
+from discopt.doe._seed import SeedLike, normalize_seed
 
 _FIT_ERRORS = (RuntimeError, ValueError, ArithmeticError, np.linalg.LinAlgError)
 
@@ -48,7 +49,7 @@ def estimate_parameters(
     data: Any,
     *,
     n_starts: int = 1,
-    seed: int | None = 0,
+    seed: SeedLike = 0,
     quiet: bool = True,
     tie_tolerance: float = 1e-3,
     **kwargs: Any,
@@ -66,8 +67,10 @@ def estimate_parameters(
         experiment's default); the rest are drawn at random inside each free
         parameter's bounds (log-uniformly when a positive range spans more than
         two decades). The best fit is returned.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Seed for the random starting points.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
     quiet : bool, default True
         Hide the base solver's per-solve log messages.
     tie_tolerance : float, default 1e-3
@@ -82,6 +85,7 @@ def estimate_parameters(
     ``solver_options``, ``design`` for experiments that take it) are passed
     through unchanged.
     """
+    seed = normalize_seed(seed)
     n_starts = max(1, int(n_starts))
     with quiet_solver(quiet):
         if n_starts == 1:

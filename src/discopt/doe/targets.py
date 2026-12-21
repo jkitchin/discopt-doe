@@ -68,6 +68,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
+from discopt.doe._seed import IntSeedLike, normalize_seed
 
 # Families of target. Targets from different families are in different units,
 # so combining them needs tolerances (or relative=True) to be meaningful.
@@ -711,7 +712,7 @@ class Target:
         *,
         points: Sequence[Mapping[str, float]] | None = None,
         n_points: int = 256,
-        seed: int = 0,
+        seed: IntSeedLike = 0,
     ) -> Target:
         """Predictions of the designed experiment over a region (I / G criteria).
 
@@ -720,7 +721,11 @@ class Target:
         on this target is the I-criterion and ``"max_variance"`` the
         G-criterion of :func:`~discopt.doe.experiment_region`. Useful to
         combine prediction quality with other targets.
+
+        ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer
+        is drawn (so two calls with one generator give two different results).
         """
+        seed = normalize_seed(seed)
 
         def build(experiment, theta, lay: _Layout):
             from discopt.doe.design import experiment_region
