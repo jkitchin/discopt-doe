@@ -117,6 +117,7 @@ from discopt.doe.optimize import (
 )
 from discopt.doe.workbook import Workbook
 from discopt.estimate import Experiment
+from discopt.doe._seed import SeedLike, normalize_seed
 
 
 @dataclass
@@ -682,7 +683,7 @@ def model_based_optimize_round(
     n_candidates: int = 2048,
     candidate_sampler: str = "sobol",
     bounds: Sequence[tuple[float, float]] | None = None,
-    seed: int | None = None,
+    seed: SeedLike = None,
     acquisition_kwargs: dict[str, Any] | None = None,
     measurement_noise_override: float | Mapping[str, float] | None = None,
     objectives: Sequence[str] | Mapping[str, str] | None = None,
@@ -715,8 +716,10 @@ def model_based_optimize_round(
         Sampler used to draw candidates inside the bounding box.
     bounds : sequence of (lo, hi), optional
         Per-input box. Defaults to the workbook's input_specs.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         Reproducible candidate sampling.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
     acquisition_kwargs : dict, optional
         Extra kwargs forwarded to the acquisition function.
     measurement_noise_override : float or mapping name -> float, optional
@@ -739,6 +742,7 @@ def model_based_optimize_round(
         model's whole trade-off curve) and ``scalarization_weights`` instead of
         a single incumbent.
     """
+    seed = normalize_seed(seed)
     crit = OptimizationCriterion(criterion) if isinstance(criterion, str) else criterion
     direction = crit.direction
     acq_fn = resolve_acquisition(acquisition)

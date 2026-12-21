@@ -41,6 +41,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
+from discopt.doe._seed import IntSeedLike, normalize_seed
 
 # Criterion names. These are the same string values as
 # ``discopt.doe.design.DesignCriterion`` — deliberately duplicated rather than
@@ -574,7 +575,7 @@ def design_region(
     inequality_constraints: Sequence[Callable[[dict[str, float]], float]] | None = None,
     feasible_projection: Callable[[dict[str, float]], dict[str, float]] | None = None,
     n_points: int = 4096,
-    seed: int = 0,
+    seed: IntSeedLike = 0,
 ) -> DesignRegion:
     """Discretize a region for the I and G criteria.
 
@@ -612,9 +613,12 @@ def design_region(
         Restrict the box, as in :func:`linear_batch_design`.
     n_points : int, default 4096
         Sample size for sampled regions.
-    seed : int, default 0
+    seed : int or numpy.random.Generator, default 0
         Seed for the Sobol scrambling.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
     """
+    seed = normalize_seed(seed)
     names = list(input_names)
     k = len(names)
 
@@ -1020,7 +1024,7 @@ def linear_optimal_design(
     inequality_constraints: Sequence[Callable[[dict[str, float]], float]] | None = None,
     feasible_projection: Callable[[dict[str, float]], dict[str, float]] | None = None,
     n_starts: int = 10,
-    seed: int = 42,
+    seed: IntSeedLike = 42,
     region: DesignRegion | Sequence[Mapping[str, float]] | np.ndarray | None = None,
     region_bounds: Mapping[str, tuple[float, float]] | None = None,
 ) -> LinearDesignResult:
@@ -1058,8 +1062,10 @@ def linear_optimal_design(
     n_starts : int, default 10
         Random restarts. The criterion surface is multi-modal, so more starts
         buy robustness at linear cost.
-    seed : int, default 42
+    seed : int or numpy.random.Generator, default 42
         Seed for the restart points.
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
     region : DesignRegion, points, or None
         For the I and G criteria: the region over which prediction variance is
         averaged / maximized. A :class:`DesignRegion`, explicit points
@@ -1074,6 +1080,7 @@ def linear_optimal_design(
     LinearDesignResult
         ``fim`` is the total information, ``prior_fim`` included.
     """
+    seed = normalize_seed(seed)
     if template not in LINEAR_TEMPLATES:
         raise ValueError(
             f"{template!r} is not linear in its parameters; use "
@@ -1180,7 +1187,7 @@ def linear_batch_design(
     inequality_constraints: Sequence[Callable[[dict[str, float]], float]] | None = None,
     feasible_projection: Callable[[dict[str, float]], dict[str, float]] | None = None,
     n_starts: int = 10,
-    seed: int = 42,
+    seed: IntSeedLike = 42,
     exchange_passes: int = 2,
     region: DesignRegion | Sequence[Mapping[str, float]] | np.ndarray | None = None,
     region_bounds: Mapping[str, tuple[float, float]] | None = None,
@@ -1222,7 +1229,11 @@ def linear_batch_design(
     polished by up to ``exchange_passes`` exchange sweeps: each run in turn is
     removed and replaced by the best point given all the others, if that
     improves the criterion. Set ``exchange_passes=0`` for pure greedy.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     if n_experiments < 1:
         raise ValueError(f"n_experiments must be >= 1, got {n_experiments}")
     if template not in LINEAR_TEMPLATES:
@@ -1291,7 +1302,7 @@ def batch_design_from_basis(
     inequality_constraints: Sequence[Callable[[dict[str, float]], float]] | None = None,
     feasible_projection: Callable[[dict[str, float]], dict[str, float]] | None = None,
     n_starts: int = 10,
-    seed: int = 42,
+    seed: IntSeedLike = 42,
     exchange_passes: int = 2,
     region: DesignRegion | Sequence[Mapping[str, float]] | np.ndarray | None = None,
     region_bounds: Mapping[str, tuple[float, float]] | None = None,
@@ -1320,7 +1331,11 @@ def batch_design_from_basis(
     evaluates ``criterion`` on the targets instead of all parameters. The
     exchange and joint-polish passes then run as soon as the *targets* are
     estimable, which can be with fewer runs than parameters.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     if n_experiments < 1:
         raise ValueError(f"n_experiments must be >= 1, got {n_experiments}")
     if target is not None:

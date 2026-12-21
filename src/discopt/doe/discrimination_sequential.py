@@ -35,6 +35,7 @@ from discopt.doe.discrimination import (
 from discopt.doe.selection import ModelSelectionResult, model_selection
 from discopt.doe._estimation import _validate_estimator_kwargs, estimate_parameters
 from discopt.estimate import EstimationResult, Experiment
+from discopt.doe._seed import SeedLike, normalize_seed
 
 
 @dataclass
@@ -80,7 +81,7 @@ def sequential_discrimination(
     mi_samples: int = 2000,
     n_starts: int = 10,
     local_refine: bool = True,
-    seed: int | None = None,
+    seed: SeedLike = None,
     estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> list[DiscriminationRound]:
     """Run the sequential discrimination loop.
@@ -138,7 +139,11 @@ def sequential_discrimination(
     Returns
     -------
     list[DiscriminationRound]
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     if len(experiments) < 2:
         raise ValueError(f"Need at least 2 candidate models; got {list(experiments)}")
     if n_rounds < 1:

@@ -52,6 +52,7 @@ from scipy.optimize import minimize
 from discopt.doe.design import DesignCriterion
 from discopt.doe.fim import FIMResult
 from discopt.estimate import Experiment
+from discopt.doe._seed import SeedLike, normalize_seed
 
 _SINGULAR_SENTINEL = 1e30
 _LOG_2PI = float(np.log(2 * np.pi))
@@ -125,7 +126,7 @@ def evaluate_discrimination_criterion(
     model_priors: dict[str, float] | None = None,
     prior_fims: dict[str, np.ndarray] | None = None,
     mi_samples: int = 2000,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> float:
     """Evaluate a discrimination criterion at a single design point.
 
@@ -152,7 +153,11 @@ def evaluate_discrimination_criterion(
     -------
     float
         The (positive, to-be-maximised) criterion value.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     _validate_inputs(experiments, param_estimates, {k: (v, v) for k, v in design.items()})
     model_names = list(experiments.keys())
     weights = _normalise_priors(model_priors, model_names)
@@ -175,7 +180,7 @@ def discriminate_design(
     n_starts: int = 10,
     local_refine: bool = True,
     mi_samples: int = 2000,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> DiscriminationDesignResult:
     """Find the design that best separates the candidate models.
 
@@ -211,14 +216,17 @@ def discriminate_design(
         result. If False, the best sampled point is returned as-is.
     mi_samples : int, default 2000
         Outer sample count for the MI nested Monte Carlo estimator.
-    seed : int, optional
+    seed : int or numpy.random.Generator, optional
         RNG seed for reproducibility (used by multi-start sampling and
         the MI estimator).
+        An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
+        with one generator give two different results). Must be non-negative.
 
     Returns
     -------
     DiscriminationDesignResult
     """
+    seed = normalize_seed(seed)
     _validate_inputs(experiments, param_estimates, design_bounds)
     if DiscriminationCriterion(criterion) is DiscriminationCriterion.DT:
         raise ValueError(
@@ -293,7 +301,7 @@ def discriminate_compound(
     n_starts: int = 10,
     local_refine: bool = True,
     mi_samples: int = 2000,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> DiscriminationDesignResult:
     r"""DT-compound design balancing precision and discrimination.
 
@@ -355,7 +363,11 @@ def discriminate_compound(
     DiscriminationDesignResult
         ``criterion`` is set to :attr:`DiscriminationCriterion.DT` and
         ``criterion_value`` is the compound objective at the optimum.
+
+    ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
+    drawn (so two calls with one generator give two different results).
     """
+    seed = normalize_seed(seed)
     if not 0.0 <= discrimination_weight <= 1.0:
         raise ValueError("discrimination_weight must be in [0, 1]")
     _validate_inputs(experiments, param_estimates, design_bounds)
