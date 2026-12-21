@@ -265,7 +265,37 @@ def _parse_levels_spec(s: str) -> tuple[str, list[object]]:
         levels: list[object] = [float(p) for p in raw]
     except ValueError:
         levels = list(raw)
+    else:
+        if not all(math.isfinite(cast(float, v)) for v in levels):
+            raise argparse.ArgumentTypeError(f"factor {name!r}: levels must be finite numbers")
     return (name, levels)
+
+
+def _default_if_none(value: Any, default: int) -> int:
+    """``int(value)``, or ``default`` when the option was not given.
+
+    Unlike ``int(value or default)`` this keeps an explicit 0, so the
+    validation downstream can refuse it instead of silently replacing it.
+    """
+    return default if value is None else int(value)
+
+
+def _unique_levels(
+    pairs: Sequence[tuple[str, list[object]]] | None, flag: str
+) -> dict[str, list[object]] | None:
+    """``[(name, levels), ...]`` -> dict, refusing a name given twice.
+
+    A plain dict comprehension would keep the last entry and silently drop
+    the factor named first.
+    """
+    if not pairs:
+        return None
+    out: dict[str, list[object]] = {}
+    for name, vals in pairs:
+        if name in out:
+            raise DoEError(f"factor {name!r} is given twice ({flag}); names must be unique")
+        out[name] = list(vals)
+    return out
 
 
 def _parse_factor_pair(s: str) -> tuple[str, object, object]:
@@ -665,6 +695,17 @@ class NewParams:
     # for the precision of these parameters / formulas / predictions instead
     # of all parameters. Stored in the workbook so `extend` reuses it.
     target: dict[str, Any] | None = None
+    # Mixed-level templates (generalized-subset / orthogonal-array / taguchi).
+    # `reduction` and `subsets` choose the GSD fraction; `array` names the
+    # orthogonal array (the inner array for taguchi); `noise_levels`,
+    # `outer_array` and `sn_kind` are the Taguchi noise factors, outer array
+    # and default signal-to-noise ratio for `anova`.
+    reduction: int = 2
+    subsets: list[int] | None = None
+    array: str | None = None
+    noise_levels: dict[str, list[object]] | None = None
+    outer_array: str | None = None
+    sn_kind: str = "larger"
 
 
 @dataclass
@@ -1041,6 +1082,32 @@ _TEMPLATE_DESCRIPTIONS = {
         "--levels NAME:L1,L2,... (exactly 5 factors, k in {4,5,7,...}). "
         "Optional: --replicates R."
     ),
+    "generalized-subset": (
+        "Generalized subset design (Surowiec et al. 2017): a 1/R fraction of a "
+        "mixed-level full factorial (e.g. 3 catalysts x 4 solvents x 2 "
+        "temperatures) that keeps every level in near-equal numbers. Inputs: "
+        "--levels NAME:L1,L2,... (repeatable, >= 2 factors, any level counts), "
+        "--reduction R. Optional: --subset I (0-based, repeatable; extra subsets "
+        "are blocks), --replicates R. Analyse main effects with `anova`."
+    ),
+    "orthogonal-array": (
+        "Orthogonal-array (Taguchi L-array) main-effects design: L4, L8, L9, "
+        "L12, L16, L16b (4-level), L18, L25, L27, L32, L49, L64, L64b (4-level), "
+        "L81. Inputs: --levels "
+        "NAME:L1,L2,... (repeatable, any level counts). Optional: --array NAME "
+        "(default: the smallest that fits, using dummy levels or column merging "
+        "when no array matches exactly), --replicates R. Analyse with `anova`."
+    ),
+    "taguchi": (
+        "Taguchi robust-parameter design: an inner array of control factors "
+        "crossed with an outer array of noise factors. Inputs: --levels "
+        "NAME:L1,L2,... (control factors, repeatable). Optional: --noise "
+        "NAME:L1,L2,... (repeatable; without it each control run is repeated "
+        "--replicates times), --array / --outer-array NAME or 'full' (default: the "
+        "smallest array that fits, or the full factorial when that is smaller), --sn "
+        "{larger,smaller,nominal,nominal_variance} (default larger), "
+        "--replicates R. `anova` reports the S/N response tables and best levels."
+    ),
     "factorial-2level": (
         "2-level full factorial for screening. Inputs: --factor "
         "NAME:LOW:HIGH (repeatable, 2-8 factors; LOW/HIGH may be "
@@ -1188,13 +1255,15 @@ def _validate_new_column_names(params: NewParams) -> None:
     if params.template in _TWO_LEVEL_TEMPLATE_NAMES:
         names = list((params.factor_pairs or {}).keys())
     elif params.template in COMBINATORIAL_TEMPLATES:
-        names = list((params.levels or {}).keys())
+        names = list((params.levels or {}).keys()) + list((params.noise_levels or {}).keys())
     else:
         names = [s[0] for s in params.inputs]
 
     # A module experiment's response columns come from its model, so they are
     # checked against the inputs when the model is loaded (Workbook.create).
     reserved = {"run_id", "batch", "measured_at", "replicate"}
+    if params.template in _MIXED_LEVEL_TEMPLATE_NAMES:
+        reserved |= {"block", "run_order"}
     if not params.module_callable:
         reserved.add(params.response_name)
     seen: set[str] = set()
@@ -1234,6 +1303,8 @@ def do_new(params: NewParams) -> dict[str, Any]:
         raise DoEError(f"{params.output} already exists; pass force=True to overwrite.")
 
     _validate_new_column_names(params)
+    if int(params.replicates) < 1:
+        raise DoEError(f"replicates must be at least 1 (got {params.replicates})")
 
     if params.mixture_total is not None and float(params.mixture_total) <= 0.0:
         raise DoEError(
@@ -1256,6 +1327,8 @@ def do_new(params: NewParams) -> dict[str, Any]:
         return _do_new_factorial(params)
     if params.template == "optimize":
         return _do_new_optimize(params)
+    if params.template in _MIXED_LEVEL_TEMPLATE_NAMES:
+        return _do_new_mixed_level(params)
     if params.template in COMBINATORIAL_TEMPLATES:
         return _do_new_latin(params)
     if params.template in CLASSICAL_TEMPLATES:
@@ -2773,6 +2846,254 @@ _LATIN_FACTOR_COUNT = {
 }
 
 
+def _level_input_specs(levels: Mapping[str, Sequence[object]]) -> list[tuple[str, float, float]]:
+    """Synthesize numeric ``(name, lb, ub)`` input specs from factor levels.
+
+    The workbook stores an input spec per factor. For numeric levels we use
+    min/max; for categorical levels we use 0..k-1 placeholders.
+    """
+    out: list[tuple[str, float, float]] = []
+    for name, vals in levels.items():
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            numeric_vals = [float(cast(float, v)) for v in vals]
+            lb, ub = min(numeric_vals), max(numeric_vals)
+            if ub == lb:
+                ub = lb + 1.0
+        else:
+            lb, ub = 0.0, float(len(vals) - 1)
+        out.append((name, lb, ub))
+    return out
+
+
+_MIXED_LEVEL_TEMPLATE_NAMES = frozenset({"generalized-subset", "orthogonal-array", "taguchi"})
+_SN_KINDS = ("larger", "smaller", "nominal", "nominal_variance")
+
+
+def _do_new_mixed_level(params: NewParams) -> dict[str, Any]:
+    """Build a generalized-subset, orthogonal-array or Taguchi design workbook.
+
+    Like the Latin family these are closed-form designs analysed with `anova`;
+    unlike it they take any number of factors with any level counts. The
+    workbook keeps the levels (and, for Taguchi, the noise factors and the
+    S/N kind) in ``template_args`` so `anova` can rebuild the analysis.
+    """
+    import warnings
+
+    from discopt.doe import (
+        generalized_subset_design,
+        orthogonal_array_design,
+        taguchi_design,
+    )
+
+    template = params.template
+    if not params.levels:
+        flag = (
+            "--levels NAME:L1,L2,... per control factor"
+            if template == "taguchi"
+            else ("--levels NAME:L1,L2,... per factor")
+        )
+        raise DoEError(f"{template} requires {flag}")
+    if params.noise_levels and template != "taguchi":
+        raise DoEError(f"{template} takes no noise factors (--noise is for taguchi)")
+    levels = {n: list(v) for n, v in params.levels.items()}
+    noise = {n: list(v) for n, v in (params.noise_levels or {}).items()}
+    template_args: dict[str, Any] = {
+        "levels": levels,
+        "replicates": int(params.replicates),
+        "family": template,
+    }
+    extra = ["replicate"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            if template == "generalized-subset":
+                subsets = list(params.subsets) if params.subsets else [0]
+                design: Any = generalized_subset_design(
+                    levels,
+                    int(params.reduction),
+                    subset=subsets if len(subsets) > 1 else subsets[0],
+                    replicates=params.replicates,
+                    seed=params.seed,
+                )
+                template_args.update(reduction=int(params.reduction), subsets=subsets)
+                if len(subsets) > 1:
+                    extra.append("block")
+            elif template == "orthogonal-array":
+                design = orthogonal_array_design(
+                    levels, array=params.array, replicates=params.replicates, seed=params.seed
+                )
+                template_args.update(
+                    array=design.array,
+                    columns=[list(c) if isinstance(c, tuple) else c for c in design.columns],
+                    assignment=list(design.assignment),
+                )
+            else:
+                if params.sn_kind not in _SN_KINDS:
+                    raise DoEError(
+                        f"unknown S/N kind {params.sn_kind!r}; choose from {list(_SN_KINDS)}"
+                    )
+                if params.outer_array and not noise:
+                    raise DoEError("--outer-array needs noise factors (--noise NAME:L1,L2,...)")
+                if not noise and int(params.replicates) < 2:
+                    raise DoEError(
+                        "taguchi: give noise factors (--noise NAME:L1,L2,...) or --replicates "
+                        ">= 2; the S/N ratio needs repeated responses at each control setting"
+                    )
+                design = taguchi_design(
+                    levels,
+                    noise or None,
+                    inner=params.array,
+                    outer=params.outer_array,
+                    replicates=params.replicates,
+                    seed=params.seed,
+                )
+                template_args.update(
+                    noise_levels=noise,
+                    inner_array=design.inner.array,
+                    outer_array=design.outer.array if design.outer else None,
+                    sn_kind=params.sn_kind,
+                )
+        except ValueError as e:
+            raise DoEError(f"{template}: {_cli_wording(str(e))}") from e
+    design_warnings = [
+        _cli_wording(str(w.message)) for w in caught if issubclass(w.category, UserWarning)
+    ]
+    if template in ("generalized-subset", "orthogonal-array"):
+        # A design whose main effects cannot all be estimated would only fail
+        # later, in `anova`, after every run has been made.
+        model_factors = list(design.factors) + (["block"] if "block" in extra else [])
+        aliased = _first_aliased_factor(design.rows, model_factors)
+        if aliased is not None:
+            raise DoEError(
+                f"{template}: these {len(design.rows)} runs cannot estimate every main "
+                f"effect: {aliased!r} is aliased with the factors listed before it, so "
+                "`anova` could never separate them. "
+                + (
+                    "Use a smaller --reduction, run more --subset values, or add factors "
+                    "with more levels."
+                    if template == "generalized-subset"
+                    else "Choose a larger --array."
+                )
+            )
+
+    factor_names = list(design.factors)
+    all_levels = {**levels, **noise}
+    wb = Workbook.create(
+        params.output,
+        template=template,
+        template_args=template_args,
+        input_specs=[InputSpec(n_, lb, ub) for n_, lb, ub in _level_input_specs(all_levels)],
+        criterion="anova",
+        measurement_error=params.measurement_error,
+        seed=params.seed,
+        response_name=params.response_name,
+        module_callable=None,
+        param_initial_guess=None,
+        extra_columns=[*extra, *_extra_columns(params)],
+    )
+    designs = [
+        {**{n: row[n] for n in factor_names}, **{c: row.get(c) for c in extra}}
+        for row in design.rows
+    ]
+    new_ids = wb.append_runs(1, designs)
+    log: dict[str, Any] = {"template": template, "n": len(designs), "replicates": params.replicates}
+    for key in ("reduction", "subsets", "array", "inner_array", "outer_array", "sn_kind"):
+        if key in template_args:
+            log[key] = template_args[key]
+    wb.log("new", log)
+    wb.save()
+
+    out: dict[str, Any] = {
+        "workbook_path": str(wb.path),
+        "template": template,
+        "module_callable": None,
+        "batch": 1,
+        "new_run_ids": new_ids,
+        "designs": [
+            {"run_id": rid, **{n: design.rows[i][n] for n in factor_names}}
+            for i, rid in enumerate(new_ids)
+        ],
+        "criterion": "anova",
+        "criterion_value": float("nan"),
+        "parameter_names": [],
+        "n_parameters": 0,
+        "next_command": f"discopt doe anova {wb.path}",
+    }
+    for key in ("array", "inner_array", "outer_array", "columns", "assignment"):
+        if template_args.get(key) is not None:
+            out[key] = template_args[key]
+    if design_warnings:
+        out["warnings"] = design_warnings
+    return out
+
+
+def _cli_wording(message: str) -> str:
+    """Point a library warning's advice at templates rather than functions."""
+    return message.replace(
+        "Use full_factorial_design instead, or generalized_subset_design for a smaller fraction.",
+        "Use the generalized-subset template for a smaller fraction, or name a larger "
+        "array with --array.",
+    ).replace(
+        "Use generalized_subset_design for an arbitrary mixed-level fraction.",
+        "Use the generalized-subset template for an arbitrary mixed-level fraction.",
+    )
+
+
+def _factor_levels(
+    rows: Sequence[Mapping[str, Any]], factor: str, declared: Sequence[object] = ()
+) -> list[object]:
+    """The levels of ``factor`` present in ``rows``, declared order first."""
+    order: list[object] = []
+    for v in [*declared, *(r[factor] for r in rows if r.get(factor) is not None)]:
+        if not any(_same_level(v, o) for o in order):
+            order.append(v)
+    present = [o for o in order if any(_same_level(r.get(factor), o) for r in rows)]
+    return present
+
+
+def _effect_coded(
+    rows: Sequence[Mapping[str, Any]],
+    factors: Sequence[str],
+    declared: Mapping[str, Sequence[object]] | None = None,
+) -> tuple[np.ndarray, list[tuple[str, list[object], slice]]]:
+    """Main-effects model matrix in effect (sum-to-zero) coding.
+
+    Returns the matrix (intercept first) and, per factor, its levels and the
+    slice of columns that code it: level ``j < k-1`` is the unit vector
+    ``e_j`` and the last level is ``-1`` in every column.
+    """
+    declared = declared or {}
+    cols: list[np.ndarray] = [np.ones(len(rows))]
+    blocks: list[tuple[str, list[object], slice]] = []
+    start = 1
+    for f in factors:
+        lv = _factor_levels(rows, f, declared.get(f, ()))
+        k = len(lv)
+        code = np.zeros((len(rows), max(k - 1, 0)))
+        for i, r in enumerate(rows):
+            j = next(j for j, o in enumerate(lv) if _same_level(r[f], o))
+            if j < k - 1:
+                code[i, j] = 1.0
+            else:
+                code[i, :] = -1.0
+        cols.extend(code.T)
+        blocks.append((f, lv, slice(start, start + k - 1)))
+        start += k - 1
+    return np.column_stack(cols), blocks
+
+
+def _first_aliased_factor(rows: Sequence[Mapping[str, Any]], factors: Sequence[str]) -> str | None:
+    """The first factor whose main effect the earlier ones already explain."""
+    X, blocks = _effect_coded(rows, factors)
+    rank = 1
+    for f, _lv, sl in blocks:
+        new_rank = int(np.linalg.matrix_rank(X[:, : sl.stop]))
+        if new_rank < rank + (sl.stop - sl.start):
+            return f
+        rank = new_rank
+    return None
+
+
 def _do_new_latin(params: NewParams) -> dict[str, Any]:
     """Build a Latin-family design (closed-form) and persist as a workbook.
 
@@ -2806,21 +3127,8 @@ def _do_new_latin(params: NewParams) -> dict[str, Any]:
 
     design = latin_square_design(params.levels, replicates=params.replicates, seed=params.seed)
 
-    # Synthesize numeric (lb, ub) input specs for compatibility with the
-    # rest of the workbook code. For numeric levels we use min/max; for
-    # categorical levels we use 0..k-1 placeholders.
     factor_names = list(params.levels.keys())
-    input_specs_data: list[tuple[str, float, float]] = []
-    for name in factor_names:
-        vals = params.levels[name]
-        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
-            numeric_vals = [float(cast(float, v)) for v in vals]
-            lb, ub = min(numeric_vals), max(numeric_vals)
-            if ub == lb:
-                ub = lb + 1.0
-        else:
-            lb, ub = 0.0, float(len(vals) - 1)
-        input_specs_data.append((name, lb, ub))
+    input_specs_data = _level_input_specs(params.levels)
 
     template_args: dict[str, Any] = {
         "levels": {name: list(params.levels[name]) for name in factor_names},
@@ -2909,22 +3217,23 @@ def _cmd_new(args) -> int:
     inputs: list[tuple[str, float, float]] = list(getattr(args, "input", None) or []) + list(
         getattr(args, "bounds", None) or []
     )
-    levels_arg = getattr(args, "levels", None)
-    levels_dict: dict[str, list[object]] | None = None
-    if levels_arg:
-        levels_dict = {name: list(vals) for name, vals in levels_arg}
+    try:
+        levels_dict = _unique_levels(getattr(args, "levels", None), "--levels")
+        noise_dict = _unique_levels(getattr(args, "noise", None), "--noise")
+    except DoEError as e:
+        return _fail(args, str(e), workbook_path=str(output))
     factor_arg = getattr(args, "factor", None)
     factor_pairs: dict[str, tuple[object, object]] | None = None
     if factor_arg:
-        names = [name for name, _, _ in factor_arg]
-        repeated = sorted({nm for nm in names if names.count(nm) > 1})
-        if repeated:
-            return _fail(
-                args,
-                f"--factor names must be unique; repeated: {', '.join(repeated)}",
-                workbook_path=str(output),
-            )
-        factor_pairs = {name: (lo, hi) for name, lo, hi in factor_arg}
+        factor_pairs = {}
+        for name, lo, hi in factor_arg:
+            if name in factor_pairs:
+                return _fail(
+                    args,
+                    f"factor {name!r} is given twice (--factor); names must be unique",
+                    workbook_path=str(output),
+                )
+            factor_pairs[name] = (lo, hi)
     params = NewParams(
         output=output,
         # --n / --criterion / --n-starts are only registered for the templates
@@ -2945,7 +3254,7 @@ def _cmd_new(args) -> int:
         param_initial_guess=dict(getattr(args, "params", None) or []),
         expression=getattr(args, "expr", None),
         levels=levels_dict,
-        replicates=int(getattr(args, "replicates", 1) or 1),
+        replicates=_default_if_none(getattr(args, "replicates", None), 1),
         factor_pairs=factor_pairs,
         center_points=int(getattr(args, "center_points", 0) or 0),
         basis=getattr(args, "basis", "quadratic") or "quadratic",
@@ -2970,6 +3279,12 @@ def _cmd_new(args) -> int:
         ),
         force=bool(getattr(args, "force", False)),
         sigma_overrides=sigma_overrides,
+        reduction=_default_if_none(getattr(args, "reduction", None), 2),
+        subsets=getattr(args, "subset", None),
+        array=getattr(args, "array", None),
+        noise_levels=noise_dict,
+        outer_array=getattr(args, "outer_array", None),
+        sn_kind=getattr(args, "sn", "larger") or "larger",
     )
     try:
         params.target = _target_spec_from_args(args)
@@ -3002,6 +3317,13 @@ def _print_new_human(out: dict[str, Any]) -> None:
         print(f"  target:        {_describe_target(out['target'])}")
         _print_target_precision(out, "predicted target precision (at the nominal parameters):")
     new_ids = out["new_run_ids"]
+    if out.get("array"):
+        print(f"  array:         {out['array']}  (columns {out.get('columns')})")
+    if out.get("inner_array"):
+        outer = out.get("outer_array") or "none (plain replicates)"
+        print(f"  arrays:        inner {out['inner_array']}, outer {outer}")
+    for w in out.get("warnings") or []:
+        print(f"  warning:       {w}")
     print(f"  batch:         {out['batch']}  (run_ids {min(new_ids)}-{max(new_ids)})")
     print("  recommended runs:")
     if out["designs"]:
@@ -3934,10 +4256,21 @@ def do_anova(params: dict[str, Any]) -> dict[str, Any]:
             "cannot all be estimated and there is no ANOVA. Select the active factors "
             f"with `discopt doe screen {wb.path}`."
         )
+    if params.get("sn_kind") and template != "taguchi":
+        raise DoEError(
+            f"--sn applies to Taguchi workbooks only; {wb.path} is a {template!r} design"
+        )
     if _uses_regression_anova(wb, template):
         return _regression_anova(wb, completed, template or "", params)
     if template and template in {"latin-square", "graeco-latin", "hyper-graeco-latin"}:
         factors = list(template_args.get("levels", {}).keys())
+    elif template in _MIXED_LEVEL_TEMPLATE_NAMES:
+        # The input specs keep the order the factors were declared in (control
+        # factors, then noise factors); template_args is stored key-sorted.
+        factors = [s.name for s in wb.input_specs()]
+        # Several GSD subsets were run as blocks: take the block out first.
+        if any(r.get("block") is not None for r in completed):
+            factors.append("block")
     else:
         factors = [s.name for s in wb.input_specs()]
 
@@ -3995,15 +4328,55 @@ def do_anova(params: dict[str, Any]) -> dict[str, Any]:
                 blocks=["replicate"] if include_replicate else None,
             )
         ]
-    try:
-        table = anova_report(
-            rows,
-            response=response,
-            factors=factors,
-            interactions=interactions,
-            include_replicate=include_replicate,
+    if template == "taguchi":
+        return _taguchi_anova(wb, completed, rows, factors, params)
+    notes: list[str] = []
+    level_means: list[dict[str, Any]] | None = None
+    level_means_kind: str | None = None
+    if template in _MIXED_LEVEL_TEMPLATE_NAMES:
+        level_means, level_means_kind, lm_note = _level_means(
+            rows, response, factors, template_args.get("levels") or {}
         )
+        if lm_note:
+            notes.append(lm_note)
+    import warnings
+
+    try:
+        # anova_report's caveats (non-orthogonal or unbalanced factors) belong
+        # in the result, where the browser app and GUI show them, not only on
+        # stderr as a raw Python warning.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            table = anova_report(
+                rows,
+                response=response,
+                factors=factors,
+                interactions=interactions,
+                include_replicate=include_replicate,
+            )
+        notes = [str(w.message) for w in caught if issubclass(w.category, UserWarning)] + notes
     except ValueError as e:
+        if "no residual degrees of freedom" in str(e) and level_means is not None:
+            # A saturated orthogonal array (four 3-level factors in L9, say):
+            # every degree of freedom went into a main effect. The level
+            # means still rank the factors; there is just nothing to test
+            # them against.
+            return {
+                "workbook_path": str(wb.path),
+                "response": response,
+                "n_observations": len(rows),
+                "grand_mean": float(np.mean([float(r[response]) for r in rows])),
+                "balanced": True,
+                "rows": [],
+                "effects": None,
+                "level_means": level_means,
+                "level_means_kind": level_means_kind,
+                "notes": notes,
+                "summary": _level_means_summary(level_means, response, level_means_kind)
+                + "\n\nNo ANOVA: the design is saturated (no residual degrees of freedom). "
+                "Replicate it, or leave a column of the array empty, to test these effects."
+                + _notes_text(notes),
+            }
         if effects is None or "no residual degrees of freedom" not in str(e):
             raise
         return {
@@ -4034,8 +4407,247 @@ def do_anova(params: dict[str, Any]) -> dict[str, Any]:
             }
             for r in table.rows
         ],
+        "level_means": level_means,
+        "level_means_kind": level_means_kind,
+        "notes": notes,
         "summary": table.summary()
-        + ("\n\n" + _effects_summary(effects, saturated=False) if effects else ""),
+        + ("\n\n" + _effects_summary(effects, saturated=False) if effects else "")
+        + (
+            "\n\n" + _level_means_summary(level_means, response, level_means_kind)
+            if level_means
+            else ""
+        )
+        + _notes_text(notes),
+    }
+
+
+def _notes_text(notes: Sequence[str]) -> str:
+    return ("\n\n" + "\n".join(f"note: {n}" for n in notes)) if notes else ""
+
+
+def _level_means(
+    rows: list[dict[str, Any]],
+    response: str,
+    factors: list[str],
+    levels: Mapping[str, Sequence[object]],
+) -> tuple[list[dict[str, Any]] | None, str | None, str | None]:
+    """Main-effect response table: the mean response at each level of each factor.
+
+    ``delta`` is the range of a factor's level means and ``rank`` orders the
+    factors by it (1 = largest), as in a Taguchi response table. Levels are
+    listed in the order the design declared them; a level with no completed
+    run is left out.
+
+    When every pair of factors has proportional frequencies (an orthogonal
+    array, dummy levels included) the plain means are unconfounded and are
+    reported (kind ``"marginal"``). Otherwise, as in most generalized subset
+    designs, a plain mean mixes in the other factors' effects, so the table
+    holds least-squares (adjusted) means from the main-effects model instead:
+    each level compared at the average of the other factors (kind
+    ``"adjusted"``). Returns ``(table, kind, note)``; the table is ``None``
+    when the completed runs cannot separate the main effects.
+    """
+    counts = {
+        f: [
+            (lvl, sum(1 for r in rows if _same_level(r[f], lvl)))
+            for lvl in _factor_levels(rows, f, levels.get(f, ()))
+        ]
+        for f in factors
+    }
+    y = np.array([float(r[response]) for r in rows])
+    if _proportional_frequencies(rows, factors):
+        kind = "marginal"
+        means = {
+            f: [
+                float(np.mean([y[i] for i, r in enumerate(rows) if _same_level(r[f], lvl)]))
+                for lvl, _ in counts[f]
+            ]
+            for f in factors
+        }
+        note = None
+    else:
+        X, blocks = _effect_coded(rows, factors, levels)
+        b, _res, rank, _sv = np.linalg.lstsq(X, y, rcond=None)
+        if rank < X.shape[1]:
+            return (
+                None,
+                None,
+                "no level-means table: the completed runs cannot separate every main effect",
+            )
+        kind = "adjusted"
+        means = {}
+        for f, _lv, sl in blocks:
+            alpha = list(b[sl])
+            alpha.append(-sum(alpha))
+            means[f] = [float(b[0] + a) for a in alpha]
+        note = (
+            "the factors are not orthogonal in these runs, so a plain level mean would mix "
+            "in the other factors' effects; the level-means table holds least-squares "
+            "(adjusted) means from the main-effects model instead"
+        )
+    out: list[dict[str, Any]] = []
+    for f in factors:
+        entries = [
+            {"level": _jsonable(lvl), "mean": m, "n": n} for (lvl, n), m in zip(counts[f], means[f])
+        ]
+        vals = [e["mean"] for e in entries]
+        out.append({"factor": f, "levels": entries, "delta": float(max(vals) - min(vals))})
+    for rank_, entry in enumerate(sorted(out, key=lambda e: -e["delta"]), start=1):
+        entry["rank"] = rank_
+    return out, kind, note
+
+
+def _proportional_frequencies(rows: Sequence[Mapping[str, Any]], factors: Sequence[str]) -> bool:
+    """True when every pair of factors has n_ij = n_i n_j / n (main effects orthogonal)."""
+    n = len(rows)
+    for a_i, a in enumerate(factors):
+        for b in factors[a_i + 1 :]:
+            la, lb = _factor_levels(rows, a), _factor_levels(rows, b)
+            for u in la:
+                nu = sum(1 for r in rows if _same_level(r[a], u))
+                for v in lb:
+                    nv = sum(1 for r in rows if _same_level(r[b], v))
+                    nuv = sum(1 for r in rows if _same_level(r[a], u) and _same_level(r[b], v))
+                    if abs(nuv * n - nu * nv) > 1e-9:
+                        return False
+    return True
+
+
+def _same_level(a: object, b: object) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) < 1e-12
+    return str(a) == str(b)
+
+
+def _jsonable(v: object) -> object:
+    if isinstance(v, (np.integer, np.floating)):
+        return v.item()
+    return v
+
+
+def _level_means_summary(
+    level_means: list[dict[str, Any]], response: str, kind: str | None = None
+) -> str:
+    what = "Least-squares (adjusted) mean" if kind == "adjusted" else "Mean"
+    lines = [f"{what} of {response!r} at each factor level (main effects)"]
+    for e in level_means:
+        cells = ", ".join(f"{m['level']}: {m['mean']:.4g}" for m in e["levels"])
+        lines.append(f"  {e['factor']:<12s} {cells}   (delta {e['delta']:.4g}, rank {e['rank']})")
+    return "\n".join(lines)
+
+
+def _rebuild_taguchi_design(wb: Workbook, factors: list[str]) -> Any:
+    """The TaguchiDesign a workbook was built from, or None if it cannot be rebuilt.
+
+    The factor order comes from the input specs (template_args is stored
+    key-sorted), so the arrays get the same column assignment as at `new`.
+    """
+    from discopt.doe import taguchi_design
+
+    args = wb.template_args()
+    lv = args.get("levels") or {}
+    nz = args.get("noise_levels") or {}
+    try:
+        return taguchi_design(
+            {f: lv[f] for f in factors if f in lv},
+            {f: nz[f] for f in factors if f in nz} or None,
+            inner=args.get("inner_array"),
+            outer=args.get("outer_array") if nz else None,
+            replicates=int(args.get("replicates") or 1),
+            seed=0,
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _taguchi_anova(
+    wb: Workbook,
+    completed: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    factors: list[str],
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """S/N analysis of a Taguchi workbook, plus an ANOVA of the raw response.
+
+    The signal-to-noise response tables are the primary result: they pick
+    the control levels least sensitive to the noise. The ANOVA of the
+    individual responses (control and noise factors as main effects) is
+    reported alongside when the data leave residual degrees of freedom.
+    """
+    from discopt.doe import anova_report, taguchi_analysis
+
+    args = wb.template_args()
+    response = wb.response_name()
+    control = [f for f in factors if f in (args.get("levels") or {})]
+    kind = str(params.get("sn_kind") or args.get("sn_kind") or "larger")
+    if kind not in _SN_KINDS:
+        raise DoEError(f"unknown S/N kind {kind!r}; choose from {list(_SN_KINDS)}")
+    import warnings
+
+    design = _rebuild_taguchi_design(wb, factors)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if design is not None:
+            # With the design, a missing control setting is named rather than
+            # merely counted.
+            ta = taguchi_analysis(rows, response, kind=kind, design=design)
+        else:
+            ta = taguchi_analysis(
+                rows, response, kind=kind, factors=control, levels=args.get("levels") or None
+            )
+    notes = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+
+    def _f(v: Any) -> Any:
+        return float(v) if isinstance(v, (int, float, np.floating)) else v
+
+    table = None
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            table = anova_report(
+                rows,
+                response=response,
+                factors=factors,
+                interactions=params.get("interactions") or None,
+                include_replicate=bool(params.get("include_replicate")),
+            )
+        notes += [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+    except ValueError as e:
+        notes.append(f"no ANOVA of the raw response: {e}")
+    summary = ta.summary()
+    if table is not None:
+        summary += "\n\nANOVA of the individual responses\n" + table.summary()
+    if notes:
+        summary += "\n\n" + "\n".join(f"note: {n}" for n in notes)
+    return {
+        "workbook_path": str(wb.path),
+        "response": response,
+        "n_observations": len(rows),
+        "grand_mean": float(ta.grand_mean),
+        "balanced": table.balanced if table is not None else True,
+        "rows": [
+            {"source": r.source, "ss": r.ss, "df": r.df, "ms": r.ms, "f": r.f, "p": r.p}
+            for r in (table.rows if table is not None else [])
+        ],
+        "effects": None,
+        "taguchi": {
+            "kind": kind,
+            "control_factors": control,
+            "grand_sn": float(ta.grand_sn),
+            "best_levels": {f: _f(v) for f, v in ta.best_levels.items()},
+            "rank": dict(ta.rank),
+            "delta_sn": {f: float(v) for f, v in ta.delta_sn.items()},
+            "level_sn": {
+                f: [[_f(k), float(v)] for k, v in d.items()] for f, d in ta.level_sn.items()
+            },
+            "level_mean": {
+                f: [[_f(k), float(v)] for k, v in d.items()] for f, d in ta.level_mean.items()
+            },
+            "predicted_sn": float(ta.predict_sn()),
+            "predicted_mean": float(ta.predict_mean()),
+        },
+        "notes": notes,
+        "summary": summary,
     }
 
 
@@ -4277,6 +4889,7 @@ def _cmd_anova(args) -> int:
                 "workbook": args.workbook,
                 "include_replicate": args.include_replicate,
                 "interactions": interactions,
+                "sn_kind": getattr(args, "sn", None),
             }
         )
     except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, RuntimeError) as e:
@@ -5177,7 +5790,8 @@ def _build_doehlert_followup(
     if left_out_ids and operation == "add-factor":
         warnings.append(
             f"run(s) {left_out_ids} of {source.path} are not on the Doehlert lattice "
-            "(added by `extend`?) and were not carried over."
+            "(added by `extend`, or their values edited or rounded too far?) and were "
+            "not carried over."
         )
     parameter_names = basis_parameter_names(basis, len(names))
     return {
@@ -5248,6 +5862,7 @@ def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
                 f"--center names unknown factor(s) {unknown}; known: {list(design.factors)}"
             )
 
+    details["requested_center"] = {n: center[n] for n in design.factors if n in center}
     seed = wb.seed() + 1 if params.seed is None else int(params.seed)
     try:
         update = shift_doehlert(
@@ -5268,7 +5883,8 @@ def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
         elif params.to_best is not None and "lattice" in msg:
             msg = (
                 f"the best run (#{details['best_run_id']}) is not on the Doehlert lattice "
-                "(added by `extend`?), so the design cannot be centred on it. Pass "
+                "(added by `extend`, or its values edited or rounded by more than a "
+                "quarter of a level step?), so the design cannot be centred on it. Pass "
                 "--center with the nearest design point instead."
             )
         raise DoEError(msg) from e
@@ -5323,11 +5939,25 @@ def do_add_factor(params: DoehlertAddFactorParams) -> dict[str, Any]:
     )
 
 
+def _snapped_from(out: dict[str, Any]) -> str:
+    """The requested centre values that were moved onto the lattice, as text."""
+    requested = out.get("requested_center") or {}
+    moved = {
+        name: value
+        for name, value in requested.items()
+        if not math.isclose(float(value), out["new_center"][name], rel_tol=1e-9, abs_tol=1e-12)
+    }
+    return ", ".join(f"{k}={v:g}" for k, v in moved.items())
+
+
 def _print_doehlert_followup(out: dict[str, Any]) -> None:
     print(f"created workbook: {out['workbook_path']}  (from {out['previous_workbook']})")
     if out["operation"] == "shift":
         centre = ", ".join(f"{k}={v:g}" for k, v in out["new_center"].items())
         how = f"best run #{out['best_run_id']}" if "best_run_id" in out else "as given"
+        snapped = _snapped_from(out)
+        if snapped:
+            how += f", snapped from {snapped}"
         print(f"  moved to:      {centre}  ({how})")
     else:
         f = out["added_factor"]
@@ -5673,8 +6303,66 @@ def add_subparser(subparsers) -> None:
                 "--replicates",
                 type=int,
                 default=1,
-                help="Whole-design replications (default 1).",
+                help=(
+                    "Repeats of every (control, noise) cell (default 1)."
+                    if tmpl == "taguchi"
+                    else "Whole-design replications (default 1)."
+                ),
             )
+            if tmpl == "generalized-subset":
+                sp.add_argument(
+                    "--reduction",
+                    type=int,
+                    required=True,
+                    help="Fraction of the full factorial to keep is 1/REDUCTION.",
+                )
+                sp.add_argument(
+                    "--subset",
+                    type=int,
+                    action="append",
+                    default=None,
+                    help=(
+                        "Which of the REDUCTION complementary subsets to run (0-based, "
+                        "default 0; repeatable, each extra subset is a block)."
+                    ),
+                )
+            if tmpl in ("orthogonal-array", "taguchi"):
+                sp.add_argument(
+                    "--array",
+                    default=None,
+                    help=(
+                        "Taguchi name of the "
+                        + ("inner (control) " if tmpl == "taguchi" else "")
+                        + (
+                            "array, e.g. L9, or 'full' for every combination (default: the "
+                            "smallest array that fits, or the full factorial if smaller)."
+                            if tmpl == "taguchi"
+                            else "array, e.g. L9 or L18 (default: the smallest that fits)."
+                        )
+                    ),
+                )
+            if tmpl == "taguchi":
+                sp.add_argument(
+                    "--noise",
+                    action="append",
+                    type=_parse_levels_spec,
+                    default=None,
+                    help="Noise factor levels as NAME:L1,L2,... (repeatable).",
+                )
+                sp.add_argument(
+                    "--outer-array",
+                    default=None,
+                    help=(
+                        "Taguchi name of the outer (noise) array, or 'full' for every "
+                        "combination of the noise levels (default: the smaller of the two)."
+                    ),
+                )
+                sp.add_argument(
+                    "--sn",
+                    choices=_SN_KINDS,
+                    default="larger",
+                    help="Signal-to-noise ratio `anova` reports (default larger).",
+                )
         else:
             sp.add_argument(
                 "--input",
@@ -5936,7 +6624,10 @@ def add_subparser(subparsers) -> None:
     # --- anova ---
     p_anova = doe_sub.add_parser(
         "anova",
-        help="Run ANOVA on a completed Latin-family workbook.",
+        help=(
+            "Run ANOVA on a completed combinatorial workbook (Latin family, two-level "
+            "screening, mixed-level; Taguchi workbooks also get S/N tables)."
+        ),
     )
     p_anova.add_argument("workbook", help="Path to the .xlsx workbook.")
     p_anova.add_argument(
@@ -5949,6 +6640,12 @@ def add_subparser(subparsers) -> None:
         "--include-replicate",
         action="store_true",
         help="Treat the replicate column as a blocking factor.",
+    )
+    p_anova.add_argument(
+        "--sn",
+        choices=_SN_KINDS,
+        default=None,
+        help="Taguchi workbooks: the S/N ratio to use (default: the one chosen at `new`).",
     )
     _add_json(p_anova)
     p_anova.set_defaults(doe_func=_cmd_anova)

@@ -74,6 +74,9 @@ def test_templates_lists_all():
         "latin-square",
         "graeco-latin",
         "hyper-graeco-latin",
+        "generalized-subset",
+        "orthogonal-array",
+        "taguchi",
         "factorial-2level",
         "fractional-factorial",
         "plackett-burman",
@@ -1128,7 +1131,7 @@ def test_new_rejects_repeated_factor_names(tmp_path, capsys):
     out = tmp_path / "dup.xlsx"
     args = parser.parse_args(["doe", "new", "supersaturated", *factors, "-o", str(out)])
     assert cli.run(args) != 0
-    assert "repeated: F4" in capsys.readouterr().err
+    assert "factor 'F4' is given twice" in capsys.readouterr().err
     assert not out.exists()
 
 

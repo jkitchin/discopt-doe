@@ -24,8 +24,13 @@ question you are trying to answer.
 
 - **Space-filling and response surface** — Latin hypercube, central composite,
   Box-Behnken, Doehlert.
-- **Screening and blocking** — 2-level factorial, supersaturated (more
-  factors than runs), Latin / Graeco-Latin / hyper-Graeco-Latin squares.
+- **Screening and blocking** — 2-level factorial, fractional factorial,
+  Plackett-Burman, definitive screening, supersaturated (more factors than
+  runs), Latin / Graeco-Latin / hyper-Graeco-Latin squares.
+- **Mixed-level and robust design** — generalized subset designs and
+  orthogonal (Taguchi L-) arrays for factors with any number of levels, and
+  Taguchi robust designs: the control factors go in the factor table, the
+  noise factors in the *Noise factors* box (`lot: A, B; humidity: 30, 70`).
 - **Model-based optimal** — linear, 1-D polynomial, 2- and 3-factor response
   surface, and the three Scheffé mixture models, each designed by maximizing
   the chosen information criterion (D, A, E, or modified-E).
@@ -72,7 +77,12 @@ also works for a nonlinear fit, which reports intervals but no p-values —
 alongside the model's own Regression/Residual/Total ANOVA and R². "Do the mean
 responses differ across the levels of this factor?" is a different question,
 meaningful only for a design built out of levels, so the factor-level ANOVA is
-shown for the Latin-square family and 2-level factorials. Rows with no F-ratio
+shown for the Latin-square family, the 2-level screening designs and the
+mixed-level designs. The mixed-level designs also get a table of the mean
+response at each level, which still ranks the factors when an orthogonal array
+is saturated and leaves no residual to test against; a Taguchi design gets its
+signal-to-noise response table, the best level of each control factor and the
+predicted S/N there. Rows with no F-ratio
 have nothing to test and are left blank rather than marked insignificant.
 
 **Next Doehlert design.** A Doehlert workbook gets one more block after its

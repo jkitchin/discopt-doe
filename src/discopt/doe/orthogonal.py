@@ -435,8 +435,12 @@ def taguchi_design(
         Noise factors. Without them each control run is repeated
         ``replicates`` times and the S/N reflects plain replication error.
     inner, outer : str, optional
-        Taguchi names of the inner and outer arrays; default the smallest that
-        fit (see :func:`orthogonal_array_design`).
+        Taguchi names of the inner and outer arrays, or ``"full"`` for the
+        full factorial of those factors. By default the smallest array that
+        fits (see :func:`orthogonal_array_design`), or the full factorial when
+        that has fewer runs: one two-level noise factor gives a 2-run outer
+        array, not L4. The array used is ``inner.array`` / ``outer.array``
+        (``"full"`` for a full factorial).
     inner_columns, outer_columns : optional
         **1-based** column assignments, as in :func:`orthogonal_array_design`.
     replicates : int, default 1
@@ -465,10 +469,8 @@ def taguchi_design(
         raise ValueError(f"factor(s) {sorted(clash)} are both control and noise factors")
     # The arrays are crossed in their standard (unrandomized) order, so the
     # product array, and with it the seeded randomization below, is reproducible.
-    inner_d = _build_oa_design(control, inner, inner_columns, 1, None, randomize=False)
-    outer_d = (
-        _build_oa_design(noise, outer, outer_columns, 1, None, randomize=False) if noise else None
-    )
+    inner_d = _taguchi_array(control, inner, inner_columns)
+    outer_d = _taguchi_array(noise, outer, outer_columns) if noise else None
 
     def strip(d: OrthogonalArrayDesign) -> list[dict[str, object]]:
         return [{f: r[f] for f in d.factors} for r in d.rows]
@@ -490,6 +492,61 @@ def taguchi_design(
         noise_factors=noise_names,
         inner=inner_d,
         outer=outer_d,
+    )
+
+
+def _taguchi_array(
+    levels: Mapping[str, Sequence[object]],
+    name: str | None,
+    columns: Mapping[str, int] | Sequence[int] | None,
+) -> OrthogonalArrayDesign:
+    """One side of a product array, in standard (unrandomized) order.
+
+    ``name="full"`` asks for the full factorial. With no name and no column
+    assignment, the full factorial is also used when it is smaller than the
+    smallest catalogued array that fits, since crossing an oversized array
+    multiplies the waste by the other array's size.
+    """
+    names, lv = _validate_levels(levels)
+    n_full = math.prod(len(v) for v in lv)
+    if name is not None and name.strip().lower() in ("full", "full factorial"):
+        if columns is not None:
+            raise ValueError("column assignments do not apply to a full factorial")
+        if n_full > _MAX_FULL_FACTORIAL:
+            raise ValueError(
+                f"a full factorial of {', '.join(names)} has {n_full} runs, more than "
+                f"{_MAX_FULL_FACTORIAL}; name an orthogonal array instead"
+            )
+        return _full_factorial_array(names, lv)
+    if name is None and columns is None:
+        # Only when an array fits and the full factorial is smaller than it.
+        # When no array fits, _smallest_array's error (which points to
+        # generalized_subset_design) is the right answer: the full factorial
+        # can be astronomically large (2**70 rows for 70 two-level factors).
+        info, _ = _smallest_array([len(v) for v in lv])
+        if n_full < info.runs:
+            return _full_factorial_array(names, lv)
+    return _build_oa_design(levels, name, columns, 1, None, randomize=False)
+
+
+# An explicit "full" side of a product array is refused above this many runs,
+# rather than enumerated until memory runs out.
+_MAX_FULL_FACTORIAL = 100_000
+
+
+def _full_factorial_array(
+    names: tuple[str, ...], lv: list[tuple[object, ...]]
+) -> OrthogonalArrayDesign:
+    rows: list[dict[str, object]] = []
+    for i, combo in enumerate(itertools.product(*lv)):
+        rows.append({**dict(zip(names, combo)), "replicate": 0, "run_order": i})
+    return OrthogonalArrayDesign(
+        factors=names,
+        levels=tuple(lv),
+        rows=rows,
+        array="full",
+        columns=tuple(range(1, len(names) + 1)),
+        assignment=("column",) * len(names),
     )
 
 

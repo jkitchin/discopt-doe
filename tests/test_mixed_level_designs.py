@@ -722,3 +722,36 @@ def test_no_warning_when_array_is_smaller_or_explicit():
         orthogonal_array_design({"a": [0, 1, 2], "b": [0, 1, 2]})  # L9 == full factorial
         # An explicitly requested array is the caller's choice.
         orthogonal_array_design({"a": [0, 1, 2], "b": [0, 1, 2, 3]}, array="L16b")
+
+
+def test_taguchi_uses_the_full_factorial_when_it_is_smaller():
+    """One 2-level noise factor: a 2-run outer array, not L4 (which would double
+    the runs and warn about being larger than the full factorial)."""
+    import warnings
+
+    control = {"T": [50, 65, 80], "P": [1, 2, 3]}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        d = taguchi_design(control, {"lot": ["L1", "L2"]}, seed=0)
+    assert d.inner.array == "L9" and d.outer.array == "full"
+    assert len(d) == 18 and [r["lot"] for r in d.outer.rows] == ["L1", "L2"]
+    # Three 2-level noise factors still use L4 (4 runs < 8).
+    assert taguchi_design(control, {f"N{i}": [0, 1] for i in range(3)}).outer.array == "L4"
+    # Asked for explicitly, on either side; an explicit array is honoured.
+    full = taguchi_design(control, {"lot": ["L1", "L2"]}, inner="full")
+    assert full.inner.array == "full" and len(full.inner.rows) == 9
+    assert len(taguchi_design(control, {"lot": ["a", "b"]}, outer="L4")) == 36
+    with pytest.raises(ValueError, match="full factorial"):
+        taguchi_design(control, {"lot": ["a", "b"]}, outer="full", outer_columns=[1])
+
+
+def test_taguchi_full_factorial_fallback_is_bounded():
+    """The full-factorial fallback applies only when an array fits and the full
+    factorial is smaller. When no array fits, the catalogue error stands instead
+    of enumerating 13**3 (or 2**70) combinations; an explicit "full" is capped."""
+    with pytest.raises(ValueError, match="no catalogued orthogonal array"):
+        taguchi_design({k: range(13) for k in "abc"}, {"N": ["lo", "hi"]})
+    with pytest.raises(ValueError, match="no catalogued orthogonal array"):
+        taguchi_design({f"x{i}": [0, 1] for i in range(70)}, {"N": ["lo", "hi"]})
+    with pytest.raises(ValueError, match="more than 100000; name an orthogonal array"):
+        taguchi_design({f"x{i}": [0, 1] for i in range(20)}, {"N": [0, 1]}, inner="full")

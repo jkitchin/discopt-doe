@@ -34,16 +34,28 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   discopt doe foldover c.xlsx                  # mirror a 2-level screening design to de-alias it
   discopt doe shift c.xlsx -o d.xlsx --to-best max         # move a Doehlert design onto its best run
   discopt doe add-factor c.xlsx -o d.xlsx --input S:10:30  # add a factor to a Doehlert design
-  discopt doe anova c.xlsx                     # ANOVA for Latin-family designs
+  discopt doe anova c.xlsx                     # ANOVA for level designs (Latin, screening, mixed-level; Taguchi S/N tables)
   discopt doe screen c.xlsx                    # Lasso factor selection (supersaturated designs)
   discopt doe optimize c.xlsx --batch-size 4  # one active-learning round (surrogate + acquisition)
   discopt doe gui c.xlsx                       # Streamlit GUI (needs discopt-doe[gui])
   ```
-  Some classical designs are Python-only: mixed-level fractions
-  (`generalized_subset_design`, `orthogonal_array_design`), Taguchi robust
-  designs (`taguchi_design` + `taguchi_analysis(rows, y, kind=..., design=tg)`
-  for S/N ratios), split-plot and blocked factorials. Analyse multi-level
-  designs with `anova_report`, not `effects_estimates` (a two-level tool).
+  Mixed-level fractions and Taguchi robust designs are templates too (Python:
+  `generalized_subset_design`, `orthogonal_array_design`, `taguchi_design` +
+  `taguchi_analysis(rows, y, kind=..., design=tg)` for S/N ratios):
+  ```bash
+  discopt doe new generalized-subset -o g.xlsx --levels cat:A,B,C --levels solv:w,x,y,z --reduction 2 [--subset 0 --subset 1]
+  discopt doe new orthogonal-array -o o.xlsx --levels T:50,65,80 --levels cat:A,B,C [--array L9]
+  discopt doe new taguchi -o t.xlsx --levels T:50,65,80 --levels P:1,2,3 --noise lot:L1,L2 --sn nominal
+  discopt doe anova t.xlsx [--sn larger]       # S/N response table + best levels + ANOVA
+  ```
+  A Taguchi workbook needs `--noise` factors or `--replicates >= 2`; the example
+  above is 18 runs (L9 crossed with the 2-run full factorial of `lot`).
+  `--array`/`--outer-array full` forces a full factorial side. `new` refuses a
+  GSD whose runs cannot estimate every main effect (e.g. a two-factor GSD); for
+  a non-orthogonal GSD `anova` reports adjusted (least-squares) level means and
+  says so in its `notes`. Split-plot
+  and blocked factorials are Python-only. Analyse multi-level designs with
+  `anova`/`anova_report`, not `effects_estimates` (a two-level tool).
   Recommend the CLI when the user mentions a spreadsheet/workbook, a screening
   design (factorial, Latin square, response surface, mixture/Scheffé), a
   space-filling design (see below), or active-learning/Bayesian optimization

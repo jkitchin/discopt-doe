@@ -370,6 +370,21 @@ const OPTION_SPECS = {
   },
   tolerances: { label: "Target tolerances (name=SE, ...)", type: "text", value: "" },
   relative_precision: { label: "Tolerances relative to the value", type: "check", value: false },
+  reduction: { label: "Reduction (keep 1/R of the runs)", type: "number", value: 2, min: 2 },
+  subsets: { label: "Subsets to run (e.g. 0 or 0, 1)", type: "text", value: "0" },
+  array: { label: "Array (blank = smallest that fits, e.g. L9)", type: "text", value: "" },
+  outer_array: { label: "Outer array (blank = smallest)", type: "text", value: "" },
+  noise: {
+    label: "Noise factors (e.g. lot: A, B; humidity: 30, 70)",
+    type: "text",
+    value: "lot: A, B",
+  },
+  sn_kind: {
+    label: "Signal-to-noise ratio",
+    type: "select",
+    value: "larger",
+    options: ["larger", "smaller", "nominal", "nominal_variance"],
+  },
   optimize: {
     label: "Space-filling criterion",
     type: "select",
@@ -565,12 +580,61 @@ function fittedEquation(model, parameters) {
 
 // Templates that compare level means rather than fitting a model; `do_fit`
 // rejects them, and that is the expected outcome, not a failure.
-const COMBINATORIAL = ["latin-square", "graeco-latin", "hyper-graeco-latin"];
+const COMBINATORIAL = [
+  "latin-square",
+  "graeco-latin",
+  "hyper-graeco-latin",
+  "generalized-subset",
+  "orthogonal-array",
+  "taguchi",
+];
 
 const ALPHA = 0.05;
 const YES = "✓ yes";
 const NO = "✗ no";
 const VERDICT_CLASS = { [YES]: "yes", [NO]: "no" };
+
+const SN_LABEL = {
+  larger: "larger-the-better",
+  smaller: "smaller-the-better",
+  nominal: "nominal-the-best",
+  nominal_variance: "nominal-the-best (variance only)",
+};
+
+/** Taguchi's two response tables (S/N and mean) and the best settings. */
+function taguchiBlock(tg, response) {
+  const wrap = document.createElement("div");
+  const heading = document.createElement("h4");
+  heading.textContent = `Signal-to-noise for ${SN_LABEL[tg.kind] ?? tg.kind} (higher S/N is better)`;
+  wrap.appendChild(heading);
+  const means = Object.fromEntries(
+    Object.entries(tg.level_mean).map(([f, pairs]) => [f, Object.fromEntries(pairs)]),
+  );
+  const rows = tg.control_factors.map((f) => ({
+    factor: f,
+    "S/N by level (dB)": tg.level_sn[f].map(([lvl, v]) => `${lvl}: ${num(v)}`).join(" · "),
+    [`mean ${response} by level`]: tg.level_sn[f]
+      .map(([lvl]) => `${lvl}: ${num(means[f]?.[lvl])}`)
+      .join(" · "),
+    "S/N delta": tg.delta_sn[f],
+    rank: tg.rank[f],
+    best: tg.best_levels[f],
+  }));
+  dataTable(
+    wrap,
+    ["factor", "S/N by level (dB)", `mean ${response} by level`, "S/N delta", "rank", "best"],
+    rows,
+  );
+  const p = document.createElement("p");
+  p.className = "hint";
+  p.textContent =
+    `Best setting: ${tg.control_factors.map((f) => `${f} = ${tg.best_levels[f]}`).join(", ")}. ` +
+    `Predicted S/N there ${num(tg.predicted_sn)} dB (average ${num(tg.grand_sn)} dB), ` +
+    `predicted mean ${num(tg.predicted_mean)}. The prediction assumes the factors act ` +
+    "additively; run that setting to confirm it.";
+  wrap.appendChild(p);
+  return wrap;
+}
 
 /** The verdict for one p-value. Rows with no F-ratio have nothing to test,
  *  and get an em dash rather than a red cross. */
@@ -657,7 +721,17 @@ async function generate() {
       (out.design_quality
         ? ` · E(s²) efficiency <strong>${num(out.design_quality.efficiency)}</strong>` +
           ` (1 = provably optimal; the bound is not always attainable), largest column overlap |s| = ${out.design_quality.max_abs_s}`
-        : "");
+        : "") +
+      // The orthogonal array the runs came from (the inner and outer arrays
+      // of a Taguchi design), and anything the design itself warned about.
+      (out.array ? ` · array <strong>${escapeHtml(out.array)}</strong>` : "") +
+      (out.inner_array
+        ? ` · inner array <strong>${escapeHtml(out.inner_array)}</strong>` +
+          (out.outer_array ? ` × outer <strong>${escapeHtml(out.outer_array)}</strong>` : "")
+        : "") +
+      (out.warnings ?? [])
+        .map((w) => `<br><span class="hint">⚠ ${escapeHtml(w)}</span>`)
+        .join("");
     table($("design-table"), ["run_id", ...factorNames], out.designs, num);
     // The equation the design is built to estimate — the same one the fit in
     // step 2 reports coefficients for.
@@ -1269,15 +1343,52 @@ async function runAnalyses(out, pending, diag) {
             dataTable(el, ["source", "ss", "df", "ms", "f", "p", "significant"], rows, {
               cellClass: (v, c) => (c === "significant" ? (VERDICT_CLASS[v] ?? "") : ""),
             });
-          } else {
+          } else if (anova.taguchi) {
+            // The S/N tables below do not need the raw-response ANOVA; the
+            // notes say why it could not run.
             el.appendChild(
-              note("No ANOVA for a saturated design", [
-                "Every run went into estimating an effect, so there is no residual to test " +
-                  "against. The effects below are judged against Lenth's pseudo standard " +
-                  "error instead, which assumes most effects are inert.",
+              note("No ANOVA of the individual responses", [
+                "The signal-to-noise analysis below does not depend on it; the notes at the " +
+                  "end say why it could not run.",
               ]),
             );
+          } else {
+            el.appendChild(
+              note(
+                "No ANOVA for a saturated design",
+                anova.effects?.length
+                  ? [
+                      "Every run went into estimating an effect, so there is no residual to " +
+                        "test against. The effects below are judged against Lenth's pseudo " +
+                        "standard error instead, which assumes most effects are inert.",
+                    ]
+                  : [
+                      "Every run went into estimating an effect, so there is no residual to " +
+                        "test against. The level means below still rank the factors; " +
+                        "replicate the design, or leave a column of the array empty, to test them.",
+                    ],
+              ),
+            );
           }
+          if (anova.taguchi) el.appendChild(taguchiBlock(anova.taguchi, anova.response));
+          if (anova.level_means?.length) {
+            const heading = document.createElement("h4");
+            heading.textContent =
+              anova.level_means_kind === "adjusted"
+                ? "Mean response at each level (least-squares adjusted)"
+                : "Mean response at each level";
+            el.appendChild(heading);
+            const rows = anova.level_means.map((e) => ({
+              factor: e.factor,
+              "level means": e.levels.map((m) => `${m.level}: ${num(m.mean)}`).join(" · "),
+              delta: e.delta,
+              rank: e.rank,
+            }));
+            dataTable(el, ["factor", "level means", "delta", "rank"], rows);
+          }
+          // Caveats the analysis raised (non-orthogonal factors, missing or
+          // unequal Taguchi settings, why an ANOVA could not run).
+          if (anova.notes?.length) el.appendChild(note("Notes on this analysis", anova.notes));
           if (anova.effects?.length) {
             const heading = document.createElement("h4");
             heading.textContent = "Effect estimates (high minus low)";

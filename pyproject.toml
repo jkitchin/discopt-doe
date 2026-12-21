@@ -81,6 +81,7 @@ dev = [
     "pre-commit>=3",
     # `make lint` runs `uv run ruff`; without this pin it silently used any ruff
     # on PATH. Keep it equal to the ruff-pre-commit `rev` that CI's lint job runs.
+    # tests/test_tooling.py fails if the two drift apart.
     "ruff==0.15.13",
 ]
 
