@@ -686,6 +686,10 @@ def doehlert_design(
     Doehlert, D. H. (1970). Uniform shell designs. *Journal of the Royal
     Statistical Society, Series C*, 19(3), 231–239.
 
+    Doehlert, D. H., & Klee, V. L. (1972). Experimental designs through level
+    reduction of the d-dimensional cuboctahedron. *Discrete Mathematics*, 2(4),
+    309–334. doi:10.1016/0012-365X(72)90011-8 (the 5/7/3 level structure).
+
     Examples
     --------
     >>> d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0)}, center_points=1)
@@ -988,6 +992,18 @@ def shift_doehlert(
     -------
     DoehlertUpdate
 
+    References
+    ----------
+    Ferreira, S. L. C., dos Santos, W. N. L., Quintella, C. M., Neto, B. B., &
+    Bosque-Sendra, J. M. (2004). Doehlert matrix: a chemometric tool for
+    analytical chemistry -- review. *Talanta*, 63(4), 1061–1067.
+    doi:10.1016/j.talanta.2004.01.015 (displacing the design and adding
+    factors).
+
+    Doehlert, D. H., & Klee, V. L. (1972). Experimental designs through level
+    reduction of the d-dimensional cuboctahedron. *Discrete Mathematics*, 2(4),
+    309–334. doi:10.1016/0012-365X(72)90011-8.
+
     Examples
     --------
     >>> d = doehlert_design({"T": (300.0, 400.0), "P": (1.0, 5.0)}, center_points=1)
@@ -1101,6 +1117,18 @@ def add_doehlert_factor(
     -------
     DoehlertUpdate
         ``offset`` is all zeros.
+
+    References
+    ----------
+    Ferreira, S. L. C., dos Santos, W. N. L., Quintella, C. M., Neto, B. B., &
+    Bosque-Sendra, J. M. (2004). Doehlert matrix: a chemometric tool for
+    analytical chemistry -- review. *Talanta*, 63(4), 1061–1067.
+    doi:10.1016/j.talanta.2004.01.015 (displacing the design and adding
+    factors).
+
+    Doehlert, D. H., & Klee, V. L. (1972). Experimental designs through level
+    reduction of the d-dimensional cuboctahedron. *Discrete Mathematics*, 2(4),
+    309–334. doi:10.1016/0012-365X(72)90011-8.
 
     Examples
     --------

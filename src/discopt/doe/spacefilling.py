@@ -394,7 +394,7 @@ def _maxpro_continuous(unit: np.ndarray, maxiter: int = 500) -> np.ndarray:
     ``L_ij = -2 sum_l log|x_il - x_jl|``; its gradient with respect to
     ``x_il`` is ``-2 sum_j w_ij / (x_il - x_jl)`` with softmax weights
     ``w_ij``. Runs are free to leave their Latin strata, which lowers the
-    criterion further (Joseph, Gul & Ba 2015, Section 3).
+    criterion further (Joseph, Gul & Ba 2015).
     """
     from scipy.optimize import minimize
 

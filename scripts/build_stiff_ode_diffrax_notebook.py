@@ -202,7 +202,7 @@ information about $k_1$. That is a property of the design, not of the solver.
 ## 3. Robertson kinetics
 
 The Robertson problem is the classic stiff chemical kinetics test
-{cite:p}`HairerWanner1996`:
+{cite:p}`Robertson1966,HairerWanner1996`:
 
 $$
 \begin{aligned}
@@ -424,6 +424,7 @@ md(
 - {cite:t}`Tsitouras2011`: the `Tsit5` Runge-Kutta pair.
 - {cite:t}`HairerWanner1996`: stiff problems, implicit Runge-Kutta methods
   and the Robertson problem.
+- {cite:t}`Robertson1966`: the original reaction scheme and rate constants.
 """
 )
 

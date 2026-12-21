@@ -91,7 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs it is skipped with a warning unless `polish_iter=` is given. CLI:
   `discopt doe new maxpro [--latin] [--polish-iter K]` and
   `latin-hypercube --optimize maxpro`.
-- **Uniform designs** (Fang & Wang; Fang, Lin, Winker & Zhang 2000,
+- **Uniform designs** (Fang 1980; Wang & Fang 1981; Fang, Lin, Winker & Zhang 2000,
   doi:10.1080/00401706.2000.10486045). `uniform_design(factors, n, levels=q,
   discrepancy=...)` builds a U-type design, each factor on `q` equally spaced
   levels used equally often, with minimum centred, wrap-around or mixture
@@ -273,6 +273,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before this, `make lint` used any ruff on `PATH` and could disagree with CI.
   `tests/test_tooling.py` checks that the pin, the pre-commit `rev` and `uv.lock`
   agree.
+- The packaged skill's body is now under the Agent Skills 5k-token
+  recommendation (~4.7k, was ~6.7k). The detailed workbook-CLI guidance and the
+  Doehlert, space-filling and supersaturated details moved to
+  `skill/references/workbook-cli.md` and `skill/references/classical-designs.md`,
+  which the skill names by relative path. `discopt-doe-install-skill` installs
+  them as `skills/discopt-doe/references/*.md`, the repo exposes them to
+  knowhow as file symlinks, and `tests/test_skill_coverage.py` counts them.
 
 ### Fixed
 - `discopt doe new` and the browser app silently kept only the last of two
@@ -339,6 +346,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   says that its Doehlert move goes only to the best run with no hard limits.
   A duplicate bibliography entry for Franceschini & Macchietto (2008) was
   merged.
+- Citations: uniform designs are attributed to Fang 1980; Wang & Fang 1981
+  (skill, `doe-expert`, docs, uniform notebook) instead of "Fang & Wang" with
+  no year. The Robertson problem cites Robertson (1966) alongside Hairer &
+  Wanner, whose entry now has its subtitle, edition, series volume and ISBN.
+  "10 runs per factor" cites Loeppky, Sacks & Welch (2009). The docs and skill
+  say MaxPro takes continuous factors only (the nominal-factor extension of
+  Joseph, Gul & Ba 2020 is not implemented). The Doehlert docstrings cite
+  Doehlert & Klee (1972) and, for `shift_doehlert` / `add_doehlert_factor`,
+  Ferreira et al. (2004). The MaxPro polish no longer cites an unverified
+  section number of Joseph, Gul & Ba (2015).
 
 ### Tests
 - `tests/test_skill_coverage.py`: every name in `discopt.doe.__all__` must be mentioned in the packaged skill or an agent (result types are allowlisted), and the skill's `description` must fit the 1024-character spec; the skill and `doe-expert` now cover Doehlert designs, mixed-level and orthogonal-array helpers, diffrax ODE integration, `scale_by_chi2` and the `seed=` rule.
