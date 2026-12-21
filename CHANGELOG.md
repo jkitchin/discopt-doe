@@ -8,16 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- `optimal_experiment` now refines a design on a `method="diffrax"` ODE model.
-  scipy's default finite-difference step (1.5e-8, absolute) measured the adaptive
-  solver's error rather than the slope, so the refinement returned its start
-  (Robertson kinetics: a sampling time stayed at 400 s; the optimum is near 925 s).
-  Such models are now refined in bounds-normalized coordinates with central
-  differences at a step of 1-2 times `sqrt(rtol)` of the range (#93). The same
-  applies to the other design refinements: `batch_optimal_experiment(strategy="joint")`
-  (a Robertson stack started at [2548, 1080] s did not move), `discriminate_design`,
-  `discriminate_compound`, `robust_optimal_experiment` and the point refinement of
-  `approximate_targeted_design`.
+- `optimal_experiment` and `batch_optimal_experiment` now refine a design on a
+  `method="diffrax"` ODE model. scipy's default finite-difference step (1.5e-8,
+  absolute) measured the adaptive solver's error rather than the slope, so the
+  refinement returned its start (Robertson kinetics: a sampling time stayed at
+  400 s; the optimum is near 925 s). The refinement now follows an exact gradient:
+  JAX differentiates the sensitivities with respect to the design inputs, through
+  the ODE solve, and the criterion's derivative is in closed form. This applies to
+  every explicit model and every criterion, including targets and prediction
+  regions. Models with constraints or implicit states, which have no such
+  gradient, are still differenced (#93). The searches with no exact gradient,
+  `discriminate_design`, `discriminate_compound`, `robust_optimal_experiment` and the
+  point refinement of `approximate_targeted_design`, now difference a diffrax model
+  the same way: central differences at `sqrt(rtol)` of each input's range.
+- `optimal_experiment` with design constraints could return an unrefined start: a
+  refinement that ended slightly infeasible displaced the feasible ones and was then
+  dropped. Infeasible refinements are now skipped, and a constrained search is
+  restarted from its result while that helps, since SLSQP stalls on the kink of a
+  constraint such as `max(times) <= limit`.
 - `level_means` returns least-squares (adjusted) means whenever the level counts are
   unequal (with two or more factors), not only when frequencies are non-proportional. With the dummy levels of
   an orthogonal array, plain means carry a constant offset per factor (#91).

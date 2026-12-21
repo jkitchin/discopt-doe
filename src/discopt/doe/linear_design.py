@@ -41,6 +41,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
+from discopt.doe._design_gradient import SOFT_MAX_POWER
 from discopt.doe._seed import IntSeedLike, normalize_seed
 
 # Criterion names. These are the same string values as
@@ -529,7 +530,7 @@ class DesignRegion:
             return np.inf
         return val if np.isfinite(val) and val >= 0 else np.inf
 
-    def soft_max_variance(self, fim: np.ndarray, q: float = 32.0) -> float:
+    def soft_max_variance(self, fim: np.ndarray, q: float = SOFT_MAX_POWER) -> float:
         """Smooth upper-envelope of the variances, ``(mean v^q)^(1/q)``.
 
         A differentiable stand-in for :meth:`max_variance` that the local

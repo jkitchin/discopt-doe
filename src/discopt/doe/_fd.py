@@ -1,13 +1,17 @@
-"""Finite-difference settings for design searches on adaptive-solver models.
+"""Finite differences for design searches on adaptive-solver models.
 
 An ODE experiment integrated with ``method="diffrax"`` has a criterion that is
 smooth only down to the solver's error tolerance. scipy's default
 finite-difference step (``1.5e-8``, absolute) then measures that error rather
 than the slope: on a Robertson sampling time in ``[1, 4000]`` s the difference
 quotient was 2.06 against a true 5.5e-4, and the refinement stopped at its
-start. :func:`minimize_in_box` runs such searches in a rescaled box with central
-differences at a step above the noise; for every other model it is plain
-:func:`scipy.optimize.minimize`.
+start.
+
+``optimal_experiment`` and the joint batch follow an exact JAX gradient
+instead (``discopt.doe.design._DesignSearch``). The searches that have no such
+gradient (discrimination, robust and certificate refinements) go through
+:func:`minimize_in_box`, which differences the same way that class's fallback
+does; for every other model it is plain :func:`scipy.optimize.minimize`.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from scipy.optimize import minimize
 
 
 def adaptive_fd_step(*experiments: Any) -> float | None:
-    """Relative finite-difference step for the experiments, or ``None``.
+    """Finite-difference step, as a fraction of each input's range, or ``None``.
 
     ``None`` when no experiment uses an adaptive solver (its criterion is
     smooth to round-off). Otherwise ``sqrt(rtol)`` of the loosest such solver,
@@ -57,13 +61,13 @@ def minimize_in_box(
     """``scipy.optimize.minimize``, with a noise-aware gradient when ``fd_eps`` is set.
 
     With ``fd_eps`` (from :func:`adaptive_fd_step`) and no analytic ``jac``,
-    every variable with a finite box ``[lo, hi]`` is searched over ``[1, 2]``
-    instead, and the gradient (of the objective and of the constraints) is a
-    central difference with ``finite_diff_rel_step=fd_eps``. scipy scales a
-    relative step by ``|z|``, so in ``[1, 2]`` the step is 1-2 times ``fd_eps``
-    of the range everywhere, also next to the lower bound. Variables without a
-    finite box (an epigraph variable) are left as they are. The returned
-    ``res.x`` is in the original coordinates.
+    every variable with a finite box ``[lo, hi]`` is searched over ``[0, 1]``,
+    and the gradients of the objective and of the constraints are central
+    differences (one-sided at a bound) at the absolute step ``fd_eps``: a fixed
+    fraction of the range, also next to the lower bound, where scipy's own
+    relative step would vanish. A variable without a finite box (an epigraph
+    variable) keeps its units and is differenced at ``fd_eps * max(1, |v|)``.
+    The returned ``res.x`` is in the original coordinates.
     """
     cons = list(constraints)
     if fd_eps is None or jac is not None:
@@ -75,44 +79,59 @@ def minimize_in_box(
         return minimize(fun, np.asarray(x0, dtype=float), **kw)
 
     n = len(bounds)
-    shift = np.zeros(n)
-    scale = np.ones(n)
     lo = np.full(n, -np.inf)
     hi = np.full(n, np.inf)
+    span = np.ones(n)
+    boxed = np.zeros(n, dtype=bool)
     z_bounds: list[tuple[float | None, float | None]] = []
     for i, (a, b) in enumerate(bounds):
         if a is not None and b is not None and np.isfinite(a) and np.isfinite(b) and b > a:
-            scale[i] = float(b) - float(a)
-            shift[i] = float(a) - scale[i]  # x = a + (z - 1) * span
-            lo[i], hi[i] = float(a), float(b)
-            z_bounds.append((1.0, 2.0))
+            lo[i], hi[i], span[i], boxed[i] = float(a), float(b), float(b) - float(a), True
+            z_bounds.append((0.0, 1.0))
         else:
             z_bounds.append((a, b))
+    z_lo = np.array([-np.inf if b[0] is None else float(b[0]) for b in z_bounds])
+    z_hi = np.array([np.inf if b[1] is None else float(b[1]) for b in z_bounds])
 
     def to_x(z: np.ndarray) -> np.ndarray:
-        return np.clip(shift + scale * np.asarray(z, dtype=float), lo, hi)
+        z = np.asarray(z, dtype=float)
+        return np.where(boxed, np.clip(lo + z * span, lo, hi), z)
 
-    z0 = (np.asarray(x0, dtype=float) - shift) / scale
+    def difference(f: Callable[[np.ndarray], float]) -> Callable[[np.ndarray], np.ndarray]:
+        def grad(z: np.ndarray) -> np.ndarray:
+            z = np.asarray(z, dtype=float)
+            g = np.zeros(n)
+            for k in range(n):
+                h = fd_eps if boxed[k] else fd_eps * max(1.0, abs(z[k]))
+                up, down = z.copy(), z.copy()
+                up[k], down[k] = min(z[k] + h, z_hi[k]), max(z[k] - h, z_lo[k])
+                if up[k] > down[k]:
+                    g[k] = (f(to_x(up)) - f(to_x(down))) / (up[k] - down[k])
+            return g
+
+        return grad
+
+    z0 = np.where(boxed, (np.asarray(x0, dtype=float) - lo) / span, np.asarray(x0, dtype=float))
     kw = {
         "method": method,
         "bounds": z_bounds,
-        "jac": "3-point",
-        "options": {**(options or {}), "finite_diff_rel_step": fd_eps},
+        "jac": difference(fun),
+        "options": options,
     }
+
+    def chain(j: Callable[[np.ndarray], Any]) -> Callable[[np.ndarray], np.ndarray]:
+        """An analytic constraint Jacobian, in the search coordinates."""
+        return lambda z: np.asarray(j(to_x(z)), dtype=float) * np.where(boxed, span, 1.0)
+
     if cons:
         kw["constraints"] = [
-            {**c, "fun": (lambda z, f=c["fun"]: f(to_x(z)))} for c in cons if "jac" not in c
-        ] + [
             {
                 **c,
                 "fun": (lambda z, f=c["fun"]: f(to_x(z))),
-                "jac": (lambda z, g=c["jac"]: np.asarray(g(to_x(z))) * scale),
+                "jac": chain(c["jac"]) if "jac" in c else difference(c["fun"]),
             }
             for c in cons
-            if "jac" in c
         ]
     res = minimize(lambda z: fun(to_x(z)), z0, **kw)
     res.x = to_x(np.asarray(res.x))
-    if getattr(res, "jac", None) is not None:
-        res.jac = np.asarray(res.jac, dtype=float) / scale
     return res

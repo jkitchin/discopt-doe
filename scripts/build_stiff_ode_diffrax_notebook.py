@@ -381,9 +381,12 @@ through the fast transient, so every response is NaN and the check returns
 
 Everything in `discopt.doe` that takes an experiment works with
 `method="diffrax"`. A sampling time can be a continuous design variable,
-because `diffrax` steps exactly onto each sampling time. For the decay model
-with a single sample, the D-optimal time maximizes $t^2 e^{-2kt}$, which is
-$t = 1/k = 2$.
+because `diffrax` steps exactly onto each sampling time. The search
+follows an exact gradient: JAX differentiates the sensitivities with respect to
+the sampling time, through the ODE solve.
+
+For the decay model with a single sample, the D-optimal time maximizes
+$t^2 e^{-2kt}$, which is $t = 1/k = 2$.
 """
 )
 

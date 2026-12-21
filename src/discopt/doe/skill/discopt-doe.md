@@ -171,7 +171,9 @@ systems) uses `n_steps` fixed steps; `method="diffrax"` (prototype; needs
 `pip install 'discopt-doe[diffrax]'`) integrates adaptively with error control
 (`solver="kvaerno5"` default, or `tsit5`/`dopri5`/... for non-stiff systems;
 `rtol`, `atol`, `max_steps`). Expect the FIM 10-100x less accurate than
-`rtol`, and run `exp.check_accuracy(theta)` before trusting a design.
+`rtol`, and run `exp.check_accuracy(theta)` before trusting a design. Design
+searches follow an exact gradient through the solve, so a sampling time is safe to
+optimize with any `method`.
 
 ### 1b. Decide what the user needs to know
 

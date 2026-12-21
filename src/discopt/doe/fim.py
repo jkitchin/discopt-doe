@@ -26,7 +26,7 @@ import dataclasses
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -344,6 +344,8 @@ class _FIMKernel:
     batch_jac: Callable
     signature: Any = None
     values: Callable | None = None
+    # (x_flat, tangents) -> (J, dJ along each tangent), over the parameter columns.
+    jac_tangents: Callable | None = None
 
     def x_flat(self, param_values, design_values):
         """``x*`` for one design, or ``None`` on a shape mismatch / missing value."""
@@ -523,6 +525,23 @@ def _fim_kernel(experiment: Experiment, param_values: dict[str, float]) -> _FIMK
     return kernel
 
 
+def _jacobian_with_tangents(jacobian: Callable) -> Callable:
+    """Jitted ``(x, T, *args) -> (J(x), dJ[k] = J'(x) T[k])`` for ``jacobian(x, *args)``.
+
+    Forward mode: a design has few inputs, and forward-over-forward was the
+    cheapest nesting to compile and run on an ODE model (it also needs no
+    reverse pass through the integrator).
+    """
+    jax, _ = _require_jax()
+
+    def evaluate(x, tangents, *args):
+        return jax.vmap(
+            lambda t: jax.jvp(lambda z: jacobian(z, *args), (x,), (t,)), out_axes=(None, 0)
+        )(tangents)
+
+    return jax.jit(evaluate)
+
+
 def _build_fim_kernel(experiment: Experiment, param_values: dict[str, float], *, em=None):
     from discopt.parametric import flatten_params, variable_slices
 
@@ -539,17 +558,24 @@ def _build_fim_kernel(experiment: Experiment, param_values: dict[str, float], *,
         return jnp.stack([fn(x_flat_arg, p_flat) for fn in response_fns])
 
     jacobian = jax.jacobian(response_vector)
+    param_indices = _get_param_indices(em)
+    idx = np.asarray(param_indices, dtype=int)
+
+    def param_jacobian(x_flat_arg):
+        return jax.jacfwd(lambda th: response_vector(x_flat_arg.at[idx].set(th)))(x_flat_arg[idx])
+
     sigma = _measurement_sigma(em)
     return _FIMKernel(
         em=em,
         src=src,
         var_names=list(variable_slices(em.model)),
-        param_indices=_get_param_indices(em),
+        param_indices=param_indices,
         sigma_inv=np.diag(1.0 / sigma**2),
         jac=jax.jit(jacobian),
         batch_jac=jax.jit(jax.vmap(jacobian)),
         signature=_model_signature(em),
         values=jax.jit(response_vector),
+        jac_tangents=_jacobian_with_tangents(param_jacobian),  # compiled on first use
     )
 
 
@@ -931,6 +957,85 @@ def _make_direct_fim_evaluator(
             return compute_fim(experiment, param_values, design_values, prior_fim=prior_fim)
         J = np.asarray(kernel.jac(x_flat))[:, kernel.param_indices]
         return kernel.result(J, prior_fim)
+
+    return evaluator
+
+
+def _make_design_gradient_evaluator(
+    experiment: Experiment,
+    param_values: dict[str, float],
+    design_names: Sequence[str],
+    *,
+    prior_fim: np.ndarray | None = None,
+) -> Callable[[dict[str, float]], tuple[FIMResult, Callable[[np.ndarray], np.ndarray]]] | None:
+    """Return ``evaluator(design) -> (FIMResult, pull_back)`` for exact design gradients.
+
+    ``pull_back(G)`` turns ``G = dφ/dF`` (see :mod:`discopt.doe._design_gradient`)
+    into ``dφ/du``, one entry per name in ``design_names``. The derivative of the
+    sensitivities with respect to the design, ``dJ/du``, comes from JAX, straight
+    through an ODE solve when there is one, so there is no step size to choose.
+
+    Returns ``None`` for a model with constraints or implicit states, like
+    :func:`_make_direct_fim_evaluator`. The evaluator raises if JAX cannot
+    differentiate the model twice; ``dJ/du`` can also be non-finite at a point.
+    """
+    if isinstance(experiment, ParameterScaledExperiment):
+        inner = _make_design_gradient_evaluator(
+            experiment.experiment, param_values, design_names, prior_fim=prior_fim
+        )
+        if inner is None:
+            return None
+        s = experiment.scale
+
+        def scaled(design):
+            result, pull_back = inner(design)
+            # F_scaled = S F S, so dφ/dF = S (dφ/dF_scaled) S.
+            return experiment.scaled(result), lambda G: pull_back(s[:, None] * G * s[None, :])
+
+        return scaled
+
+    from discopt.doe.dynamic import ODEExperiment
+
+    kernel = _fim_kernel(experiment, param_values)
+    if kernel is None or kernel.jac_tangents is None:
+        return None
+    names = list(design_names)
+    weights = np.diag(kernel.sigma_inv)
+
+    if (
+        isinstance(experiment, ODEExperiment)
+        and type(experiment).create_model is ODEExperiment.create_model
+    ):
+        order = [experiment.design_names.index(n) for n in names]
+
+        def derivatives(design):
+            J, dJ = experiment._jacobian_and_design_derivative(param_values, design)
+            return J, dJ[order]
+
+    else:
+        from discopt.parametric import variable_slices
+
+        slices = variable_slices(kernel.em.model)
+        tangents = np.zeros((len(names), max(sl.stop for sl in slices.values())))
+        for k, n in enumerate(names):
+            tangents[k, slices[kernel.em.design_inputs[n].name]] = 1.0
+
+        def derivatives(design):
+            x_flat = kernel.x_flat(param_values, design)
+            if x_flat is None:
+                raise ValueError("the design does not determine every design input")
+            J, dJ = kernel.jac_tangents(x_flat, tangents)
+            return np.asarray(J), np.asarray(dJ)
+
+    def evaluator(design):
+        _check_design_names(kernel.em, design)
+        J, dJ = derivatives(design)
+        result = kernel.result(J, prior_fim)
+
+        def pull_back(G: np.ndarray) -> np.ndarray:
+            return 2.0 * np.einsum("ij,kij->k", weights[:, None] * (J @ G), dJ)
+
+        return result, pull_back
 
     return evaluator
 

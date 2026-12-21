@@ -68,6 +68,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
+from discopt.doe._design_gradient import SOFT_MAX_POWER
 from discopt.doe._seed import IntSeedLike, normalize_seed
 
 # Families of target. Targets from different families are in different units,
@@ -907,34 +908,50 @@ class ResolvedTarget:
         ``λ_max · 1e-12`` are unidentified; when a target has a component
         there it is not estimable, and ``Σ_ψ`` is returned as ``inf``.
         """
+        sigma, _ = self._covariance_and_solve(fim)
+        if sigma is None:
+            s = self.n_targets
+            return np.full((s, s), np.inf), False
+        return sigma, True
+
+    def solve(self, fim: np.ndarray) -> np.ndarray | None:
+        """``M⁺ K``, which carries the derivative ``dΣ_ψ = -(M⁺K)ᵀ dM (M⁺K)``.
+
+        ``None`` if a target is not estimable.
+        """
+        return self._covariance_and_solve(fim)[1]
+
+    def _covariance_and_solve(self, fim: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """``(Kᵀ M⁺ K, M⁺ K)``, or ``(None, None)`` if a target is not estimable."""
         M = np.asarray(fim, dtype=float)
-        s = self.n_targets
         if M.shape != (self.K.shape[0],) * 2:
             raise ValueError(f"FIM is {M.shape}, the target expects {self.K.shape[0]} parameters")
         if not np.all(np.isfinite(M)):
-            return np.full((s, s), np.inf), False
+            return None, None
         M = 0.5 * (M + M.T)
         d = np.diag(M).copy()
         informed = d > 0
         K = self.K
         if np.any(np.abs(K[~informed]) > 0):
-            return np.full((s, s), np.inf), False
+            return None, None
         Mi = M[np.ix_(informed, informed)]
         scale = 1.0 / np.sqrt(d[informed])
         Kc = K[informed] * scale[:, None]
         Mc = Mi * scale[:, None] * scale[None, :]
         lam, V = np.linalg.eigh(Mc)
         if lam.size == 0 or lam[-1] <= 0:
-            return np.full((s, s), np.inf), False
+            return None, None
         keep = lam > lam[-1] * _RANK_RTOL
         Vr = V[:, keep]
         proj = Vr.T @ Kc
         resid = Kc - Vr @ proj
         norms = np.linalg.norm(Kc, axis=0)
         if np.any(np.linalg.norm(resid, axis=0) > _ESTIMABLE_RTOL * np.maximum(norms, 1e-300)):
-            return np.full((s, s), np.inf), False
+            return None, None
         sigma = (proj / lam[keep][:, None]).T @ proj
-        return 0.5 * (sigma + sigma.T), True
+        Z = np.zeros_like(K)
+        Z[informed] = scale[:, None] * (Vr @ (proj / lam[keep][:, None]))
+        return 0.5 * (sigma + sigma.T), Z
 
     def _weighted(self, sigma: np.ndarray) -> np.ndarray:
         r = np.sqrt(self.weights)
@@ -987,7 +1004,7 @@ class ResolvedTarget:
                 return bad
             vmax = float(np.max(v))
             if smooth and vmax > 0:
-                q = 32.0
+                q = SOFT_MAX_POWER
                 return vmax * float(np.mean((v / vmax) ** q)) ** (1.0 / q)
             return vmax
         ev = np.linalg.eigvalsh(self._weighted(sigma))
