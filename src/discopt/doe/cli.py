@@ -42,6 +42,7 @@ from discopt.doe.templates import (
     build_template,
     template_parameter_names,
 )
+from discopt.doe.anova import _effect_coded
 from discopt.doe.linear_design import design_row
 from discopt.doe.workbook import (
     InputSpec,
@@ -761,7 +762,9 @@ class DoehlertShiftParams:
 
     Give exactly one of ``center`` (the new centre, natural units) and
     ``to_best`` (``"max"`` or ``"min"``: centre on the best measured run of
-    ``response``, default the first response).
+    ``response``, default the first response). Factors that ``center`` leaves
+    out stay at the current design centre (the midpoint of their range), so
+    ``{"A": 0.75}`` moves along ``A`` only.
     """
 
     workbook: Path
@@ -3042,49 +3045,6 @@ def _cli_wording(message: str) -> str:
     )
 
 
-def _factor_levels(
-    rows: Sequence[Mapping[str, Any]], factor: str, declared: Sequence[object] = ()
-) -> list[object]:
-    """The levels of ``factor`` present in ``rows``, declared order first."""
-    order: list[object] = []
-    for v in [*declared, *(r[factor] for r in rows if r.get(factor) is not None)]:
-        if not any(_same_level(v, o) for o in order):
-            order.append(v)
-    present = [o for o in order if any(_same_level(r.get(factor), o) for r in rows)]
-    return present
-
-
-def _effect_coded(
-    rows: Sequence[Mapping[str, Any]],
-    factors: Sequence[str],
-    declared: Mapping[str, Sequence[object]] | None = None,
-) -> tuple[np.ndarray, list[tuple[str, list[object], slice]]]:
-    """Main-effects model matrix in effect (sum-to-zero) coding.
-
-    Returns the matrix (intercept first) and, per factor, its levels and the
-    slice of columns that code it: level ``j < k-1`` is the unit vector
-    ``e_j`` and the last level is ``-1`` in every column.
-    """
-    declared = declared or {}
-    cols: list[np.ndarray] = [np.ones(len(rows))]
-    blocks: list[tuple[str, list[object], slice]] = []
-    start = 1
-    for f in factors:
-        lv = _factor_levels(rows, f, declared.get(f, ()))
-        k = len(lv)
-        code = np.zeros((len(rows), max(k - 1, 0)))
-        for i, r in enumerate(rows):
-            j = next(j for j, o in enumerate(lv) if _same_level(r[f], o))
-            if j < k - 1:
-                code[i, j] = 1.0
-            else:
-                code[i, :] = -1.0
-        cols.extend(code.T)
-        blocks.append((f, lv, slice(start, start + k - 1)))
-        start += k - 1
-    return np.column_stack(cols), blocks
-
-
 def _first_aliased_factor(rows: Sequence[Mapping[str, Any]], factors: Sequence[str]) -> str | None:
     """The first factor whose main effect the earlier ones already explain."""
     X, blocks = _effect_coded(rows, factors)
@@ -4241,11 +4201,44 @@ def _cmd_fit(args) -> int:
 # ──────────────────────────────────────────────────────────────────
 
 
+def _unreadable_response_note(wb: Workbook, names: Sequence[str]) -> str | None:
+    """Name the response cells that hold text (``"n/a"``) and were read as blank."""
+    bad = wb.unreadable_responses(names)
+    if not bad:
+        return None
+    cells = ", ".join(
+        f"run {b['run_id']} ({b['name']!r}, cell {b['cell']}) = {b['value']!r}" for b in bad
+    )
+    return (
+        f"ignored {len(bad)} response cell(s) that are not numbers: {cells}. "
+        "They were treated as not measured; enter a number or clear the cell."
+    )
+
+
 def do_anova(params: dict[str, Any]) -> dict[str, Any]:
-    """Run ANOVA on the completed runs of a Latin-family workbook."""
+    """Run ANOVA on the completed runs of a Latin-family workbook.
+
+    A response cell holding text (``"n/a"``) is not a measurement: the run is
+    left out, and the result's notes name the cell.
+    """
+    wb = Workbook.open(Path(params["workbook"]))
+    response = wb.response_name()
+    ignored = _unreadable_response_note(wb, [response])
+    try:
+        out = _do_anova(wb, params)
+    except DoEError as e:
+        if ignored:
+            raise DoEError(f"{e}\nnote: {ignored}") from e
+        raise
+    if ignored:
+        out["notes"] = [*(out.get("notes") or []), ignored]
+        out["summary"] = out["summary"] + _notes_text([ignored])
+    return out
+
+
+def _do_anova(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
     from discopt.doe import anova_report
 
-    wb = Workbook.open(Path(params["workbook"]))
     response = wb.response_name()
     completed = wb.completed_runs()
     if not completed:
@@ -4434,107 +4427,43 @@ def _level_means(
     factors: list[str],
     levels: Mapping[str, Sequence[object]],
 ) -> tuple[list[dict[str, Any]] | None, str | None, str | None]:
-    """Main-effect response table: the mean response at each level of each factor.
+    """The level-means table for the workbook output: :func:`discopt.doe.level_means`.
 
-    ``delta`` is the range of a factor's level means and ``rank`` orders the
-    factors by it (1 = largest), as in a Taguchi response table. Levels are
-    listed in the order the design declared them; a level with no completed
-    run is left out.
-
-    When every pair of factors has proportional frequencies (an orthogonal
-    array, dummy levels included) the plain means are unconfounded and are
-    reported (kind ``"marginal"``). Otherwise, as in most generalized subset
-    designs, a plain mean mixes in the other factors' effects, so the table
-    holds least-squares (adjusted) means from the main-effects model instead:
-    each level compared at the average of the other factors (kind
-    ``"adjusted"``). Returns ``(table, kind, note)``; the table is ``None``
+    Returns ``(table, kind, note)``, the table in its JSON form
+    (:meth:`~discopt.doe.LevelMeansTable.to_records`), or ``None`` with a note
     when the completed runs cannot separate the main effects.
     """
-    counts = {
-        f: [
-            (lvl, sum(1 for r in rows if _same_level(r[f], lvl)))
-            for lvl in _factor_levels(rows, f, levels.get(f, ()))
-        ]
-        for f in factors
-    }
-    y = np.array([float(r[response]) for r in rows])
-    if _proportional_frequencies(rows, factors):
-        kind = "marginal"
-        means = {
-            f: [
-                float(np.mean([y[i] for i, r in enumerate(rows) if _same_level(r[f], lvl)]))
-                for lvl, _ in counts[f]
-            ]
-            for f in factors
-        }
-        note = None
-    else:
-        X, blocks = _effect_coded(rows, factors, levels)
-        b, _res, rank, _sv = np.linalg.lstsq(X, y, rcond=None)
-        if rank < X.shape[1]:
-            return (
-                None,
-                None,
-                "no level-means table: the completed runs cannot separate every main effect",
-            )
-        kind = "adjusted"
-        means = {}
-        for f, _lv, sl in blocks:
-            alpha = list(b[sl])
-            alpha.append(-sum(alpha))
-            means[f] = [float(b[0] + a) for a in alpha]
-        note = (
-            "the factors are not orthogonal in these runs, so a plain level mean would mix "
-            "in the other factors' effects; the level-means table holds least-squares "
-            "(adjusted) means from the main-effects model instead"
+    from discopt.doe.anova import level_means
+
+    try:
+        table = level_means(rows, response, factors=factors, levels=levels)
+    except ValueError:
+        return (
+            None,
+            None,
+            "no level-means table: the completed runs cannot separate every main effect",
         )
-    out: list[dict[str, Any]] = []
-    for f in factors:
-        entries = [
-            {"level": _jsonable(lvl), "mean": m, "n": n} for (lvl, n), m in zip(counts[f], means[f])
-        ]
-        vals = [e["mean"] for e in entries]
-        out.append({"factor": f, "levels": entries, "delta": float(max(vals) - min(vals))})
-    for rank_, entry in enumerate(sorted(out, key=lambda e: -e["delta"]), start=1):
-        entry["rank"] = rank_
-    return out, kind, note
-
-
-def _proportional_frequencies(rows: Sequence[Mapping[str, Any]], factors: Sequence[str]) -> bool:
-    """True when every pair of factors has n_ij = n_i n_j / n (main effects orthogonal)."""
-    n = len(rows)
-    for a_i, a in enumerate(factors):
-        for b in factors[a_i + 1 :]:
-            la, lb = _factor_levels(rows, a), _factor_levels(rows, b)
-            for u in la:
-                nu = sum(1 for r in rows if _same_level(r[a], u))
-                for v in lb:
-                    nv = sum(1 for r in rows if _same_level(r[b], v))
-                    nuv = sum(1 for r in rows if _same_level(r[a], u) and _same_level(r[b], v))
-                    if abs(nuv * n - nu * nv) > 1e-9:
-                        return False
-    return True
-
-
-def _same_level(a: object, b: object) -> bool:
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return abs(float(a) - float(b)) < 1e-12
-    return str(a) == str(b)
-
-
-def _jsonable(v: object) -> object:
-    if isinstance(v, (np.integer, np.floating)):
-        return v.item()
-    return v
+    note = (
+        "the factors are not orthogonal in these runs, so a plain level mean would mix "
+        "in the other factors' effects; the level-means table holds least-squares "
+        "(adjusted) means from the main-effects model instead"
+        if table.kind == "adjusted"
+        else None
+    )
+    return table.to_records(), table.kind, note
 
 
 def _level_means_summary(
     level_means: list[dict[str, Any]], response: str, kind: str | None = None
 ) -> str:
+    from discopt.doe.anova import _format_level
+
     what = "Least-squares (adjusted) mean" if kind == "adjusted" else "Mean"
     lines = [f"{what} of {response!r} at each factor level (main effects)"]
     for e in level_means:
-        cells = ", ".join(f"{m['level']}: {m['mean']:.4g}" for m in e["levels"])
+        cells = ", ".join(
+            f"{_format_level(m['level'], quote_text=False)}: {m['mean']:.4g}" for m in e["levels"]
+        )
         lines.append(f"  {e['factor']:<12s} {cells}   (delta {e['delta']:.4g}, rank {e['rank']})")
     return "\n".join(lines)
 
@@ -5858,12 +5787,22 @@ def do_shift(params: DoehlertShiftParams) -> dict[str, Any]:
         details["best_run_id"] = int(best["run_id"])
         details["best_value"] = float(best[resp])
     else:
-        center = dict(params.center or {})
-        unknown = sorted(set(center) - set(design.factors))
+        given = dict(params.center or {})
+        unknown = sorted(set(given) - set(design.factors))
         if unknown:
             raise DoEError(
                 f"--center names unknown factor(s) {unknown}; known: {list(design.factors)}"
             )
+        # A factor left out stays where it is: the current design centre (the
+        # midpoint of its range). The full centre must still be a lattice point,
+        # which shift_doehlert checks.
+        center = {
+            n: given[n] if n in given else (float(lo) + float(hi)) / 2.0
+            for n, (lo, hi) in zip(design.factors, design.bounds)
+        }
+        defaulted = [n for n in design.factors if n not in given]
+        if defaulted:
+            details["center_defaulted"] = defaulted
 
     details["requested_center"] = {n: center[n] for n in design.factors if n in center}
     seed = wb.seed() + 1 if params.seed is None else int(params.seed)
@@ -5958,6 +5897,8 @@ def _print_doehlert_followup(out: dict[str, Any]) -> None:
     if out["operation"] == "shift":
         centre = ", ".join(f"{k}={v:g}" for k, v in out["new_center"].items())
         how = f"best run #{out['best_run_id']}" if "best_run_id" in out else "as given"
+        if out.get("center_defaulted"):
+            how += f"; {', '.join(out['center_defaulted'])} kept at the current centre"
         snapped = _snapped_from(out)
         if snapped:
             how += f", snapped from {snapped}"
@@ -6855,7 +6796,11 @@ def add_subparser(subparsers) -> None:
         action="append",
         type=_parse_kv_float,
         metavar="NAME=VALUE",
-        help="The new centre, one factor at a time (repeatable). Must be a design point.",
+        help=(
+            "The new centre, one factor at a time (repeatable). A factor not given "
+            "stays at the current design centre (the midpoint of its range). The "
+            "resulting point must be a design point."
+        ),
     )
     where.add_argument(
         "--to-best",

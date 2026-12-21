@@ -570,3 +570,87 @@ def test_taguchi_with_no_fitting_array_fails_fast(tmp_path):
         do_new(
             _params(tmp_path / "t.xlsx", "taguchi", levels=levels, noise_levels={"N": ["a", "b"]})
         )
+
+
+def test_cli_prints_whole_number_levels_without_trailing_zero(tmp_path, capsys):
+    """Levels read back from the workbook are floats; print 2, not 2.0 (JSON stays numeric)."""
+    p = tmp_path / "tg.xlsx"
+    argv = ["doe", "new", "taguchi", "--levels", "A:1,2,3", "--levels", "B:1,2.5,3"]
+    assert main([*argv, "--noise", "N:lo,hi", "-o", str(p)]) == 0
+    _fill(p, lambda r: r["A"] * (2 if r["N"] == "hi" else 1) + r["B"])
+    capsys.readouterr()
+    assert main(["doe", "anova", str(p)]) == 0
+    text = capsys.readouterr().out
+    assert "A: 1=1, 2=2, 3=3" in text and "B: 1=1, 2=2.5, 3=3" in text
+    assert "Best S/N levels: A=3, B=3" in text and "=3.0" not in text
+    assert main(["doe", "anova", str(p), "--json"]) == 0
+    tg = json.loads(capsys.readouterr().out)["taguchi"]
+    assert tg["best_levels"]["A"] == 3.0 and isinstance(tg["best_levels"]["A"], float)
+
+    o = tmp_path / "oa.xlsx"
+    argv = ["doe", "new", "orthogonal-array"]
+    for f in "ABCD":
+        argv += ["--levels", f"{f}:1,2,3"]
+    assert main([*argv, "-o", str(o)]) == 0
+    _fill(o, lambda r: 2 * r["A"] + r["B"])
+    capsys.readouterr()
+    assert main(["doe", "anova", str(o)]) == 0
+    text = capsys.readouterr().out
+    assert "1: 4, 2: 6, 3: 8" in text and "1.0:" not in text
+
+
+def _put_text_response(path: Path, run_ids: dict[int, str]) -> dict[int, str]:
+    """Write text into the response cell of some runs; return each run's cell name."""
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook.open(path)
+    sheet = wb._wb["runs"]
+    headers = [c.value for c in sheet[1]]
+    col = headers.index("y") + 1
+    cells = {}
+    for row in sheet.iter_rows(min_row=2):
+        rid = row[0].value
+        if rid in run_ids:
+            row[col - 1].value = run_ids[rid]
+            cells[rid] = f"{get_column_letter(col)}{row[0].row}"
+    wb.save()
+    return cells
+
+
+@pytest.mark.filterwarnings("ignore:ANOVA factors are not orthogonal")
+def test_anova_names_ignored_text_response_cells(tmp_path):
+    path = tmp_path / "gsd.xlsx"
+    do_new(_params(path, "generalized-subset", levels=GSD_LEVELS, reduction=2))
+    _fill(path, lambda r: 50 + {"A": 0.0, "B": 5.0, "C": 10.0}[r["cat"]] + r["T"] / 100)
+    cells = _put_text_response(path, {3: "n/a", 7: "--"})
+    assert {b["cell"] for b in Workbook.open(path).unreadable_responses()} == set(cells.values())
+    res = do_anova({"workbook": str(path)})
+    assert res["n_observations"] == 10
+    note = res["notes"][-1]
+    assert f"run 3 ('y', cell {cells[3]}) = 'n/a'" in note
+    assert f"run 7 ('y', cell {cells[7]}) = '--'" in note
+    assert f"cell {cells[3]}" in res["summary"]
+    json.dumps(res)
+    # A clean workbook gets no such note.
+    _fill(path, lambda r: 1.0)
+    assert not any("not numbers" in n for n in do_anova({"workbook": str(path)})["notes"])
+
+
+def test_taguchi_anova_names_ignored_text_response_cells(tmp_path):
+    path = tmp_path / "tg.xlsx"
+    do_new(_params(path, "taguchi", levels=CONTROL, replicates=3))
+    rng = np.random.default_rng(2)
+    _fill(path, lambda r: 10 + r["A"] + rng.normal(0, 0.1))
+    cells = _put_text_response(path, {5: "n/a"})
+    res = do_anova({"workbook": str(path)})
+    assert f"run 5 ('y', cell {cells[5]}) = 'n/a'" in res["notes"][-1]
+    assert "not numbers" in res["summary"]
+
+
+def test_anova_with_only_text_responses_names_them_in_the_error(tmp_path):
+    path = tmp_path / "gsd.xlsx"
+    do_new(_params(path, "generalized-subset", levels=GSD_LEVELS, reduction=2))
+    runs = [int(r["run_id"]) for r in Workbook.open(path).all_runs()]
+    _put_text_response(path, dict.fromkeys(runs, "n/a"))
+    with pytest.raises(DoEError, match=r"no completed runs(.|\n)*ignored 12 response cell"):
+        do_anova({"workbook": str(path)})

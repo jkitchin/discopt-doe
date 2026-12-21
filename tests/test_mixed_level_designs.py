@@ -625,9 +625,11 @@ def test_merged_four_level_column_in_l8():
         [[levels[f].index(r[f]) for f in levels] for r in d.rows]
     )  # all five columns strength 2
     assert is_orthogonal_array(codes)
-    explicit = orthogonal_array_design(
-        levels, array="L8", columns={"cat": (1, 2, 3), "p": 4, "q": 5, "r": 6, "s": 7}
-    )
+    # Saturating L8 by hand puts factors on interaction columns: allowed, with a warning.
+    with pytest.warns(UserWarning, match="cat x p interaction"):
+        explicit = orthogonal_array_design(
+            levels, array="L8", columns={"cat": (1, 2, 3), "p": 4, "q": 5, "r": 6, "s": 7}
+        )
     assert explicit.columns == ((1, 2, 3), 4, 5, 6, 7)
     with pytest.raises(ValueError, match="not \\(a, b, a x b\\)"):
         orthogonal_array_design(levels, array="L8", columns=[(1, 2, 4), 3, 5, 6, 7])
@@ -761,3 +763,42 @@ def test_taguchi_full_factorial_fallback_is_bounded():
         taguchi_design({f"x{i}": [0, 1] for i in range(70)}, {"N": ["lo", "hi"]})
     with pytest.raises(ValueError, match="more than 100000; name an orthogonal array"):
         taguchi_design({f"x{i}": [0, 1] for i in range(20)}, {"N": [0, 1]}, inner="full")
+
+
+# --------------------------------------------------------------------------
+# Explicit columns on an interaction column
+# --------------------------------------------------------------------------
+
+
+def test_explicit_columns_on_an_interaction_column_warn():
+    """L8 column 3 is the 1 x 2 interaction: C's main effect is aliased with A x B."""
+    lv = {f: [0, 1] for f in "ABC"}
+    with pytest.warns(UserWarning, match=r"C \(column 3\) is on the A x B interaction") as rec:
+        d = orthogonal_array_design(lv, array="L8", columns=[1, 2, 3])
+    assert d.columns == (1, 2, 3)  # still allowed: valid Taguchi practice
+    assert len([w for w in rec if "interaction" in str(w.message)]) == 1  # reported once
+    # Three-level arrays too (L9 column 3 is part of 1 x 2).
+    with pytest.warns(UserWarning, match="A x B interaction"):
+        orthogonal_array_design({f: [0, 1, 2] for f in "ABC"}, array="L9", columns=[1, 2, 3])
+    # A merged four-level factor counts as one factor on its three columns.
+    with pytest.warns(UserWarning, match=r"C \(column 5\) is on the M x B interaction"):
+        orthogonal_array_design(
+            {"M": [0, 1, 2, 3], "B": [0, 1], "C": [0, 1]}, array="L8", columns=[(1, 2, 3), 4, 5]
+        )
+    # Taguchi inner arrays go through the same check.
+    with pytest.warns(UserWarning, match="A x B interaction"):
+        taguchi_design(lv, {"N": [0, 1]}, inner="L8", inner_columns=[1, 2, 3])
+
+
+def test_clean_or_automatic_column_assignments_do_not_warn():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # 1, 2, 4 are independent: a full factorial in L8.
+        orthogonal_array_design({f: [0, 1] for f in "ABC"}, array="L8", columns=[1, 2, 4])
+        # The automatic assignment is deliberate, saturated arrays included.
+        for k in range(3, 8):
+            orthogonal_array_design({f: [0, 1] for f in "ABCDEFG"[:k]}, array="L8")
+        # Nonregular arrays (no generators) are not checked.
+        orthogonal_array_design({f: [0, 1] for f in "ABC"}, array="L12", columns=[1, 2, 3])

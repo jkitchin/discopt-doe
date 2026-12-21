@@ -49,6 +49,7 @@ import numpy as np
 from discopt.doe.latin import _find_irreducible, _prime_power
 from discopt.doe.screening_designs import GeneralFactorialDesign, _pb_matrix
 from discopt.doe._seed import SeedLike, normalize_seed
+from discopt.doe.anova import _format_level
 
 # Rao-Hamming arrays: name -> (s, n). Runs s**n, (s**n - 1)/(s - 1) columns.
 _RAO_HAMMING: dict[str, tuple[int, int]] = {
@@ -307,7 +308,10 @@ def orthogonal_array_design(
         highest-order interaction columns, which for two-level arrays gives
         the classical high-resolution assignment for a few factors (three
         factors in L8 make a full factorial, four a resolution IV half
-        fraction).
+        fraction). An explicit assignment that puts a factor on the interaction
+        column of two other assigned factors (``columns=[1, 2, 3]`` in L8:
+        column 3 is 1 x 2) is allowed, as in Taguchi practice, but raises a
+        ``UserWarning`` naming the aliased interaction (regular arrays only).
     replicates : int, default 1
         Number of replications of the whole array.
     seed : int or numpy.random.Generator, optional
@@ -355,6 +359,7 @@ def _build_oa_design(
     seed: int | None,
     *,
     randomize: bool,
+    stacklevel: int = 3,
 ) -> OrthogonalArrayDesign:
     names, lv = _validate_levels(levels)
     replicates = _check_replicates(replicates)
@@ -362,6 +367,12 @@ def _build_oa_design(
     if array is not None:
         info = _info(array)
         slots = _assign_columns(names, sizes, info, columns)
+        if columns is not None:
+            # Only a user's own assignment: the automatic one fills the basic
+            # columns and then the highest-order interactions on purpose (a
+            # resolution IV fraction while it can), and saturating an array is
+            # then the documented main-effects trade-off.
+            _warn_interaction_columns(names, slots, info, stacklevel=stacklevel + 1)
     elif columns is not None:
         raise ValueError("columns= needs array= (column numbers refer to a specific array)")
     else:
@@ -533,7 +544,7 @@ def _taguchi_array(
         info, _ = _smallest_array([len(v) for v in lv])
         if n_full < info.runs:
             return _full_factorial_array(names, lv)
-    return _build_oa_design(levels, name, columns, 1, None, randomize=False)
+    return _build_oa_design(levels, name, columns, 1, None, randomize=False, stacklevel=4)
 
 
 # An explicit "full" side of a product array is refused above this many runs,
@@ -733,9 +744,11 @@ class TaguchiAnalysis:
             out.append("")
         out.append("Levels:")
         for f in self.factors:
-            legend = ", ".join(f"{i + 1}={lv!r}" for i, lv in enumerate(self._orders[f]))
+            legend = ", ".join(
+                f"{i + 1}={_format_level(lv)}" for i, lv in enumerate(self._orders[f])
+            )
             out.append(f"  {f}: {legend}")
-        best = ", ".join(f"{f}={self.best_levels[f]!r}" for f in self.factors)
+        best = ", ".join(f"{f}={_format_level(self.best_levels[f])}" for f in self.factors)
         out.append(f"Best S/N levels: {best}")
         out.append(
             f"Predicted S/N there: {self.predict_sn():.4g} dB (grand mean {self.grand_sn:.4g})"
@@ -1270,6 +1283,61 @@ def _assign_columns(
     if len(set(used)) != len(used):
         raise ValueError(f"each factor needs its own column(s), got {given}")
     return out
+
+
+def _interaction_aliases(
+    names: Sequence[str], slots: Sequence[_Slot], info: OrthogonalArrayInfo
+) -> list[tuple[str, str, str]]:
+    """``(h, f, g)`` for every factor ``h`` on an interaction column of ``f`` and ``g``.
+
+    Only for the regular (Rao-Hamming) arrays, whose interactions are
+    themselves columns (:attr:`OrthogonalArrayInfo.generators`). Factor ``h``
+    sits on part of the ``f x g`` interaction exactly when its column is a
+    function of the columns of ``f`` and ``g``: each ``(f, g)`` level pair
+    then fixes ``h``'s level, so ``h``'s main effect is aliased with (part
+    of) that interaction. A merged four-level factor is taken as its
+    ``2 a + b`` code.
+    """
+    if info.generators is None or len(slots) < 3:
+        return []
+    A = orthogonal_array(info.name)
+    codes = [2 * A[:, sl[0]] + A[:, sl[1]] if len(sl) == 3 else A[:, sl[0]] for sl in slots]
+    out: list[tuple[str, str, str]] = []
+    seen: set[frozenset[int]] = set()
+    for fi, gi in itertools.combinations(range(len(slots)), 2):
+        pairs = codes[fi] * (int(codes[gi].max()) + 1) + codes[gi]
+        for hi in range(len(slots)):
+            # A x B on C's column usually means A x C on B's too: report it once.
+            if hi in (fi, gi) or frozenset((fi, gi, hi)) in seen:
+                continue
+            determined = all(len(np.unique(codes[hi][pairs == p])) == 1 for p in np.unique(pairs))
+            if determined:
+                seen.add(frozenset((fi, gi, hi)))
+                out.append((names[hi], names[fi], names[gi]))
+    return out
+
+
+def _warn_interaction_columns(
+    names: Sequence[str], slots: Sequence[_Slot], info: OrthogonalArrayInfo, *, stacklevel: int
+) -> None:
+    aliases = _interaction_aliases(names, slots, info)
+    if not aliases:
+        return
+
+    def where(n: str) -> str:
+        sl = slots[list(names).index(n)]
+        return f"column {sl[0] + 1}" if len(sl) == 1 else f"columns {tuple(j + 1 for j in sl)}"
+
+    parts = "; ".join(f"{h} ({where(h)}) is on the {f} x {g} interaction" for h, f, g in aliases)
+    warnings.warn(
+        f"in {info.name}, {parts}: each such main effect is aliased with that interaction, "
+        "so it is estimated cleanly only if the interaction is negligible. That is standard "
+        "Taguchi practice, but if the interaction may matter, put the factor on a column "
+        "that is not the interaction of two assigned columns (see "
+        "orthogonal_array_catalog() generators), or let columns= default.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
 
 
 def _check_replicates(replicates: object) -> int:

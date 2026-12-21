@@ -782,6 +782,46 @@ class Workbook:
             for c, v in fields.items():
                 sheet.cell(row=rows_by_id[int(rid)], column=col[c]).value = v
 
+    def unreadable_responses(self, names: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """Response cells that are filled in but are not a finite number.
+
+        Such a cell (``"n/a"``, ``"--"``) is read as blank, so a run with no
+        other response looks pending and is left out of an analysis. Each entry gives
+        ``run_id``, the response ``name``, the cell as Excel names it
+        (``cell``, e.g. ``"F7"``; ``row`` is the sheet row) and the ``value``,
+        so a caller can say exactly which cell was ignored.
+        """
+        from openpyxl.utils import get_column_letter
+
+        names = self.response_names() if names is None else list(names)
+        headers = self._runs_headers()
+        sheet = self._wb[SHEET_RUNS]
+        sheet_rows = [
+            r_i
+            for r_i, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), start=2)
+            if row and row[0] is not None
+        ]
+        out: list[dict[str, Any]] = []
+        for r_i, run in zip(sheet_rows, self.all_runs()):
+            for n in names:
+                if n not in headers:
+                    continue
+                raw = run.get(n)
+                if raw is None or (isinstance(raw, str) and not raw.strip()):
+                    continue
+                v = _coerce_float(raw)
+                if v is None or not np.isfinite(v):
+                    out.append(
+                        {
+                            "run_id": run.get("run_id"),
+                            "name": n,
+                            "row": r_i,
+                            "cell": f"{get_column_letter(headers.index(n) + 1)}{r_i}",
+                            "value": raw,
+                        }
+                    )
+        return out
+
     def pending_runs(self) -> list[dict[str, Any]]:
         """Runs with every response blank."""
         names = self.response_names()

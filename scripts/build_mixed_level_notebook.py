@@ -64,6 +64,7 @@ from discopt.doe import (
     generalized_subset_design,
     generalized_subset_indices,
     is_orthogonal_array,
+    level_means,
     orthogonal_array,
     orthogonal_array_catalog,
     orthogonal_array_design,
@@ -245,12 +246,25 @@ print(result["summary"])"""
 md(
     r"""The ANOVA table is the one computed above. The adjusted means recover the
 simulated effects (60 plus the true level effect, e.g. Pd 68, Ni 60, Cu 52;
-T 55, 60, 65) to within the noise. The plain means are printed next to them:"""
+T 55, 60, 65) to within the noise.
+
+The same table comes straight from the design rows, without a workbook, with
+`level_means`. It returns plain level means when the design is orthogonal and
+least-squares (adjusted) means from the main-effects model when it is not,
+the population marginal means of {cite:t}`Searle1980`. Its `kind` says which
+you got:"""
 )
 
 code(
-    """adjusted = {e["factor"]: {m["level"]: m["mean"] for m in e["levels"]}
-            for e in result["level_means"]}
+    """table = level_means(rows, "yield", factors=list(levels), levels=levels)
+print(table.kind)
+print(table)"""
+)
+
+md(r"""The plain means are printed next to the adjusted ones:""")
+
+code(
+    """adjusted = {f: table[f].as_dict() for f in levels}
 print(f"{'level':<14}{'true':>7}{'adjusted':>10}{'plain':>8}")
 for f in ["catalyst", "T"]:
     for v in levels[f]:
@@ -538,7 +552,8 @@ and run, and its analysis needs no model fitting.
 
 * `generalized_subset_design` fractions any mixed-level factorial by an
   integer `reduction`. The complementary subsets add up to the full factorial,
-  so a screen can grow in stages.
+  so a screen can grow in stages. `level_means` ranks its factors with
+  least-squares (adjusted) level means.
 * `orthogonal_array_design` gives exactly orthogonal main effects in the
   catalogued arrays (L4-L81, including the mixed L18), with Taguchi column
   numbering and generator labels.
@@ -549,6 +564,7 @@ and run, and its analysis needs no model fitting.
 ## References
 
 * {cite:t}`Surowiec2017` — generalized subset designs.
+* {cite:t}`Searle1980` — least-squares (adjusted) level means.
 * {cite:t}`Hedayat1999` — the theory and construction of orthogonal arrays.
 * {cite:t}`Taguchi1987`, {cite:t}`Phadke1989` — robust design and S/N ratios.
 * {cite:t}`Box1988`, {cite:t}`Nair1992` — critiques of S/N ratios and the

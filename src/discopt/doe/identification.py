@@ -141,7 +141,12 @@ class IdentificationReport:
         directions the data determine), or ``n_observations`` minus the free
         parameters when there is no FIM. May be <= 0.
     t_ref : float
-        Two-sided reference t-value ``t(1 - α/2, max(dof, 1))``.
+        Two-sided reference quantile for the intervals and t-tests:
+        ``t(1 - α/2, dof)`` when ``dof > 0``. With no residual degrees of
+        freedom (``dof <= 0``) there is no t-distribution to use, and the
+        intervals rest on the declared errors alone, so this is the standard
+        normal quantile ``z(1 - α/2)`` (1.96 at ``α = 0.05``), the exact
+        quantile when ``σ`` is known.
     chi2 : float
         Weighted residual sum of squares (the fit's ``objective``).
     chi2_ref : float
@@ -367,6 +372,7 @@ def identification_report(
     module notes for this and for the ``scale_by_chi2`` convention.
     """
     from scipy.stats import chi2 as chi2_dist
+    from scipy.stats import norm as norm_dist
     from scipy.stats import t as t_dist
 
     if not 0.0 < alpha < 1.0:
@@ -420,7 +426,14 @@ def identification_report(
     if scaled:
         cov = cov * reduced
 
-    t_ref = float(t_dist.ppf(1.0 - alpha / 2.0, df=max(dof, 1)))
+    # With no residual dof there is no t-distribution; the intervals rest on the
+    # declared errors, for which theta/se is standard normal. (t with 1 dof
+    # would be an arbitrary choice: +-12.7 se at alpha = 0.05.)
+    t_ref = (
+        float(t_dist.ppf(1.0 - alpha / 2.0, df=dof))
+        if dof > 0
+        else float(norm_dist.ppf(1.0 - alpha / 2.0))
+    )
     warnings_out: list[str] = []
     nan = float("nan")
     zero_var: list[str] = []
@@ -507,7 +520,8 @@ def identification_report(
             "direction(s): no residual "
             "degrees of freedom, so neither the t-tests nor the adequacy test can be "
             "carried out; no parameter is reported significant, and the intervals rest "
-            "entirely on the declared errors."
+            "entirely on the declared errors (they use the normal quantile "
+            f"z({1 - alpha / 2:g}) = {t_ref:.3g}, exact only if those errors are right)."
         )
     if identifiable is False:
         warnings_out.append(

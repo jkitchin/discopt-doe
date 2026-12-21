@@ -218,8 +218,28 @@ def test_failed_solve_gives_nan_and_check_accuracy_reports_it() -> None:
     assert np.all(np.isnan(exp.jacobian(th)))
     with pytest.warns(UserWarning, match="max_steps"):  # diffrax-specific advice
         assert np.all(np.isnan(compute_fim(exp, th).fim))
-    with pytest.warns(UserWarning, match="not converged"):
+    with pytest.warns(UserWarning, match="not converged") as rec:
         assert exp.check_accuracy(th) == float("inf")
+    msg = str(rec[0].message)
+    # The advice matches the failure: raise max_steps / use a stiff solver,
+    # not "tighten rtol/atol" (which would make a max_steps failure worse).
+    assert "raise max_steps" in msg and "kvaerno5" in msg
+    assert "tighten" not in msg
+
+
+def test_check_accuracy_failed_stiff_solver_advises_max_steps_only() -> None:
+    exp = _robertson(method="diffrax", solver="kvaerno5", max_steps=3)
+    th = {"k1": 0.04, "k2": 3e7, "k3": 1e4}
+    with pytest.warns(UserWarning, match="raise max_steps") as rec:
+        assert exp.check_accuracy(th) == float("inf")
+    msg = str(rec[-1].message)
+    assert "stiff solver" not in msg and "tighten" not in msg
+
+
+def test_check_accuracy_unconverged_finite_advises_tolerances() -> None:
+    exp = _consecutive(rtol=1e-2, atol=1e-2)
+    with pytest.warns(UserWarning, match="tighten the solver rtol/atol"):
+        exp.check_accuracy({"k1": 0.8, "k2": 0.3}, rtol=1e-12)
 
 
 def test_check_accuracy_is_small_at_default_tolerances() -> None:

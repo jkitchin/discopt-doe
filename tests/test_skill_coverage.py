@@ -60,6 +60,8 @@ ALLOWLIST = {
     "MixtureBoundsCheck",  # check_mixture_bounds
     "AnovaTable",  # anova_report
     "AnovaEffect",  # anova_report
+    "LevelMeansTable",  # level_means
+    "FactorLevelMeans",  # level_means
     "HalfNormalScores",  # half_normal_scores
     "LenthResult",  # lenth_pse
     "SupersaturatedMetrics",  # supersaturated_metrics

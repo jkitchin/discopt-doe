@@ -169,6 +169,22 @@ def test_shift_with_an_explicit_centre(measured_hex, tmp_path) -> None:
     assert sum(r["y"] is not None for r in centre) == 1
 
 
+def test_shift_with_a_partial_centre_keeps_the_rest_at_the_current_centre(
+    measured_hex, tmp_path, capsys
+) -> None:
+    out = do_shift(
+        DoehlertShiftParams(workbook=measured_hex, output=tmp_path / "b.xlsx", center={"T": 400.0})
+    )
+    assert out["new_center"] == {"T": 400.0, "P": 3.0}
+    assert out["center_defaulted"] == ["P"]
+    # The same from the command line, on a three-factor design.
+    path = _new(tmp_path / "c.xlsx", inputs=BOX3, center_points=1)
+    args = ["shift", str(path), "-o", str(tmp_path / "c2.xlsx"), "--center", "T=400"]
+    assert _cli(args) == 0
+    printed = capsys.readouterr().out
+    assert "T=400, P=3, F=1" in printed and "P, F kept at the current centre" in printed
+
+
 def test_shift_can_be_chained_through_workbooks(measured_hex, tmp_path) -> None:
     b = do_shift(
         DoehlertShiftParams(workbook=measured_hex, output=tmp_path / "b.xlsx", to_best="max")
@@ -238,7 +254,8 @@ def test_shift_enforces_limits(measured_hex, tmp_path) -> None:
         ({"center": {"T": 390.0, "P": 3.0}}, "not a point of the design's lattice"),
         ({"center": {"T": 350.0, "P": 3.0}}, "nothing to shift"),
         ({"to_best": "max", "response": "nope"}, "unknown response"),
-        ({"center": {"T": 400.0}}, "missing factor"),
+        # P defaults to the current centre (3), and (375, 3) is off the lattice.
+        ({"center": {"T": 375.0}}, "not a point of the design's lattice"),
     ],
 )
 def test_shift_rejects_bad_requests(measured_hex, tmp_path, kw, match) -> None:

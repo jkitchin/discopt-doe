@@ -92,8 +92,19 @@ def test_no_residual_dof() -> None:
     rep = identification_report(_result(n_observations=2, objective=0.0))
     assert rep.dof == 0 and rep.adequate is None
     assert np.isnan(rep.chi2_ref) and np.isnan(rep["a"].p_value)
-    assert np.isfinite(rep["a"].ci_lower)  # falls back to t(1 dof), as the base estimator
-    assert any("no residual" in w for w in rep.warnings)
+    # No t-distribution with 0 dof: the intervals use the normal quantile (the
+    # declared errors), not an arbitrary t(1 dof) (+-12.7 se at alpha = 0.05).
+    z = stats.norm.ppf(0.975)
+    assert rep.t_ref == pytest.approx(z)
+    assert rep["a"].ci_lower == pytest.approx(2.0 - z * 0.1)
+    assert rep["a"].ci_upper == pytest.approx(2.0 + z * 0.1)
+    assert any("no residual" in w and "normal quantile" in w for w in rep.warnings)
+
+
+def test_negative_dof_uses_normal_quantile() -> None:
+    rep = identification_report(_result(n_observations=1, objective=0.0), alpha=0.1)
+    assert rep.dof == -1
+    assert rep.t_ref == pytest.approx(stats.norm.ppf(0.95))
 
 
 def test_parameter_on_bound() -> None:
