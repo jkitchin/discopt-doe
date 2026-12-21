@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-20
+
 ### Added
 - **Supersaturated screening designs** (`discopt.doe.supersaturated`).
   `supersaturated_design(factors, n_runs)` builds a balanced two-level design with
@@ -1744,7 +1746,8 @@ First public release on PyPI.
 ### Changed
 - Depend on `discopt>=0.6` from PyPI (removed the temporary `[tool.uv.sources]` git pin).
 
-[Unreleased]: https://github.com/jkitchin/discopt-doe/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/jkitchin/discopt-doe/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/jkitchin/discopt-doe/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/jkitchin/discopt-doe/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/jkitchin/discopt-doe/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/jkitchin/discopt-doe/compare/v0.6.0...v0.7.0
