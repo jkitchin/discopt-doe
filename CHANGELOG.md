@@ -247,7 +247,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same `seed + i` arithmetic internally. Functions whose seed defaults to a
   fixed integer are annotated `IntSeedLike` (`SeedLike` without `None`); passing
   `None` still behaves as before. A test now fails if any public function that
-  takes `seed` skips the normalization or the documentation.
+  takes `seed` skips the normalization or the documentation. Results from a
+  `Generator` seed change for functions that previously used it directly (about
+  20 of them passed it straight to `np.random.default_rng`; they now draw one
+  integer from it first); integer seeds are unaffected.
 - `maxpro_criterion` and `design_discrepancy` no longer warn that the scores
   "assume unit-cube coordinates" just before refusing a matrix outside the unit
   cube; the error alone says to pass `bounds=`.
