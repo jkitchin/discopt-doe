@@ -254,7 +254,7 @@ exactly once per row, so **`row` and `treatment` together determine
 
 Replicating the square adds residual degrees of freedom, but it does
 not break that aliasing. If you ask for `row × treatment` while
-`column` is still in the model, the marginal (Type-I, unadjusted) sums
+`column` is still in the model, the marginal (unadjusted, level-mean) sums
 of squares count the same variation twice, the explained SS exceeds the
 total, and `anova_report` refuses rather than printing a table with a
 negative residual."""

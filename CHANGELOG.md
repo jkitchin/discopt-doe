@@ -235,6 +235,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   callers too: a seeded `taguchi_design` with a single two-level noise factor
   now returns half the runs it used to, in a different order. Pass
   `outer="L4"` for the previous design.
+- New notebook *Doehlert Designs* (`scripts/build_doehlert_notebook.py`): the
+  coded geometry, a simulated two-factor optimization with canonical analysis,
+  `shift_doehlert` to the best run and a refit, and `add_doehlert_factor`.
+- New notebook *Stiff ODE Experiments with diffrax*
+  (`scripts/build_stiff_ode_diffrax_notebook.py`): `ode_experiment(method="diffrax")`
+  checked against an exact FIM, on a stiff linear model where RK4 fails, and on
+  Robertson kinetics; `check_accuracy`, `rtol`/`atol`/`max_steps`, and a
+  D-optimal sampling time.
+- The *Mixed-Level* notebook analyses the dummy-level L18 with `anova_report`
+  and shows the GSD's adjusted level means through `discopt doe anova`.
+  `anova_report`'s warnings now call the sums of squares sequential (Type I)
+  and order-dependent, not marginal.
 
 - `level_means(rows, response, levels=...)` (with `LevelMeansTable` and
   `FactorLevelMeans`): the main-effect response table of a categorical design.
