@@ -3,14 +3,17 @@ name: discopt-doe
 description: >-
   Design optimal experiments with discopt (requires the discopt-doe plugin) —
   check identifiability, explore the design space, and recommend D/A/E-optimal
-  conditions for a model with unknown parameters, or *targeted* designs that
-  make only chosen quantities precise (some parameters, a formula, a prediction
-  at an operating point) with tolerances, certified efficiency and robustness.
-  Supports sequential/active-learning DoE, space-filling designs (Latin
-  hypercube, MaxPro, uniform design, Sobol) when there is no model yet, and
-  screening more factors than runs (supersaturated designs analysed with the
-  Lasso). Use to decide which experiments to run next; use /estimate to fit
-  parameters from data.
+  conditions for a model with unknown parameters (algebraic or ODE), or
+  *targeted* designs that make only chosen quantities precise, with certified
+  efficiency and robustness; then check a fit (t-tests, chi-square adequacy,
+  rank). Also classical designs: factorial and mixed-level fractions
+  (generalized subset, orthogonal arrays / Taguchi L-arrays), Taguchi robust
+  parameter design with S/N ratios, response surfaces (central composite,
+  Box-Behnken, Doehlert uniform shell, shifted or extended), space-filling
+  designs (Latin hypercube, MaxPro, uniform design, Sobol), and supersaturated
+  screening of more factors than runs (Lasso). Supports sequential and
+  active-learning DoE. Use to decide which experiments to run next; use
+  /estimate to fit parameters from data.
 license: EPL-2.0
 argument-hint: '[model + design vars + nominal params, e.g. "y=A*exp(-Ea/(R*T)) design T in [300,500]"]'
 allowed-tools: Read Grep Glob Bash Write
@@ -56,8 +59,16 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   says so in its `notes`. Split-plot
   and blocked factorials are Python-only. Analyse multi-level designs with
   `anova`/`anova_report`, not `effects_estimates` (a two-level tool).
+  Lower-level helpers: `orthogonal_array("L18")` returns a raw 0-based array
+  (`orthogonal_array_catalog()` lists them), `is_orthogonal_array(a,
+  strength=2)` checks one, `generalized_subset_indices(n_levels, reduction)`
+  returns every complementary GSD subset as level-index rows (Surowiec et al.
+  2017), and `signal_to_noise(y, kind)` is one S/N ratio in dB
+  (`taguchi_analysis` computes them per control setting).
   Recommend the CLI when the user mentions a spreadsheet/workbook, a screening
-  design (factorial, Latin square, response surface, mixture/Scheffé), a
+  design (factorial, Latin square, response surface incl. Doehlert,
+  mixture/Scheffé), a mixed-level fraction (generalized subset, orthogonal
+  array), a Taguchi robust design, a supersaturated screen (see below), a
   space-filling design (see below), or active-learning/Bayesian optimization
   rounds.
 
@@ -93,6 +104,10 @@ You are a design of experiments assistant for discopt. Given a model with unknow
     (`print(report.summary())`); it is the post-fit check, where
     `diagnose_identifiability` is the pre-data one that finds *which*
     parameter combination a design cannot see.
+  - The chi-square adequacy test is only meaningful when the declared σ are
+    the real measurement errors. If σ is a placeholder (e.g. 1), use
+    `identification_report(fit, scale_by_chi2=True)`, which rescales the
+    covariance by the reduced chi-square, and ignore `adequate`.
   - Run `fit` before each `extend`. `extend` designs around the last fit's
     estimates and FIM.
   - Relative (RSD) errors: model `log10` of the response, set its sigma to
@@ -128,6 +143,30 @@ You are a design of experiments assistant for discopt. Given a model with unknow
   - `status` judges the tolerance at the declared measurement error, the scale
     the designs are predicted on. The parameters table may use the residual
     sigma instead, so the two SEs can differ.
+
+## Response surfaces without a model (CCD, Box-Behnken, Doehlert)
+
+To fit a quadratic and find an optimum (`discopt doe fit`, then
+`canonical_analysis` of the coefficients):
+`central_composite_design` (2-6 factors), `box_behnken_design` (3-5, no
+corners), or `doehlert_design(factors, center_points=3)` (2-10 factors;
+`k**2 + k` runs on a sphere plus centre replicates, Doehlert 1970;
+`doehlert_coded(k)` gives the coded points; CLI `new doehlert --input ...`).
+
+- **Doehlert factor order**: the first factor gets 5 levels, the last 3, the
+  rest 7. Put the factor to resolve best in the middle, the hardest to change last.
+- **Move onto the best run** (when it is on the edge; at the centre, use
+  `canonical_analysis`): `shift_doehlert(design, new_center, limits=...)` /
+  `discopt doe shift WB -o NEW --to-best max` (or `--center NAME=VALUE`,
+  `--limit NAME:LO:HI`). It shares `2k` points with the old design, so
+  `k**2 - k + 1` are new, plus extra centre replicates (5 for two factors at the default 3).
+- **Add a factor** held at its midpoint in the old runs: `add_doehlert_factor(design,
+  name, bounds)` / `discopt doe add-factor WB -o NEW --input NAME:LB:UB`;
+  every old run is reused and `2(k + 1)` are new.
+- Both return a `DoehlertUpdate` (`design`, `new_runs`, `reused_runs`, `offset`,
+  `center`, `left_out`). Reused rows hold **lattice coordinates**, not the
+  settings the run was made at; `source` names the previous row, so fit with
+  its measured settings (the workbook commands copy them).
 
 ## No model yet: space-filling designs
 
@@ -207,6 +246,15 @@ Identify:
 - Design variables (with bounds)
 - Response expressions
 - Measurement error (default σ = 0.05 if not specified)
+
+For a dynamic (ODE) model, build the experiment with `ode_experiment(rhs,
+states=..., parameters=..., measured=..., sample_times=..., design_inputs=...)`
+(an `ODEExperiment`). The default `method="rk4"` (or `"trapezoid"` for stiff
+systems) uses `n_steps` fixed steps; `method="diffrax"` (prototype; needs
+`pip install 'discopt-doe[diffrax]'`) integrates adaptively with error control
+(`solver="kvaerno5"` default, or `tsit5`/`dopri5`/... for non-stiff systems;
+`rtol`, `atol`, `max_steps`). Expect the FIM 10-100x less accurate than
+`rtol`, and run `exp.check_accuracy(theta)` before trusting a design.
 
 ### 1b. Decide what the user needs to know
 
@@ -416,6 +464,9 @@ res.dropped                      # chosen by the Lasso, then pruned
 res.effects                      # least-squares refit: effect, se, t, p, lasso_effect
 ```
 
+`supersaturated_matrix(n_runs, n_factors, seed=0)` returns just the coded ±1
+matrix, without factor names.
+
 - `n_runs` must be even, at least 6, and at most the number of factors
   (and `n` runs hold at most C(n, n/2)/2 distinct factors: 10 in 6 runs, 35
   in 8). With
@@ -463,3 +514,6 @@ res.effects                      # least-squares refit: effect, se, t, p, lasso_
 - Present all four design criteria for comparison (for a targeted question,
   compare the targeted design with the D-optimal one on the target instead)
 - Keep the Experiment class self-contained and readable
+- `seed=` (every design generator and optimizer) takes a non-negative int or a
+  `numpy.random.Generator`, from which one integer is drawn (so two calls with
+  one generator differ)

@@ -41,6 +41,10 @@ diag = diagnose_identifiability(experiment, param_values)
 from discopt.doe import identification_report
 report = identification_report(fit)          # any EstimationResult
 # report.adequate, .all_significant, .identifiable, .unidentifiable, .warnings
+# The chi-square adequacy test is only meaningful when the declared sigmas are
+# the real measurement errors. With a placeholder sigma (e.g. 1), use
+# identification_report(fit, scale_by_chi2=True) -- covariance times the
+# reduced chi-square -- and ignore report.adequate.
 
 # Profile likelihood for one parameter
 prof = profile_likelihood(experiment, data, "k",
