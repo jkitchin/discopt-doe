@@ -180,6 +180,50 @@ def test_model_that_cannot_be_differentiated_twice_falls_back(monkeypatch):
     assert fallback.criterion_value == pytest.approx(exact.criterion_value, rel=1e-5)
 
 
+@pytest.mark.parametrize("constrained", [False, True])
+def test_gradient_that_raises_mid_search_falls_back(constrained):
+    """An error from JAX after the first call differences the rest, not drop the search."""
+    calls = [0]
+
+    def value(x):
+        return float((x[0] - 3.0) ** 2 + (x[1] - 2.0) ** 2)
+
+    def value_and_grad(x):
+        calls[0] += 1
+        if calls[0] > 2:
+            raise TypeError("can't apply forward-mode differentiation (jvp) to a custom_vjp")
+        return value(x), np.array([2 * (x[0] - 3.0), 2 * (x[1] - 2.0)])
+
+    search = design_mod._DesignSearch(value, value_and_grad, [(0.0, 10.0), (0.0, 10.0)], None)
+    constraints = [("ineq", lambda x: 10.0 - x[0] - x[1])] if constrained else []
+    res = search.minimize(np.array([9.0, 0.5]), constraints)
+    np.testing.assert_allclose(res.x, [3.0, 2.0], atol=1e-4)
+    assert calls[0] == 3  # never called again once it raised
+
+
+def test_optimal_experiment_survives_a_gradient_that_raises_later(monkeypatch):
+    real = design_mod._make_design_gradient_evaluator
+
+    def flaky(*args, **kwargs):
+        inner = real(*args, **kwargs)
+        calls = [0]
+
+        def evaluator(design):
+            calls[0] += 1
+            if calls[0] > 3:
+                raise TypeError("can't apply forward-mode differentiation (jvp) to a custom_vjp")
+            return inner(design)
+
+        return evaluator
+
+    kwargs = dict(n_starts=4, seed=0, prior_fim=np.diag([1.0, 1.0, 1.0]))
+    bounds = {"C": (0.01, 10.0), "T": (0.1, 100.0)}
+    exact = optimal_experiment(_Hill(), _HILL, bounds, **kwargs)
+    monkeypatch.setattr(design_mod, "_make_design_gradient_evaluator", flaky)
+    fallback = optimal_experiment(_Hill(), _HILL, bounds, **kwargs)
+    assert fallback.criterion_value == pytest.approx(exact.criterion_value, rel=1e-5)
+
+
 def test_search_keeps_a_fixed_input_at_its_value():
     search = design_mod._DesignSearch(
         lambda x: float((x[0] - 3) ** 2 - x[1]),

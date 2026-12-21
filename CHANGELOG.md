@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A design refinement whose exact gradient raised part way through (JAX unable
+  to differentiate the model at some point) was dropped, leaving that start
+  unrefined. It now falls back to finite differences from that point, as it
+  already did when the first gradient call raised.
 - `optimal_experiment` and `batch_optimal_experiment` now refine a design on a
   `method="diffrax"` ODE model. scipy's default finite-difference step (1.5e-8,
   absolute) measured the adaptive solver's error rather than the slope, so the

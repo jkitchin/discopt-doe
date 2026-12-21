@@ -1194,8 +1194,8 @@ class _DesignSearch:
     ``value_and_grad(x)``, when given, returns it with its exact gradient; the
     gradient is ``None`` or non-finite where it does not exist (a singular FIM,
     ``x**n`` differentiated at a bound of 0), and the objective is differenced at
-    that point only. If it raises, the model cannot be differentiated twice and
-    the whole search uses finite differences.
+    that point only. If it raises, at the start of a run or part way through, the
+    model cannot be differentiated twice and the search is differenced from there.
 
     Searches with an exact gradient run in bounds-normalized coordinates, since
     scipy's gradient tolerance is absolute and design inputs have arbitrary
@@ -1226,6 +1226,8 @@ class _DesignSearch:
         self._hi = np.array([b[1] for b in self._bounds])
         self._span = np.where(self._hi > self._lo, self._hi - self._lo, 1.0)
         self._width = 1.0  # of the normalized box
+        # False once value_and_grad has raised: the model is then differenced.
+        self._exact = True
 
     @property
     def _normalized(self) -> bool:
@@ -1263,10 +1265,19 @@ class _DesignSearch:
 
     def _fun_and_jac(self, z: np.ndarray) -> tuple[float, np.ndarray]:
         assert self._value_and_grad is not None
-        value, grad = self._value_and_grad(self.to_x(z))
-        if grad is None or not np.all(np.isfinite(grad)):
-            return value, self._difference(np.asarray(z, dtype=float))
-        return value, grad * self._span / self._width
+        z = np.asarray(z, dtype=float)
+        if self._exact:
+            try:
+                value, grad = self._value_and_grad(self.to_x(z))
+            except Exception:  # noqa: BLE001 - not twice differentiable: difference it
+                # Can happen at any point of a run, not only at its start; keep the
+                # run's coordinates and difference from here on.
+                self._exact = False
+            else:
+                if grad is not None and np.all(np.isfinite(grad)):
+                    return value, grad * self._span / self._width
+                return value, self._difference(z)
+        return self.value(z), self._difference(z)
 
     def minimize(self, x0: np.ndarray, constraints: Sequence[tuple[str, Callable]] = ()) -> Any:
         """Refine from ``x0``; ``constraints`` are ``("eq" | "ineq", g(x))`` pairs.
@@ -1298,14 +1309,15 @@ class _DesignSearch:
     def _minimize_once(self, x0: np.ndarray, constraints: Sequence[tuple[str, Callable]]) -> Any:
         if self._value_and_grad is not None:
             self._width = 1.0
-            try:
-                _, grad = self._fun_and_jac(self.from_x(x0))
-            except Exception:  # noqa: BLE001 - not twice differentiable: difference it
-                self._value_and_grad = None
-            else:
+            _, grad = self._fun_and_jac(self.from_x(x0))
+            if self._exact:
                 # A step g/width in a box of this width is g/width^2 of the range.
                 steepest = float(np.max(np.abs(grad), initial=0.0))
                 self._width = max(1.0, np.sqrt(steepest / self._FIRST_STEP))
+        if not self._exact:
+            # value_and_grad raised, here or in an earlier run: difference the
+            # whole search, in the coordinates that implies.
+            self._value_and_grad = None
         kwargs: dict[str, Any] = {"bounds": self.bounds, "method": "L-BFGS-B"}
         if constraints:
             kwargs["method"] = "SLSQP"
