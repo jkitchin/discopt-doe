@@ -210,6 +210,7 @@ def test_workbook_create_refuses_reserved_response(tmp_path) -> None:
 
 def test_gui_rename_refuses_reserved_and_existing_names(tmp_path) -> None:
     pytest.importorskip("pandas")
+    pytest.importorskip("streamlit")
     from discopt.doe.gui import app
 
     path = _factorial(tmp_path)
@@ -222,6 +223,7 @@ def test_gui_rename_refuses_reserved_and_existing_names(tmp_path) -> None:
 
 def test_gui_rename_rewrites_generators(tmp_path) -> None:
     pytest.importorskip("pandas")
+    pytest.importorskip("streamlit")
     from discopt.doe.gui import app
 
     path = tmp_path / "frac.xlsx"
@@ -246,6 +248,7 @@ def test_gui_rename_rewrites_generators(tmp_path) -> None:
 
 def test_gui_save_responses_keeps_runs_missing_from_the_frame(tmp_path) -> None:
     pytest.importorskip("pandas")
+    pytest.importorskip("streamlit")
     from discopt.doe.gui import app
 
     path = _factorial(tmp_path)

@@ -226,6 +226,7 @@ def _feas_workbook(tmp_path, offset):
     "criterion,acq", [("maximize", "ucb"), ("minimize", "lcb"), ("maximize", "steepest_ascent")]
 )
 def test_feasibility_pick_is_offset_invariant(tmp_path, criterion, acq):
+    pytest.importorskip("sklearn")
     from discopt.doe import optimize_round
 
     cands = np.linspace(-5, 5, 101).reshape(-1, 1)
@@ -250,6 +251,7 @@ def test_feasibility_pick_is_offset_invariant(tmp_path, criterion, acq):
 
 
 def test_response_surface_latent_std_excludes_noise():
+    pytest.importorskip("sklearn")
     from discopt.doe.surrogate import coerce_surrogate
 
     rng = np.random.default_rng(0)
@@ -272,6 +274,7 @@ def test_response_surface_latent_std_excludes_noise():
 
 @pytest.mark.parametrize("scale", [1000.0, 1e-2])
 def test_gp_preset_is_scale_equivariant(scale):
+    pytest.importorskip("sklearn")
     from discopt.doe.surrogate import gp_surrogate
 
     def f(u):
