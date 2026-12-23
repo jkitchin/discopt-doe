@@ -437,6 +437,8 @@ def test_a_lost_interaction_is_reported(tmp_path):
 
 @pytest.mark.parametrize("command", ["extend", "optimize"])
 def test_a_campaign_budget_counts_the_runs_in_the_workbook(tmp_path, command):
+    if command == "optimize":
+        pytest.importorskip("sklearn")
     path = tmp_path / "c.xlsx"
     budget = "A + B <= 60 (campaign)"
     template = "optimize" if command == "optimize" else "linear"
