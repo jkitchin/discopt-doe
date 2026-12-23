@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or a polynomial model, and returns adjusted means, comparisons and corrected
   readings. Factors that are constant on a plate are tested between plates.
   `z_prime` gives the Z'-factor of each plate from two controls.
+- `optimize_round(batch_strategy=...)` chooses how a batch is built. The new
+  `"thompson"` draws one plausible response surface per pick from the surrogate's joint
+  posterior, which keeps a plate-sized batch informative where mean imputation flattens
+  the acquisition function, and fits the surrogate once instead of once per pick (48 runs
+  on the notebook's example: 0.5 s instead of 11 s). `"auto"`, the default, uses it from 8
+  runs up and mean imputation below. Surrogates gained `sample_latent` for the joint
+  draws; one that cannot draw them falls back with a warning. The mean-imputation path no
+  longer refits after its final pick.
 - `plate_layout` also keeps replicates and controls from touching (`separate`), keeps a
   dose series on one plate (`keep_together`, `spread_copies`), leaves a border of any
   width empty (`exclude="edge:2"`) and can spread empty wells (`empty="spread"`).

@@ -415,7 +415,121 @@ plt.tight_layout(); plt.show()
 )
 
 md(
-    """## 4. Practical guidance
+    r"""## 4. A whole plate at a time
+
+High-throughput work does not propose three runs: it fills a 96- or 384-well plate, so one
+round *is* one plate. Two things break at that size, and `batch_strategy` is how they are
+fixed.
+
+By default a batch is built greedily: pick the best candidate, pretend its response is the
+surrogate's predicted mean, refit, pick again. For a handful of runs that is the right
+thing. For ninety-six it is not, on two counts. The imputed means flatten the acquisition
+function, by orders of magnitude and quickly -- watch what the expected improvement of the
+24th and 48th picks below has decayed to -- so the rest of the plate is filled by a
+criterion that can no longer tell its candidates apart. And it refits the surrogate once
+per pick, which is 95 fits of a model that grows with every run.
+
+`batch_strategy="thompson"` draws one plausible response surface per pick from the
+surrogate's joint posterior and takes its best candidate {cite:p}`HernandezLobato2017`.
+Each draw is a different plausible optimum, so the plate spreads over the places that could
+be best, in proportion to how likely each is to be. The surrogate is fitted once, whatever
+the batch size. `"auto"`, the default, uses it from 8 runs up."""
+)
+
+code(
+    """import shutil
+import time
+
+strategies = {}
+for strategy in ["fantasy", "thompson"]:
+    shutil.copy(WORKBOOK3, "/tmp/plate_round.xlsx")
+    start = time.perf_counter()
+    out = optimize_round(
+        workbook="/tmp/plate_round.xlsx",
+        criterion=OptimizationCriterion.MAXIMIZE,
+        surrogate=gp_surrogate(noise=0.02),
+        batch_size=48,
+        batch_strategy=strategy,
+        seed=0,
+    )
+    strategies[strategy] = out
+    picks = ", ".join(f"{out.acquisition_scores[i]:.2e}" for i in [0, 23, 47])
+    print(f"{strategy:9s} {time.perf_counter() - start:5.1f} s   picks 1, 24, 48 scored {picks}")
+"""
+)
+
+code(
+    """fig, axes = plt.subplots(
+    1, 2, figsize=(11, 4.4), sharex=True, sharey=True, layout="constrained"
+)
+for ax, (strategy, out) in zip(axes, strategies.items()):
+    P = np.array([[d["x1"], d["x2"]] for d in out.next_designs])
+    ax.contour(G1, G2, Mu, levels=12, colors="0.8", linewidths=0.8)
+    ax.scatter(X[:, 0], X[:, 1], c="0.5", s=18, label="already run")
+    ax.scatter(P[:, 0], P[:, 1], c=np.arange(len(P)), cmap="plasma", s=45,
+               edgecolor="k", linewidth=0.4, label="proposed (dark = first)")
+    ax.scatter([1.0], [0.5], color="yellow", marker="*", s=220, edgecolor="k")
+    ax.set_title(f"{strategy}: 48 runs in one batch")
+    ax.set_xlabel("x1")
+axes[0].set_ylabel("x2")
+axes[0].legend(loc="lower left", fontsize=8)
+plt.show()
+"""
+)
+
+md(
+    r"""Mean imputation walks outward from the predicted optimum, each pick pushed off the
+last; the late picks are placed by what is left rather than by what is informative.
+Thompson sampling instead clusters where the optimum plausibly is, and keeps a tail of runs
+in the places that are still in contention.
+
+The proposals are plain dicts, so they go straight to `plate_layout`, which balances them
+over the plate and adds the controls -- a bowl-shaped incubator gradient would otherwise
+look like a response to the factors:"""
+)
+
+code(
+    """from discopt.doe import plate_layout
+
+shutil.copy(WORKBOOK3, "/tmp/plate_round.xlsx")
+plate_round = optimize_round(
+    workbook="/tmp/plate_round.xlsx",
+    criterion=OptimizationCriterion.MAXIMIZE,
+    surrogate=gp_surrogate(noise=0.02),
+    batch_size=88,
+    batch_strategy="thompson",
+    seed=1,
+)
+plate = plate_layout(plate_round.next_designs, controls={"blank": 4, "ref": 4}, seed=0)
+print(plate.summary())
+"""
+)
+
+md(
+    r"""`plate.worklist(...)` then turns the settings into transfer volumes, and once the
+readings come back, `plate_analysis` removes the row, column and edge effects before the
+next round sees the responses. See [](well-plates.ipynb).
+
+### How much is lost by committing a whole plate at once?
+
+`benchmarks/batch_active_learning` spends the same budget of 96 runs in rounds of 8, 24 and
+96 on test functions whose optimum is known, and scores the regret of the run each campaign
+would finally recommend. Two results worth knowing before planning a campaign:
+
+* Thompson sampling is 20 to 40 times faster to propose a plate, and about as accurate:
+  over 10 seeds it had the lower regret in 4 to 8 of them depending on the case. Treat it
+  as "about as good, much faster", not as a better answer. The flattened acquisition
+  function costs less than it looks like it should, because by the late picks the
+  surrogate already knows roughly where to look.
+* Batch size costs far more than the batch rule, and the cost grows with the number of
+  factors. On a 2-input problem one plate of 96 does about as well as twelve rounds of 8.
+  On a 6-input one it does not come close (regret 0.45 against 0.09, where a random design
+  gets 0.75): a single round cannot react to anything it measures, and no batch rule
+  repairs that. With many factors, prefer several smaller plates, or screen first."""
+)
+
+md(
+    """## 5. Practical guidance
 
 ### Choosing a surrogate
 
@@ -455,9 +569,15 @@ There is no fixed budget. Common heuristics:
 * Known constraints other than box bounds go in through `candidates=` or a
   `candidate_sampler`; failed runs marked with `infeasible_runs=` or
   `feasibility_column=` are learned from.
-* The greedy mean-imputation batch construction is fast but
-  suboptimal for very large batches; for $\\text{batch} > 8$
-  consider running rounds with smaller batches more often.
+* Thompson sampling needs a surrogate that can draw from a joint
+  posterior (the `"gp"` and `"response-surface"` presets, a
+  scikit-learn GP, or any estimator that falls back to bootstrap
+  refits). With anything else a large batch falls back to mean
+  imputation, with a warning.
+* A batch is chosen from the candidate pool, so a plate-sized batch
+  wants a pool well over the batch size (the default is 2048); with
+  `batch_strategy="thompson"` the joint draw over that pool is cubic
+  in its size, once per round.
 
 ## References
 
@@ -466,6 +586,8 @@ There is no fixed budget. Common heuristics:
 * {cite:t}`Jones1998` — Efficient Global Optimization (EGO):
   Kriging surrogate + Expected Improvement.
 * {cite:t}`Rasmussen2006` — the standard reference on GP regression.
+* {cite:t}`HernandezLobato2017` — Thompson sampling for batches of
+  hundreds, as used here for plate-sized rounds.
 * {cite:t}`Snoek2012` — modern recipes for batch Bayesian
   optimization in hyperparameter tuning, applicable to physical
   experimentation as well.

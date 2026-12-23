@@ -40,10 +40,14 @@ A single call to :func:`optimize_round`:
 4. draws a pool of ``n_candidates`` Sobol points inside the input
    bounds;
 5. scores each candidate with the acquisition function;
-6. greedily picks the top-``batch_size`` -- after each pick, the
-   chosen point is added back into the surrogate with its predicted
-   mean as a "fantasy" response, so the next pick sees lower
-   uncertainty there and the batch diversifies;
+6. picks ``batch_size`` runs, in one of two ways (``batch_strategy``):
+   mean imputation, which adds each pick back into the surrogate with
+   its predicted mean so the next pick sees lower uncertainty there,
+   or Thompson sampling, which draws a whole plausible response
+   surface per pick and takes its best point. Mean imputation is the
+   better choice for a handful of runs; past about eight its
+   acquisition values go flat and the picks stop being informative, so
+   a plate-sized batch should use Thompson sampling;
 7. appends the batch to the workbook as new pending runs and returns
    an :class:`OptimizationRoundResult`.
 
@@ -161,6 +165,10 @@ References
 * Box, Wilson (1951). *On the Experimental Attainment of Optimum
   Conditions.* JRSS-B 13:1-45. -- steepest-ascent / response-surface
   methodology.
+* Hernandez-Lobato, Requeima, Pyzer-Knapp, Aspuru-Guzik (2017).
+  *Parallel and Distributed Thompson Sampling for Large-scale
+  Accelerated Exploration of Chemical Space.* ICML. -- Thompson
+  sampling for batches of hundreds.
 * Snoek, Larochelle, Adams (2012). *Practical Bayesian Optimization
   of Machine Learning Algorithms.* NeurIPS. -- modern BO recipes.
 * Hase, Aldeghi, Hickman, Roch, Aspuru-Guzik (2021). *Gryffin: An
@@ -189,9 +197,13 @@ from discopt.doe.constraints import (
     as_list,
     compile_constraints,
 )
-from discopt.doe.surrogate import Surrogate, coerce_surrogate
+from discopt.doe.surrogate import Surrogate, coerce_surrogate, joint_latent_samples
 from discopt.doe.workbook import Workbook
 from discopt.doe._seed import SeedLike, normalize_seed
+
+
+#: From this many runs in one batch, ``batch_strategy="auto"`` uses Thompson sampling.
+_THOMPSON_FROM = 8
 
 
 class OptimizationCriterion(str, Enum):
@@ -212,6 +224,8 @@ class OptimizationRoundResult:
     incumbent_x: dict[str, float] | None
     incumbent_y: float | None
     acquisition_scores: list[float]
+    """Acquisition value of each recommended run; with
+    ``batch_strategy="thompson"``, the sampled response that won the pick."""
     surrogate_mode: str | None
     n_completed: int
     workbook_path: str
@@ -228,6 +242,8 @@ class OptimizationRoundResult:
     Choosing a point on it is a judgement about value, not about data."""
     scalarization_weights: list[list[float]] | None = None
     """The objective weights drawn for each recommended run (ParEGO)."""
+    batch_strategy: str = "fantasy"
+    """How the batch was chosen: ``"fantasy"`` (mean imputation) or ``"thompson"``."""
 
 
 def _candidate_rows(
@@ -488,7 +504,11 @@ def _pareto_mask(values: np.ndarray) -> np.ndarray:
 
 
 def _chebyshev_scalarization(
-    values: np.ndarray, weights: np.ndarray, rho: float = 0.05
+    values: np.ndarray,
+    weights: np.ndarray,
+    rho: float = 0.05,
+    *,
+    scale: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     """ParEGO's augmented Chebyshev scalarization, "larger is better".
 
@@ -499,8 +519,7 @@ def _chebyshev_scalarization(
     cannot; the small augmentation term keeps it from stopping on a weakly
     dominated point (Knowles 2006).
     """
-    lo = values.min(axis=0)
-    hi = values.max(axis=0)
+    lo, hi = (values.min(axis=0), values.max(axis=0)) if scale is None else scale
     span = np.where(hi > lo, hi - lo, 1.0)
     # ParEGO is written for minimization, and the direction matters: the
     # weighted *cost* that is largest is the one the max picks up, so a bigger
@@ -699,6 +718,7 @@ def optimize_round(
     surrogate: object = "gp",
     acquisition: str | Callable = "expected_improvement",
     batch_size: int = 1,
+    batch_strategy: str = "auto",
     n_candidates: int = 2048,
     candidate_sampler: str | Callable[..., Any] = "sobol",
     candidates: np.ndarray | Sequence[Sequence[float]] | Sequence[dict[str, float]] | None = None,
@@ -730,8 +750,32 @@ def optimize_round(
         Looked up via :func:`~discopt.doe.acquisition.resolve_acquisition`.
     batch_size : int, default 1
         Number of new experiments to recommend.
+    batch_strategy : ``"auto"``, ``"fantasy"`` or ``"thompson"``, default ``"auto"``
+        How a batch of more than one run is chosen.
+
+        ``"fantasy"`` picks greedily by the acquisition function, adding each
+        pick back into the surrogate with its predicted mean so the next pick
+        sees no uncertainty there. It is the better choice for a few runs, but
+        it refits the surrogate once per pick, and by about the eighth the
+        imputed means have flattened the acquisition: expected improvement is
+        then ~0 everywhere and the remaining picks carry little information.
+
+        ``"thompson"`` instead draws one plausible response surface per pick
+        from the surrogate's joint posterior and takes its best candidate
+        (Hernandez-Lobato et al. 2017). Each draw is a different plausible
+        optimum, so the batch spreads over them in proportion to how likely
+        each is to be best, and the surrogate is fitted once however large the
+        batch. This is what to use for a plate: tens to hundreds of runs at a
+        time. It needs a surrogate that can draw jointly (the ``"gp"`` and
+        ``"response-surface"`` presets, a scikit-learn GP, or any estimator
+        wrapped with the bootstrap fallback); ``acquisition`` is not used.
+
+        ``"auto"`` uses Thompson sampling from 8 runs up when the surrogate can
+        draw jointly, and mean imputation otherwise.
     n_candidates : int, default 2048
-        Size of the candidate pool sampled inside the bounding box.
+        Size of the candidate pool sampled inside the bounding box. With
+        ``batch_strategy="thompson"`` a joint draw over the whole pool costs
+        O(n_candidates^3) once; a few thousand is comfortable.
     candidate_sampler : ``"sobol"``, ``"uniform"``, or callable
         Sobol gives better space-filling for the same budget. A callable
         ``f(n, rng)`` returns ``n`` candidates (an array ordered like
@@ -943,6 +987,10 @@ def optimize_round(
                 "every candidate is already in the workbook, so there is nothing new to "
                 "propose; pass allow_repeats=True to replicate runs"
             )
+    if batch_strategy not in ("auto", "fantasy", "thompson"):
+        raise ValueError(
+            f"batch_strategy must be 'auto', 'fantasy' or 'thompson', got {batch_strategy!r}"
+        )
     n_picks = min(int(batch_size), len(candidate_rows))
     if n_picks < int(batch_size):
         warnings.warn(
@@ -1017,6 +1065,47 @@ def optimize_round(
     if incumbent_y is None and Y is None:
         incumbent_for_acq *= direction
 
+    # Thompson sampling: one plausible response surface per pick, drawn up front.
+    # The surrogate is never refitted, so a batch of hundreds costs one fit.
+    draws: np.ndarray | None = None
+    objective_models: list[Surrogate] = []
+    strategy = "fantasy"
+    if n_picks > 1 and not searching and batch_strategy != "fantasy":
+        if Y is None:
+            draws = joint_latent_samples(s, candidates_std, n_picks, rng)
+        else:
+            # One surrogate per objective, so a draw is a plausible value of every
+            # objective at once and the scalarization can be applied to the draw.
+            for j in range(Y.shape[1]):
+                model = coerce_surrogate(surrogate, random_state=seed)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore", message="the fitted GP noise sits on its floor"
+                    )
+                    model.fit(X, Y[:, j])
+                objective_models.append(model)
+            per_objective = [
+                joint_latent_samples(m, candidates_std, n_picks, rng) for m in objective_models
+            ]
+            if all(d is not None for d in per_objective):
+                draws = np.stack(per_objective, axis=-1)  # (picks, candidates, objectives)
+        if draws is None:
+            objective_models = []
+            if batch_strategy == "thompson":
+                warnings.warn(
+                    f"the surrogate ({type(s).__name__}) cannot draw from a joint posterior, "
+                    "which Thompson sampling needs; falling back to mean imputation. Use the "
+                    "'gp' preset, a scikit-learn GP, or a surrogate with sample_latent().",
+                    stacklevel=2,
+                )
+        elif batch_strategy == "thompson" or n_picks >= _THOMPSON_FROM:
+            strategy = "thompson"
+        else:
+            draws = None
+            objective_models = []
+    if strategy == "thompson" and objective_models:
+        s = objective_models[0]
+
     available = np.ones(len(candidate_rows), dtype=bool)
     for k in range(n_picks):
         if compiled is not None and compiled.batch_limits:
@@ -1032,7 +1121,14 @@ def optimize_round(
                 break
         else:
             now = np.ones(len(candidate_rows), dtype=bool)
-        if Y is not None and not searching:
+        if Y is not None and strategy == "thompson":
+            # ParEGO weights still spread the batch along the trade-off; here they
+            # scalarize a *drawn* set of objective values, on the scale of what has
+            # been observed so that a weight means the same thing from pick to pick.
+            w = rng.dirichlet(np.ones(Y.shape[1]))
+            weights_used.append([float(v) for v in w])
+            scores = _chebyshev_scalarization(draws[k], w, scale=(Y.min(axis=0), Y.max(axis=0)))
+        elif Y is not None and not searching:
             # ParEGO: a fresh weight vector per requested run. The spread of a
             # batch comes from the spread of the weights, so the fantasy
             # refitting the single-objective path uses is neither needed nor
@@ -1050,7 +1146,10 @@ def optimize_round(
             else:
                 incumbent_for_acq = float(np.max(y_round if met is None else y_round[met]))
 
-        if searching:
+        if strategy == "thompson":
+            if Y is None:  # with objectives the scalarized draw above is the score
+                scores = direction * draws[k]
+        elif searching:
             # Look for a first run that meets the limits. After the first pick the
             # uncertainty of the response keeps the batch from crowding one spot.
             scores = np.ones(len(candidate_rows))
@@ -1066,15 +1165,17 @@ def optimize_round(
                 acq_kwargs=acq_kwargs,
             )
             scores = np.asarray(scores, dtype=float).ravel()
+        # A drawn response is signed like UCB, whatever the sign of its values.
+        signed = strategy == "thompson"
         if p_feasible is not None:
-            if np.all(scores >= 0.0):  # EI, max_variance: weight by P(feasible)
+            if not signed and np.all(scores >= 0.0):  # EI, max_variance: weight by P(feasible)
                 scores = scores * p_feasible
             else:  # signed scores (UCB, steepest ascent): drop likely failures
                 scores = np.where(p_feasible >= 0.5, scores, -np.inf)
         if p_limit is not None:
             if not allowed.any():
                 scores = p_limit
-            elif np.all((scores >= 0.0) | np.isneginf(scores)):
+            elif not signed and np.all((scores >= 0.0) | np.isneginf(scores)):
                 scores = np.where(p_limit > 0, scores, 0.0) * np.where(p_limit > 0, p_limit, 1.0)
             else:
                 scores = np.where(p_limit >= 0.5, scores, -np.inf)
@@ -1096,9 +1197,13 @@ def optimize_round(
         chosen_idx.append(pick)
         chosen_scores.append(float(scores[pick]))
 
+        if strategy == "thompson":
+            continue  # the next draw, not a fantasy, diversifies here
         if Y is not None and not searching:
             continue  # the next weight vector, not a fantasy, diversifies here
 
+        if k == n_picks - 1:
+            break  # no pick left to diversify from the last one
         # Mean-imputation: pretend the chosen point's response is the
         # surrogate's mean. Re-fit so the next pick sees lower
         # uncertainty there and diversifies.
@@ -1124,6 +1229,7 @@ def optimize_round(
             "criterion": crit.value,
             "acquisition": acquisition if isinstance(acquisition, str) else acq_fn.__name__,
             "batch_size": len(next_designs),
+            "batch_strategy": strategy,
             "n_completed": len(completed),
             "surrogate_mode": getattr(s, "mode", None),
             **({"constraints": [str(c) for c in rules]} if rules else {}),
@@ -1144,6 +1250,7 @@ def optimize_round(
         limit_probability=None if p_limit is None else [float(p_limit[i]) for i in chosen_idx],
         pareto_front=pareto_front,
         scalarization_weights=weights_used,
+        batch_strategy=strategy,
     )
 
 

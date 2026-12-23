@@ -286,6 +286,9 @@ design.active_constraints                        # the ones that restrict this r
 - `ResponseLimit(..., confidence=0.95)` adds a margin for *parameter* uncertainty
   (per run, per side, first order; not measurement noise). It needs data
   (`prior_fim`), so use it from the second batch on.
+- `optimize_round(batch_strategy=...)`: `"auto"` (default) uses Thompson sampling
+  from 8 runs per batch up, mean imputation below; `"thompson"` and `"fantasy"` force
+  one. Use `"thompson"` for a plate-sized batch, then `plate_layout(...)` to place it.
 - In `optimize_round`, `ResponseLimit` names a measured column of the workbook (add it
   with `--extra-column`). A second surrogate learns it. The best run so far is then
   the best one that *met* the limits, or none.

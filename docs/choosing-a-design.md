@@ -476,6 +476,14 @@ rather than one point at a time — the information matrix is additive over
 independent runs, so a joint design beats picking the best point $N$ times
 {cite:p}`Galvanin2007,Sandrin2025`. See {doc}`notebooks/tutorial_batch_doe`.
 
+**A whole plate at once.** For an optimization round the size of a 96- or
+384-well plate, `optimize_round(batch_size=88, batch_strategy="thompson")` draws
+one plausible response surface per pick instead of imputing means, which keeps
+the late picks informative and fits the surrogate once rather than once per run
+{cite:p}`HernandezLobato2017`. Hand `result.next_designs` to `plate_layout` to
+place them. Expect the batch *size* to cost more than the rule that chose it,
+the more so with many factors: see `benchmarks/batch_active_learning`.
+
 **Only some quantities matter.** With many parameters and a small budget, the
 question is often narrower than "all the parameters": a prediction at the
 plant's operating point, a derived quantity such as a half-life, or two of
