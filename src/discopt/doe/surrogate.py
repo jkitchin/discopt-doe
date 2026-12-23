@@ -418,6 +418,7 @@ class GPSurrogate:
         n_restarts: int = 4,
         random_state: int | None = 0,
         priors: bool = True,
+        relative_length_scales: bool = True,
     ):
         if isinstance(noise, str):
             if noise != "auto":
@@ -436,6 +437,7 @@ class GPSurrogate:
         self.n_restarts = int(n_restarts)
         self.random_state = random_state
         self.priors = bool(priors)
+        self.relative_length_scales = bool(relative_length_scales)
         self.estimator: Any = None
         self.ard_: bool | None = None
         self.length_scales_: np.ndarray | None = None
@@ -543,8 +545,11 @@ class GPSurrogate:
         y_var = float(np.var(y)) if n > 1 and np.var(y) > 0 else 1.0
         span = np.ptp(X, axis=0) if n > 1 else np.ones(d)
         span = np.where(span > 0, span, 1.0)
-        scale = np.std(X, axis=0) if n > 1 else np.ones(d)
-        scale = np.where(scale > 0, scale, span)
+        if self.relative_length_scales and n > 1:
+            scale = np.std(X, axis=0)
+            scale = np.where(scale > 0, scale, span)
+        else:
+            scale = np.ones(d)
 
         fixed_noise: float | None
         if isinstance(self.noise, str):  # "auto"
@@ -680,6 +685,7 @@ def gp_surrogate(
     n_restarts: int = 4,
     random_state: int | None = 0,
     priors: bool = True,
+    relative_length_scales: bool = True,
 ) -> GPSurrogate:
     """The ``"gp"`` preset: a Gaussian-process surrogate with calibrated defaults.
 
@@ -698,9 +704,12 @@ def gp_surrogate(
         Matérn smoothness.
     length_scale_bounds : (float, float), default (0.05, 100)
         Bounds on the length-scales, as multiples of each input's standard
-        deviation in the data passed to ``fit`` (so the defaults work for
-        inputs on any scale; inside :func:`~discopt.doe.optimize_round`, whose
-        inputs are standardized, that is the inputs' own units).
+        deviation in the data passed to ``fit``, so the defaults work for
+        inputs on any scale (0..1000 or 0..0.01). With
+        ``relative_length_scales=False`` they are absolute, in the units of the
+        inputs; :func:`~discopt.doe.optimize_round` uses that for the ``"gp"``
+        preset when it standardizes the inputs itself, since it also sets the
+        scale of categorical indicator and descriptor columns on purpose.
     noise_floor : float, default 0.01
         Smallest fitted noise variance, as a fraction of the response
         variance (0.01 = a noise SD of 10% of the response SD).
@@ -713,6 +722,9 @@ def gp_surrogate(
         priors on the length-scales and the noise (see the module docstring).
         ``False`` gives plain maximum likelihood, which can read a small
         design as all noise, or as noise-free.
+    relative_length_scales : bool, default True
+        Interpret ``length_scale_bounds`` (and the starting length-scale)
+        relative to each input's standard deviation in the data; see above.
     """
     _require_sklearn()
     return GPSurrogate(
@@ -724,6 +736,7 @@ def gp_surrogate(
         n_restarts=n_restarts,
         random_state=random_state,
         priors=priors,
+        relative_length_scales=relative_length_scales,
     )
 
 

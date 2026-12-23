@@ -289,3 +289,26 @@ def test_gp_preset_is_scale_equivariant(scale):
     np.testing.assert_allclose(mu, mu_ref, atol=1e-4)
     np.testing.assert_allclose(sd, sd_ref, atol=1e-4)
     assert np.sqrt(np.mean((mu - f(Xt[:, 0])) ** 2)) < 0.05
+
+
+def test_expected_improvement_is_non_negative_and_quiet():
+    """EI is >= 0 by definition; the erf-based CDF cancelled to -2e-16 in the tail,
+    and a tiny σ overflowed z*z (RuntimeWarning)."""
+    from discopt.doe.acquisition import expected_improvement
+
+    class _S:
+        def __init__(self, mu, sd):
+            self.mu, self.sd = np.asarray(mu, float), np.asarray(sd, float)
+
+        def predict(self, X):
+            return self.mu, self.sd
+
+    mu = np.linspace(-40, 0, 4001)
+    ei = expected_improvement(_S(mu, np.ones_like(mu)), mu[:, None], y_best=0.0, direction=1)
+    assert np.all(ei >= 0.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        ei = expected_improvement(
+            _S([2.0, 0.0], [1e-300, 1e-300]), np.zeros((2, 1)), y_best=1.0, direction=1
+        )
+    np.testing.assert_allclose(ei, [1.0, 0.0])
