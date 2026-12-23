@@ -36,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `normalize_plates` computes percent of control, percent inhibition, z-scores and
   B-scores, `plate_quality` reports Z', SSMD and related measures, and `dose_response`
   fits four-parameter logistic curves together with the position effects.
+- `discopt doe plate layout|worklist|analyze`, so a plate campaign needs no Python.
+  `layout` places a workbook's pending runs (or a CSV of runs) on plates and prints a
+  plate map; `worklist` turns the settings into transfers; `analyze` reads a plate reader's
+  export and reports the conditions with the position effects removed, with Z', the usual
+  screening scores and comparisons against a reference. The layout is written as JSON and
+  read back by the other two, so the readings can arrive days later.
+- `discopt doe optimize --batch-strategy auto|fantasy|thompson`, which is how a
+  plate-sized batch is asked for from the command line.
 - A notebook, *Designs on well plates*, and `benchmarks/plate_layouts`, which measures
   layouts against those of `designit`, `blocksdesign` and `wellshuffled`, and lists what other
   plate tools offer.

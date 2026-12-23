@@ -102,3 +102,48 @@ discopt doe status c.xlsx --profile              # is that SE honest? (profile l
 - `status` judges the tolerance at the declared measurement error, the scale
   the designs are predicted on. The parameters table may use the residual
   sigma instead, so the two SEs can differ.
+
+## Well plates (`discopt doe plate`)
+
+Three verbs around one file: `layout` writes the layout as JSON, `worklist` and
+`analyze` read it back, so the readings can arrive long after the plates were poured.
+
+```bash
+# 1. place the runs. A workbook (its pending runs) or a CSV whose header names the factors.
+discopt doe plate layout c.xlsx --control blank:8 --control ref:4 --exclude edge \
+    --replicates 3 --wells 384 --show dose --csv wells.csv --plate-csv map.csv --seed 0
+#    -> c.plate.json, and a plate map on the terminal
+discopt doe plate layout doses.csv --keep-together compound --plates 4   # a dose series per plate
+discopt doe plate layout doses.csv --plate-by temp --plates 4            # one temperature per plate
+
+# 2. what goes in each well (down the columns, as a multichannel head moves)
+discopt doe plate worklist c.plate.json --stock drug=10,1000 --volume cells \
+    --fill buffer --total 200 --min-volume 2 --control-setting ref.drug=1 -o work.csv
+
+# 3. the readings, with the position effects removed
+discopt doe plate analyze c.plate.json --readings reader.csv --position surface \
+    --use-control ref --compare "compound=A, dose=1" --adjust bh \
+    --quality --positive kill --negative dmso --normalize robust_zscore \
+    -o scored.csv --save-layout scored.json
+```
+- `--runs-from pending|completed|all` chooses which runs of a workbook to place;
+  pending is the default, so `optimize` then `plate layout` places the new batch.
+  Responses and bookkeeping columns are left out of the layout.
+- `--control NAME:COUNT` spreads the controls with the samples; `NAME:A1,H12` fixes
+  wells, which makes them share that position's bias. Repeat the option per control.
+- `--exclude edge` (or `edge:2`, `A1`, `A1:B12`, a row `A`, a column `12`) leaves wells
+  empty on every plate. `--empty spread` scatters the unused wells instead of filling
+  the middle first.
+- The map prints the control's name in its wells and `.` where a well is empty or
+  excluded. `--show COLUMN` picks what the samples show (default `condition`).
+- `worklist`: `--volume FACTOR[=SOURCE]` for factors that are already volumes,
+  `--stock FACTOR=CONC[,CONC]` for final concentrations (several stocks: each well uses
+  the strongest it can). `--decimals` (default 3) keeps the file readable; the fill
+  volume is rounded too, so a well can miss its total by one step.
+- `analyze` needs replicated wells for the default `--model conditions`. An optimize
+  batch has none, so use `--model linear|quadratic`, which fits the factors instead.
+- `--compare` takes a condition's label or its settings (`"compound=A, dose=1"`); the
+  error lists the conditions with their settings when it matches none.
+- `--readings` takes a reader export with one table per plate, in plate order;
+  `--table NAME` names them when the file holds more. Without `--readings` the layout
+  must already hold the response column (from an earlier `--save-layout`).

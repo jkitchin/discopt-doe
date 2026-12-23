@@ -43,6 +43,14 @@ from discopt.doe.templates import (
     template_parameter_names,
 )
 from discopt.doe.anova import _effect_coded
+from discopt.doe.plate_commands import (
+    PlateAnalyzeParams,
+    PlateLayoutParams,
+    PlateWorklistParams,
+    do_plate_analyze,
+    do_plate_layout,
+    do_plate_worklist,
+)
 from discopt.doe.linear_design import design_row
 from discopt.doe.workbook import (
     InputSpec,
@@ -919,6 +927,7 @@ class OptimizeParams:
     surrogate: str | None = None
     acquisition: str | None = None
     batch_size: int = 4
+    batch_strategy: str = "auto"
     n_candidates: int = 2048
     seed: int | None = None
     acquisition_kwargs: dict[str, float] | None = None
@@ -3196,6 +3205,7 @@ def do_optimize(params: OptimizeParams) -> dict[str, Any]:
             surrogate=surrogate_obj,
             acquisition=acquisition,
             batch_size=int(params.batch_size),
+            batch_strategy=params.batch_strategy,
             n_candidates=int(params.n_candidates),
             seed=params.seed,
             acquisition_kwargs=params.acquisition_kwargs,
@@ -3218,6 +3228,7 @@ def do_optimize(params: OptimizeParams) -> dict[str, Any]:
         "warnings": warnings,
         "surrogate_mode": result.surrogate_mode,
         "batch_size": int(params.batch_size),
+        "batch_strategy": result.batch_strategy,
         "n_completed": result.n_completed,
         "incumbent_x": result.incumbent_x,
         "incumbent_y": result.incumbent_y,
@@ -6557,6 +6568,7 @@ def _cmd_optimize(args) -> int:
                 surrogate=args.surrogate,
                 acquisition=args.acquisition,
                 batch_size=int(args.batch_size),
+                batch_strategy=args.batch_strategy,
                 n_candidates=int(args.n_candidates),
                 seed=args.seed,
                 acquisition_kwargs=acq_kwargs,
@@ -6578,6 +6590,8 @@ def _cmd_optimize(args) -> int:
             f"  criterion:    {out['criterion']}   acquisition: {out['acquisition']}   "
             f"surrogate: {out['surrogate']} ({out['surrogate_mode']})"
         )
+        if int(out["batch_size"]) > 1:
+            print(f"  batch rule:   {out['batch_strategy']}")
         print(f"  completed:    {out['n_completed']} runs")
         if out["incumbent_x"] is not None:
             x_str = ", ".join(f"{k}={v:.4g}" for k, v in out["incumbent_x"].items())
@@ -6603,6 +6617,179 @@ def _cmd_optimize(args) -> int:
 # ──────────────────────────────────────────────────────────────────
 # gui
 # ──────────────────────────────────────────────────────────────────
+
+
+def _fmt(value: Any, width: int = 10) -> str:
+    if value is None:
+        return f"{'-':>{width}s}"
+    if isinstance(value, float):
+        return f"{value:>{width}.4g}"
+    return f"{str(value):>{width}s}"
+
+
+def _print_table(rows, columns, indent: str = "    ") -> None:
+    """A small table, columns named as given; ``(key, header)`` to rename one."""
+    pairs = [(c, c) if isinstance(c, str) else c for c in columns]
+    widths = [max(len(head), *(len(_fmt(r.get(key), 0)) for r in rows)) for key, head in pairs]
+    print(indent + "  ".join(f"{h:>{w}s}" for (_, h), w in zip(pairs, widths)))
+    for r in rows:
+        print(indent + "  ".join(_fmt(r.get(k), w) for (k, _), w in zip(pairs, widths)))
+
+
+def _cmd_plate_layout(args) -> int:
+    try:
+        out = do_plate_layout(
+            PlateLayoutParams(
+                runs=Path(args.runs),
+                which=args.runs_from,
+                output=args.output,
+                csv_path=args.csv,
+                plate_csv=args.plate_csv,
+                plate_csv_columns=args.plate_csv_column or ("condition",),
+                show=args.show,
+                wells=int(args.wells),
+                replicates=int(args.replicates),
+                controls=args.control,
+                exclude=args.exclude or (),
+                n_plates=args.plates,
+                plate_by=args.plate_by or (),
+                keep_together=args.keep_together or (),
+                spread_copies=not args.no_spread_copies,
+                empty=args.empty,
+                factors=args.factor or None,
+                balance=not args.no_balance,
+                separate=not args.no_separate,
+                seed=args.seed,
+            )
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, KeyError) as e:
+        return _fail(args, str(e))
+    if args.json:
+        print(_dump_json(out, indent=2, default=str))
+        return 0
+    print(out["summary"])
+    if out["efficiency"] is not None:
+        print(f"efficiency after adjusting for plate, row and column: {out['efficiency']:.3f}")
+    print(f"\nplate 1 of {out['n_plates']}, showing {out['map_column']}:")
+    print(out["map"])
+    for kind, path in out["written"].items():
+        print(f"wrote {kind}: {path}")
+    if out["n_plates"] > 1:
+        print(f"(the other {out['n_plates'] - 1} plate(s) are in the files above)")
+    return 0
+
+
+def _cmd_plate_worklist(args) -> int:
+    try:
+        out = do_plate_worklist(
+            PlateWorklistParams(
+                layout=Path(args.layout),
+                output=args.output,
+                volumes=args.volume or (),
+                stocks=args.stock or (),
+                fill=args.fill,
+                total=args.total,
+                min_volume=float(args.min_volume),
+                control_settings=args.control_setting or (),
+                pad=bool(args.pad),
+                decimals=args.decimals,
+            )
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, KeyError) as e:
+        return _fail(args, str(e))
+    if args.json:
+        print(_dump_json(out, indent=2, default=str))
+        return 0
+    print(f"{out['n_transfers']} transfers")
+    for source, volume in out["total_volume"].items():
+        print(f"  {source}: {volume:g} in total")
+    if out["written"]:
+        for kind, path in out["written"].items():
+            print(f"wrote {kind}: {path}")
+    else:
+        _print_table(out["transfers"][:10], ["source", "plate", "well", "volume"])
+        if out["n_transfers"] > 10:
+            print(f"    ... {out['n_transfers'] - 10} more; pass -o to write them all")
+    return 0
+
+
+def _cmd_plate_analyze(args) -> int:
+    try:
+        out = do_plate_analyze(
+            PlateAnalyzeParams(
+                layout=Path(args.layout),
+                readings=args.readings,
+                tables=args.table or (),
+                response=args.response,
+                position=args.position,
+                per_plate=not args.pooled_position,
+                use_controls=args.use_control or (),
+                compare=args.compare,
+                adjust=args.adjust,
+                normalize=args.normalize,
+                positive=args.positive,
+                negative=args.negative,
+                quality=bool(args.quality),
+                output=args.output,
+                plate_csv=args.plate_csv,
+                save_layout=args.save_layout,
+                model=args.model,
+            )
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, KeyError) as e:
+        return _fail(args, str(e))
+    if args.json:
+        print(_dump_json(out, indent=2, default=str))
+        return 0
+    print(out["summary"])
+    if out["efficiency"] is not None:
+        print(f"efficiency of the comparisons: {out['efficiency']:.3f}")
+    if not out["plates_removed"] and out["n_plates"] > 1:
+        print("note: the plates share no condition, so their effects stay in the residual")
+    if out["means"]:
+        print("\nposition-adjusted means:")
+        factors = [f for f in out["factors"] if f in out["means"][0]]
+        _print_table(out["means"], ["label", *factors, "n", "mean", "se"])
+    if out["coefficients"]:
+        print("\ncoefficients:")
+        _print_table(out["coefficients"], ["term", "estimate", "se", "t", "p"])
+    if out["plate_means"]:
+        print(f"\nplate means ({', '.join(out['plate_level_factors'])}):")
+        _print_table(
+            out["plate_means"],
+            [*out["plate_level_factors"], ("n_plates", "plates"), "mean", "se"],
+        )
+    if out.get("comparisons"):
+        print(f"\nagainst {out['compare']} ({out['adjust']}-adjusted):")
+        _print_table(
+            out["comparisons"],
+            ["label", "difference", "se", "t", "p", ("p_adjusted", "p_adj")],
+        )
+    if out.get("quality"):
+        print("\nassay quality:")
+        _print_table(
+            out["quality"],
+            [
+                "plate",
+                ("z_prime", "Z'"),
+                ("robust_z_prime", "robust Z'"),
+                "ssmd",
+                ("signal_to_background", "S/B"),
+                ("cv_positive", "CV+ %"),
+                ("cv_negative", "CV- %"),
+            ],
+        )
+    if out.get("extremes"):
+        column = out["normalized_column"]
+        print(f"\nlowest and highest {column}:")
+        keys = ["plate", "well", *out["factors"], "role", column]
+        for which in ("lowest", "highest"):
+            rows = out["extremes"][which][:5]
+            print(f"  {which}:")
+            _print_table(rows, [k for k in keys if k in rows[0]], indent="    ")
+    for kind, path in out["written"].items():
+        print(f"wrote {kind}: {path}")
+    return 0
 
 
 def _cmd_gui(args) -> int:
@@ -7204,6 +7391,17 @@ def add_subparser(subparsers) -> None:
         help="Number of new runs to recommend (default 4).",
     )
     p_opt.add_argument(
+        "--batch-strategy",
+        default="auto",
+        choices=("auto", "fantasy", "thompson"),
+        help=(
+            "How to choose a batch of more than one run. 'fantasy' picks greedily by the "
+            "acquisition, imputing each pick's response; 'thompson' draws one plausible "
+            "response surface per pick, which keeps a plate-sized batch informative and "
+            "fits the surrogate once. 'auto' (default) uses thompson from 8 runs up."
+        ),
+    )
+    p_opt.add_argument(
         "--n-candidates",
         type=int,
         default=2048,
@@ -7342,6 +7540,242 @@ def add_subparser(subparsers) -> None:
     p_addf.set_defaults(doe_func=_cmd_add_factor)
 
     # --- gui ---
+    # --- plate ---
+    p_plate = doe_sub.add_parser(
+        "plate",
+        help="Lay a design out on well plates, and analyse the readings.",
+        description=(
+            "Place runs on 96- or 384-well plates balanced over rows, columns and plates, "
+            "turn the settings into transfer volumes, and analyse the readings with the "
+            "position effects removed. The layout file written by `layout` is what the "
+            "other verbs read, so the readings can arrive later."
+        ),
+    )
+    plate_sub = p_plate.add_subparsers(dest="plate_verb", metavar="<verb>", required=True)
+
+    p_pl = plate_sub.add_parser(
+        "layout",
+        help="Assign the runs of a design to wells.",
+        description=(
+            "Balance the runs over plates, rows, columns and the edge, keep replicates "
+            "from touching, and add the controls. Writes the layout as JSON for "
+            "`discopt doe plate worklist` and `analyze`."
+        ),
+    )
+    p_pl.add_argument(
+        "runs",
+        help="A campaign workbook (.xlsx), or a CSV whose header names the factors.",
+    )
+    p_pl.add_argument(
+        "--runs-from",
+        default="pending",
+        choices=("pending", "completed", "all"),
+        help="Which runs of a workbook to place (default: the pending ones).",
+    )
+    p_pl.add_argument("-o", "--output", help="Layout JSON (default: <runs>.plate.json).")
+    p_pl.add_argument("--csv", help="Also write one line per filled well here.")
+    p_pl.add_argument("--plate-csv", help="Also write plate-shaped tables here.")
+    p_pl.add_argument(
+        "--plate-csv-column",
+        action="append",
+        help="Column for --plate-csv (repeatable; default: condition).",
+    )
+    p_pl.add_argument(
+        "--show", default="condition", help="Column to print as a plate map (default: condition)."
+    )
+    p_pl.add_argument(
+        "--wells",
+        type=int,
+        default=96,
+        help="Wells per plate: 6, 12, 24, 48, 96, 384 or 1536 (default 96).",
+    )
+    p_pl.add_argument(
+        "--replicates", type=int, default=1, help="Wells per run of the design (default 1)."
+    )
+    p_pl.add_argument(
+        "--control",
+        action="append",
+        metavar="NAME:COUNT",
+        help=(
+            "Control wells on every plate: 'blank:8' spreads 8 over the plate, "
+            "'pos:A1,H12' fixes them. Repeatable."
+        ),
+    )
+    p_pl.add_argument(
+        "--exclude",
+        action="append",
+        metavar="WELLS",
+        help="Wells to leave empty: 'edge', 'edge:2', 'A1', 'A1:B12', a row 'A' or a column '12'.",
+    )
+    p_pl.add_argument(
+        "--plates", type=int, default=None, help="Plates to use (default: as few as possible)."
+    )
+    p_pl.add_argument(
+        "--plate-by",
+        action="append",
+        metavar="FACTOR",
+        help="A factor held constant on each plate (an incubator temperature). Repeatable.",
+    )
+    p_pl.add_argument(
+        "--keep-together",
+        action="append",
+        metavar="FACTOR",
+        help="A factor whose sets must not be split over plates, e.g. a compound's dose series.",
+    )
+    p_pl.add_argument(
+        "--no-spread-copies",
+        action="store_true",
+        help="With --keep-together, keep every copy of a set on one plate.",
+    )
+    p_pl.add_argument(
+        "--empty",
+        default="edge",
+        choices=("edge", "spread"),
+        help="Where unused wells go (default: the edge first).",
+    )
+    p_pl.add_argument(
+        "--factor",
+        action="append",
+        help="A column that defines a condition (default: the workbook's inputs, or every column).",
+    )
+    p_pl.add_argument("--no-balance", action="store_true", help="Place at random instead.")
+    p_pl.add_argument(
+        "--no-separate", action="store_true", help="Allow replicates in touching wells."
+    )
+    p_pl.add_argument("--seed", type=int, default=None, help="Reproducible layout.")
+    _add_json(p_pl)
+    p_pl.set_defaults(doe_func=_cmd_plate_layout)
+
+    p_pw = plate_sub.add_parser(
+        "worklist",
+        help="Turn a layout into transfer volumes.",
+        description=(
+            "One line per source and well, down the columns as a multichannel head moves. "
+            "Factors that are volumes are used as they are; factors that are final "
+            "concentrations need --stock."
+        ),
+    )
+    p_pw.add_argument("layout", help="Layout JSON from `discopt doe plate layout`.")
+    p_pw.add_argument("-o", "--output", help="Write the worklist here as CSV.")
+    p_pw.add_argument(
+        "--volume",
+        action="append",
+        metavar="FACTOR[=SOURCE]",
+        help="A factor whose value is a volume, and the source it comes from. Repeatable.",
+    )
+    p_pw.add_argument(
+        "--stock",
+        action="append",
+        metavar="FACTOR=CONC[,CONC]",
+        help=(
+            "A factor that is a final concentration, with its stock's concentration in the "
+            "same unit. Several stocks: each well uses the strongest it can. Repeatable."
+        ),
+    )
+    p_pw.add_argument("--fill", help="Source that brings every well up to --total.")
+    p_pw.add_argument("--total", type=float, default=None, help="Final volume per well.")
+    p_pw.add_argument(
+        "--min-volume",
+        type=float,
+        default=0.0,
+        help="Smallest volume the instrument can dispense; a smaller transfer is an error.",
+    )
+    p_pw.add_argument(
+        "--control-setting",
+        action="append",
+        metavar="CONTROL.FACTOR=VALUE",
+        help="What a control's wells contain. Controls not named get no transfers. Repeatable.",
+    )
+    p_pw.add_argument("--pad", action="store_true", help="Write wells as A01 rather than A1.")
+    p_pw.add_argument(
+        "--decimals",
+        type=int,
+        default=3,
+        help=(
+            "Round the volumes to this many decimals (default 3; no instrument resolves "
+            "more). The fill volume is rounded too, so a well can miss its total by one step."
+        ),
+    )
+    _add_json(p_pw)
+    p_pw.set_defaults(doe_func=_cmd_plate_worklist)
+
+    p_pa = plate_sub.add_parser(
+        "analyze",
+        help="Analyse plate readings with the position effects removed.",
+        description=(
+            "Fit the conditions together with the row, column and edge effects, so a "
+            "gradient over the plate is not read as a response to the factors. Also "
+            "computes Z' and SSMD, and the usual screening scores."
+        ),
+    )
+    p_pa.add_argument("layout", help="Layout JSON from `discopt doe plate layout`.")
+    p_pa.add_argument(
+        "--readings",
+        help=(
+            "A plate-shaped file from the reader (comma-, semicolon- or tab-separated). "
+            "Without it the layout must already hold the readings."
+        ),
+    )
+    p_pa.add_argument(
+        "--table",
+        action="append",
+        help="Name of a table in --readings, one per plate, in plate order. Repeatable.",
+    )
+    p_pa.add_argument("--response", default="y", help="Name for the readings (default y).")
+    p_pa.add_argument(
+        "--position",
+        default="row,column",
+        help=(
+            "Position effects: 'row,column' (default), 'surface' for a smooth quadratic, "
+            "'edge', or 'none'."
+        ),
+    )
+    p_pa.add_argument(
+        "--pooled-position",
+        action="store_true",
+        help="One position pattern for all plates, rather than one per plate.",
+    )
+    p_pa.add_argument(
+        "--use-control",
+        action="append",
+        metavar="NAME",
+        help="A control to include as a condition, so it can be compared. Repeatable.",
+    )
+    p_pa.add_argument(
+        "--compare",
+        metavar="CONDITION",
+        help="Compare every condition with this one (a label from the means table).",
+    )
+    p_pa.add_argument(
+        "--adjust",
+        default="holm",
+        choices=("holm", "bh", "none"),
+        help="Multiplicity correction for --compare (default holm; bh suits a screen).",
+    )
+    p_pa.add_argument(
+        "--normalize",
+        choices=("percent_control", "percent_inhibition", "zscore", "robust_zscore", "bscore"),
+        help="Also score every well on this scale; needs --positive/--negative for percents.",
+    )
+    p_pa.add_argument("--positive", help="Name of the positive control.")
+    p_pa.add_argument("--negative", help="Name of the negative (untreated) control.")
+    p_pa.add_argument("--quality", action="store_true", help="Report Z', SSMD and CVs per plate.")
+    p_pa.add_argument("-o", "--output", help="Write one line per well here, with the new columns.")
+    p_pa.add_argument("--plate-csv", help="Write the readings and corrections plate-shaped here.")
+    p_pa.add_argument("--save-layout", help="Write the layout with the new columns back to JSON.")
+    p_pa.add_argument(
+        "--model",
+        default="conditions",
+        choices=("conditions", "linear", "quadratic"),
+        help=(
+            "'conditions' (default) gives each condition its own mean and needs replicated "
+            "wells; 'linear' and 'quadratic' fit a polynomial in the factors instead, for a "
+            "design with few or no replicates ('quadratic' includes two-factor interactions)."
+        ),
+    )
+    _add_json(p_pa)
+    p_pa.set_defaults(doe_func=_cmd_plate_analyze)
+
     p_gui = doe_sub.add_parser(
         "gui",
         help="Launch the Streamlit GUI over a workbook (requires discopt-doe[gui]).",

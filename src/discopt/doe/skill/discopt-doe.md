@@ -45,6 +45,9 @@ designs in detail). Read the relevant section before acting on those topics.
   discopt doe anova c.xlsx                     # ANOVA for level designs (Latin, screening, mixed-level; Taguchi S/N tables)
   discopt doe screen c.xlsx                    # Lasso factor selection (supersaturated designs)
   discopt doe optimize c.xlsx --batch-size 4  # one active-learning round (surrogate + acquisition)
+  discopt doe plate layout c.xlsx --control blank:8 --exclude edge  # put the pending runs on well plates
+  discopt doe plate worklist c.plate.json --stock drug=10 --fill buffer --total 200
+  discopt doe plate analyze c.plate.json --readings reader.csv --compare "drug=0" --quality
   discopt doe gui c.xlsx                       # Streamlit GUI (needs discopt-doe[gui])
   ```
   Mixed-level fractions and Taguchi robust designs are templates too
@@ -286,6 +289,9 @@ design.active_constraints                        # the ones that restrict this r
 - `ResponseLimit(..., confidence=0.95)` adds a margin for *parameter* uncertainty
   (per run, per side, first order; not measurement noise). It needs data
   (`prior_fim`), so use it from the second batch on.
+- The plate verbs are file-driven: `layout` writes `<workbook>.plate.json` (or `-o`),
+  and `worklist` and `analyze` read it back, so the readings can arrive days later. See
+  `references/workbook-cli.md`.
 - `optimize_round(batch_strategy=...)`: `"auto"` (default) uses Thompson sampling
   from 8 runs per batch up, mean imputation below; `"thompson"` and `"fantasy"` force
   one. Use `"thompson"` for a plate-sized batch, then `plate_layout(...)` to place it.

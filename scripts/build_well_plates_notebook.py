@@ -265,6 +265,28 @@ for t in transfers[:4]:
 )
 
 md(
+    r"""## From the command line
+
+The same three steps are `discopt doe plate` verbs, so a plate campaign needs no Python.
+`layout` reads a workbook's pending runs, or a CSV whose header names the factors, and
+writes the layout as JSON; `worklist` and `analyze` read that file back, so the readings
+can arrive days after the plates were poured.
+
+```bash
+discopt doe optimize c.xlsx --batch-size 88 --batch-strategy thompson
+discopt doe plate layout c.xlsx --control blank:4 --control ref:4 --exclude edge --seed 0
+discopt doe plate worklist c.plate.json --stock drug=1000 --fill buffer --total 200 -o work.csv
+discopt doe plate analyze c.plate.json --readings reader.csv --model quadratic --position surface
+```
+
+`layout` prints the plate map and what the balance cost; `analyze` prints the ANOVA, the
+adjusted means and, with `--compare`, every condition against a reference. An optimize
+batch has no two wells alike, so it needs `--model linear` or `--model quadratic`: with
+`conditions`, each well is its own condition and nothing is left to estimate the noise.
+Add `--json` to any of them to get the same numbers as data."""
+)
+
+md(
     r"""## Limits
 
 * The layout treats wells as independently addressable. It does not know that a
