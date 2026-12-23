@@ -306,3 +306,27 @@ def test_sequential_loop_predicts_at_each_new_estimate():
     )
     # Near the true limit of 4, inside it, and closer once more is known.
     assert 3.0 < seen[0] < seen[1] < 4.0
+
+
+def test_a_batch_under_rules_is_checked_for_integration_error():
+    import warnings
+
+    from discopt.doe import HardToChange, batch_optimal_experiment
+    from discopt.doe.dynamic import ode_experiment
+
+    e = ode_experiment(
+        lambda t, x, p, u: {"A": -p["k"] * u["T"] * x["A"]},
+        states={"A": 2.0},
+        parameters={"k": 0.5},
+        measured=["A"],
+        sample_times=[2.0],
+        design_inputs={"T": (0.1, 150.0)},
+        measurement_error=0.01,
+    )
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        batch_optimal_experiment(
+            e, {"k": 0.5}, {"T": (0.1, 150.0)}, 2, constraints=HardToChange("T", setups=1)
+        )
+    # Once, for the batch returned, not for the starts tried on the way.
+    assert [("unreliable" in str(x.message)) for x in w if "n_steps" in str(x.message)] == [True]

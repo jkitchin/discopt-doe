@@ -69,6 +69,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 from discopt.doe.constraints import (
+    MAX_SEARCHED,
     CompiledConstraints,
     Constraint,
     as_list,
@@ -166,7 +167,7 @@ def _run_constraints(constraints: Any) -> Any:
     """``constraints`` without the limits on a whole batch."""
     if isinstance(constraints, CompiledConstraints):
         return constraints.per_run()
-    return [c for c in as_list(constraints) if getattr(c, "over", "run") != "batch"]
+    return [c for c in as_list(constraints) if getattr(c, "over", "run") == "run"]
 
 
 def _allowed_candidates(
@@ -175,16 +176,21 @@ def _allowed_candidates(
     """The default grid of every branch, less the points the constraints exclude."""
     names = compiled.names
     found = []
+    many = len(compiled.branches) > MAX_SEARCHED
+    if many and n is None:  # else the default grid for each of them
+        n = max(16, 20000 // len(compiled.branches))
     for k, box in enumerate(compiled.branches):
         free = {name: b for name, b in box.items() if b[1] > b[0]}
         grid = default_candidates(free, n, seed) if free else [{}]
         fixed = {name: b[0] for name, b in box.items() if name not in free}
         X = np.array([[{**fixed, **g}[name] for name in names] for g in grid], dtype=float)
-        if compiled.equality:
+        if box.equality:
             # One solve per point, so from a thinned grid.
-            some = X[np.linspace(0, len(X) - 1, min(len(X), 256)).astype(int)]
+            some = X[np.linspace(0, len(X) - 1, min(len(X), 16 if many else 256)).astype(int)]
             moved = [x for x in (compiled.nearest(k, x) for x in some) if x is not None]
             X = np.array(moved).reshape(-1, len(names))
+        else:
+            X = compiled.round_to_steps(k, X)
         found.append(X[compiled.mask(X)])
         if compiled.witnesses:  # a region too small for the grid still has this run
             found.append(np.array([[compiled.witnesses[k][name] for name in names]]))
@@ -478,7 +484,7 @@ def approximate_targeted_design(
     global_time_limit : float, default 120
         Seconds for the branch-and-bound. Its bound is valid when it stops
         early too, only looser.
-    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+    constraints : a constraint or a list of them, optional
         Constraints given as data (see :mod:`discopt.doe.constraints`). The
         candidates, ``refine`` included, are then the runs that satisfy them. A
         limit with ``over="batch"`` is left out, and ``global_bound`` still
@@ -578,9 +584,15 @@ def approximate_targeted_design(
             )
         _check_model_matches(model, param_values, out)
         _certify_region(out, model, param_values, design_bounds, global_time_limit)
-    ignored = [str(c) for c in as_list(constraints) if getattr(c, "over", "run") == "batch"]
+    ignored = [str(c) for c in as_list(constraints) if getattr(c, "over", "run") != "run"]
     if ignored:
         out.region_note += f"; not used, so the bound is conservative: {'; '.join(ignored)}"
+    batch = [str(c) for c in as_list(constraints) if getattr(c, "whole_batch", False)]
+    if batch:
+        out.region_note += (
+            "; applied with the smaller margin of a single run, so the bound is conservative: "
+            f"{'; '.join(batch)}"
+        )
     return out
 
 
@@ -936,12 +948,19 @@ def _refine_points(
 
         assert compiled is not None
         order = [names.index(k) for k in compiled.names]
+        if compiled.stepped:
+            [run] = compiled.settle(
+                [dict(zip(names, map(float, lo + z0 * span)))],
+                lambda runs: -d_at((np.array([runs[0][k] for k in names]) - lo) / span),
+            )
+            return (np.array([run[k] for k in names]) - lo) / span
 
         def to_x(z: np.ndarray) -> np.ndarray:
             return (lo + np.clip(z, 0, 1) * span)[order]
 
         branch = compiled.branch_of(dict(zip(names, map(float, lo + z0 * span))))
-        box = [compiled.branches[branch][k] for k in names]
+        limits = compiled.branches[branch]
+        box = [limits[k] for k in names]
         res = minimize(
             lambda z: -max(d_at(z), 0.0) / (top or 1.0),
             z0,
@@ -949,7 +968,7 @@ def _refine_points(
             bounds=[((a - lo[j]) / span[j], (b - lo[j]) / span[j]) for j, (a, b) in enumerate(box)],
             constraints=[
                 {"type": kind, "fun": lambda z, r=r: float(r.values(to_x(z)[None, :])[0])}
-                for kind, rs in (("eq", compiled.equality), ("ineq", compiled.inequality))
+                for kind, rs in (("eq", limits.equality), ("ineq", limits.inequality))
                 for r in rs
             ],
         )

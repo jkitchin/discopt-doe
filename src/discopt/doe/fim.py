@@ -88,6 +88,14 @@ class FIMResult:
     jacobian: np.ndarray
     parameter_names: list[str]
     response_names: list[str]
+    sigma: np.ndarray | None = None
+
+    @property
+    def whitened_jacobian(self) -> np.ndarray:
+        """The sensitivities in units of the measurement error of each response."""
+        if self.sigma is None:
+            raise ValueError("this result does not say what the measurement errors are")
+        return np.asarray(self.jacobian) / np.asarray(self.sigma, dtype=float)[:, None]
 
     @property
     def d_optimal(self) -> float:
@@ -368,6 +376,7 @@ class _FIMKernel:
             jacobian=np.asarray(J),
             parameter_names=names,
             response_names=self.em.response_names,
+            sigma=1.0 / np.sqrt(np.diag(self.sigma_inv)),
         )
 
 
@@ -1022,6 +1031,7 @@ def _compute_fim(experiment, param_values, design_values, *, prior_fim, method, 
         jacobian=np.asarray(J),
         parameter_names=fim_parameter_names(em),
         response_names=em.response_names,
+        sigma=sigma,
     )
 
 

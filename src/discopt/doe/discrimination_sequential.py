@@ -39,6 +39,7 @@ from discopt.doe.discrimination import (
     DiscriminationDesignResult,
     discriminate_design,
 )
+from discopt.doe.failures import constraints_after_failures, gave_result
 from discopt.doe.selection import ModelSelectionResult, model_selection
 from discopt.doe._estimation import _validate_estimator_kwargs, estimate_parameters
 from discopt.estimate import EstimationResult, Experiment
@@ -66,6 +67,9 @@ class DiscriminationRound:
     collected_data : dict or None
         New data gathered at this round's design (present only when
         ``run_experiment`` was provided).
+    failed : bool
+        The run at this round's design gave no result; later rounds stay away
+        from settings like it.
     runs : list of dict or None
         With ``initial_runs``: every run (design inputs and responses) the
         round's fits used.
@@ -76,6 +80,7 @@ class DiscriminationRound:
     selection: ModelSelectionResult
     design: DiscriminationDesignResult | None = None
     collected_data: dict | None = None
+    failed: bool = False
     runs: list[dict[str, Any]] | None = None
 
 
@@ -98,6 +103,7 @@ def sequential_discrimination(
     constraints: Sequence[Constraint] | Constraint | None = None,
     seed: SeedLike = None,
     estimator_kwargs: Mapping[str, Any] | None = None,
+    avoid_failures: float | None = 0.5,
 ) -> list[DiscriminationRound]:
     """Run the sequential discrimination loop.
 
@@ -149,7 +155,9 @@ def sequential_discrimination(
         Maximum number of rounds.
     run_experiment : callable, optional
         ``design -> new_data`` simulator / lab runner. When ``None``,
-        the loop returns after the first design is proposed.
+        the loop returns after the first design is proposed. A run that gives
+        no result may return None, an empty dict or only NaN; it counts as
+        failed and is left out of the data.
     criterion : DiscriminationCriterion, default BF
         Discrimination criterion used to score candidate designs each round.
     selection_method : {"aic", "bic"}, default "aic"
@@ -164,13 +172,17 @@ def sequential_discrimination(
         Forwarded to :func:`discriminate_design` for MI criterion.
     n_starts, local_refine, seed
         Forwarded to :func:`discriminate_design`.
-    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+    constraints : a constraint or a list of them, optional
         Rules every proposed run must satisfy, as in :func:`discriminate_design`.
         A :class:`ResponseLimit` is judged with the estimates of the current round.
     estimator_kwargs : mapping, optional
         Extra keyword arguments for every model fit, e.g.
         ``{"solver_options": ...}``. ``initial_guess`` is set by the loop and
         may not appear.
+    avoid_failures : float or None, default 0.5
+        Once runs failed, the next ones need at least this estimated chance of
+        success, as in :func:`sequential_doe`. None: failed runs do not change the
+        designs.
 
     Returns
     -------
@@ -189,6 +201,11 @@ def sequential_discrimination(
     # response have to wait for the estimates.
     constraints = as_list(constraints)
     compile_constraints([c for c in constraints if not has_response_limit([c])], design_bounds)
+
+    if avoid_failures is not None and not 0 < avoid_failures < 1:
+        raise ValueError(f"avoid_failures must be between 0 and 1 or None, got {avoid_failures}")
+    succeeded: list[dict[str, float]] = []
+    failed: list[dict[str, float]] = []
 
     opts = _validate_estimator_kwargs(estimator_kwargs, reserved=("initial_guess",))
     initial_guesses = dict(initial_guesses or {})
@@ -270,29 +287,39 @@ def sequential_discrimination(
             n_starts=n_starts,
             local_refine=local_refine,
             mi_samples=mi_samples,
-            constraints=constraints,
+            constraints=constraints_after_failures(
+                constraints,
+                all_runs if use_runs else succeeded,
+                failed,
+                design_bounds,
+                avoid_failures,
+            ),
             seed=round_seed,
         )
 
         new_data = None
+        no_result = False
         if run_experiment is not None:
             new_data = run_experiment(dict(design.design))
-            if use_runs:
-                all_runs.append({**design.design, **dict(new_data)})
-            else:
-                clash = sorted(set(new_data) & set(accumulated))
-                if clash and design_bounds:
-                    warnings.warn(
-                        f"run_experiment returned response key(s) {clash} that already have "
-                        "data, while design_bounds is non-empty. Response-keyed data carry no "
-                        "design values, so these observations from different designs are "
-                        "fitted as replicates at one condition, corrupting the estimates and "
-                        "model weights. Pass initial_runs=[{<design inputs>, <responses>}, ...] "
-                        "(and initial_data=None) so each run is fitted at its own design.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                accumulated = _accumulate_data(accumulated, new_data)
+            no_result = not gave_result(new_data)
+            (failed if no_result else succeeded).append(dict(design.design))
+            if not no_result:
+                if use_runs:
+                    all_runs.append({**design.design, **dict(new_data)})
+                else:
+                    clash = sorted(set(new_data) & set(accumulated))
+                    if clash and design_bounds:
+                        warnings.warn(
+                            f"run_experiment returned response key(s) {clash} that already have "
+                            "data, while design_bounds is non-empty. Response-keyed data carry no "
+                            "design values, so these observations from different designs are "
+                            "fitted as replicates at one condition, corrupting the estimates and "
+                            "model weights. Pass initial_runs=[{<design inputs>, <responses>}, ...] "
+                            "(and initial_data=None) so each run is fitted at its own design.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                    accumulated = _accumulate_data(accumulated, new_data)
             # Update initial guesses with the fitted values so the next
             # round starts from the current best estimates.
             for name, res in estimation_results.items():
@@ -303,7 +330,8 @@ def sequential_discrimination(
             estimation_results=estimation_results,
             selection=selection,
             design=design,
-            collected_data=new_data,
+            collected_data=None if no_result else new_data,
+            failed=no_result,
             runs=runs_snapshot,
         )
         rounds.append(round_record)

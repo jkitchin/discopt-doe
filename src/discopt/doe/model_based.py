@@ -113,9 +113,12 @@ from discopt.doe.constraints import (
     CompiledConstraints,
     Constraint,
     ResponseLimit,
+    ResponsePredictor,
     as_list,
     compile_constraints,
+    has_response_limit,
 )
+from discopt.doe.design import _linear_predictor
 from discopt.doe.optimize import (
     OptimizationCriterion,
     _apply_feasibility,
@@ -678,7 +681,7 @@ class _FirstResponse:
         return self
 
 
-class _FittedResponses:
+class _FittedResponses(ResponsePredictor):
     """Limited responses at the fitted parameters, for the constraints; vectorized.
 
     Holds its own copy of the estimates, so refits on imputed runs while a batch
@@ -694,7 +697,23 @@ class _FittedResponses:
         responses: Sequence[str],
         fitted: Any,
     ) -> None:
-        self.responses = list(responses)
+        em = experiment.create_model(**dict(fitted.parameters_))
+        parameters = list(em.parameter_names)
+        known = list(fitted.parameter_names_)
+        order = [known.index(n) for n in parameters]
+        covariance = np.array(fitted.covariance_, copy=True)[np.ix_(order, order)]
+        # One run at a time: for the course of a run, and to judge a batch as a whole.
+        one = _linear_predictor(experiment, dict(fitted.parameters_), lambda: covariance)
+        super().__init__(
+            responses,
+            one._evaluate,
+            noise=one.noise,
+            n_parameters=one.n_parameters,
+            path_names=one.path_names,
+            evaluate_path=one._evaluate_path,
+        )
+        if not responses:  # only limits throughout the run
+            return
         self.input_names = list(input_names)
         self.model = MultiResponseParametricSurrogate(
             experiment,
@@ -707,17 +726,28 @@ class _FittedResponses:
         self.model.covariance_ = np.array(fitted.covariance_, copy=True)
 
     def predict(
-        self, X: np.ndarray, names: Sequence[str], response: str, need_std: bool
+        self,
+        X: np.ndarray,
+        names: Sequence[str],
+        response: str,
+        need_std: bool,
+        measured: float = 0.0,
+        throughout: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
+        if throughout:
+            return super().predict(X, names, response, need_std, measured, throughout)
         order = [list(names).index(n) for n in self.input_names]
         mu, se, _ = self.model.predict_all(np.asarray(X, dtype=float)[:, order])
         j = self.responses.index(response)
-        return mu[None, :, j], se[None, :, j]
+        sd = se[:, j]
+        if measured:
+            sd = np.sqrt(sd**2 + measured * self.noise_of(response) ** 2)
+        return mu[None, :, j], sd[None]
 
 
 def _limited_responses(rules: Sequence[Constraint], known: Sequence[str]) -> list[str]:
     """The responses named by the response limits, checked against the model's."""
-    limits = [c for c in rules if isinstance(c, ResponseLimit)]
+    limits = [c for c in rules if isinstance(c, ResponseLimit) and not c.throughout]
     for c in limits:
         if c.response not in known:
             raise ValueError(
@@ -738,7 +768,7 @@ def _runs_meeting(
     """Which completed runs satisfied the constraints on a run.
 
     A response limit is judged by the measured value where there is one,
-    otherwise by the model.
+    otherwise by the model; a limit throughout the run always by the model.
     """
     met = np.ones(len(rows), dtype=bool)
     box = {n: (float(lo), float(hi)) for n, (lo, hi) in zip(names, bounds_arr)}
@@ -746,7 +776,7 @@ def _runs_meeting(
         compiled = compile_constraints([c], box, require_feasible=False, predictor=predictor)
         assert compiled is not None
         satisfied = compiled.per_run().mask(X)
-        if isinstance(c, ResponseLimit):
+        if isinstance(c, ResponseLimit) and not c.throughout:
             for i, row in enumerate(rows):
                 value = _measured(row, c.response)
                 if value is not None:
@@ -969,7 +999,7 @@ def model_based_optimize_round(
         then carries ``pareto_front`` (measured), ``predicted_front`` (the
         model's whole trade-off curve) and ``scalarization_weights`` instead of
         a single incumbent.
-    constraints : Limit, ResponseLimit, NotTogether, or a list of them, optional
+    constraints : a constraint or a list of them, optional
         What every proposed run must satisfy. A
         :class:`~discopt.doe.ResponseLimit` applies to any response of the
         experiment, as the fitted model predicts it; with ``confidence`` the
@@ -1015,7 +1045,7 @@ def model_based_optimize_round(
         raise ValueError(f"bounds shape {bounds_arr.shape} does not match {len(names)} input(s)")
 
     rules = as_list(constraints)
-    failed_ids = {int(r) for r in (infeasible_runs or [])}
+    failed_ids = {int(r) for r in (infeasible_runs or [])} | set(wb.failed_runs())
     failed = [r for r in wb.all_runs() if int(r["run_id"]) in failed_ids]
     completed = [r for r in wb.completed_runs() if int(r["run_id"]) not in failed_ids]
     if rules and objectives is None:
@@ -1144,7 +1174,9 @@ def model_based_optimize_round(
     real_covariance = np.array(fitted.covariance_, copy=True)
     real_fim = np.array(fitted.fim_, copy=True)
 
-    predictor = _FittedResponses(experiment, names, limited, fitted) if limited else None
+    predictor = (
+        _FittedResponses(experiment, names, limited, fitted) if has_response_limit(rules) else None
+    )
     pool = make_pool(predictor, np.random.default_rng(seed))
     met = _runs_meeting(rules, completed, X, names, bounds_arr, predictor)
 
@@ -1306,7 +1338,9 @@ def _multi_objective_round(
     model.fit(X, Y)
     assert model.covariance_ is not None and model.fim_ is not None
 
-    predictor = _FittedResponses(experiment, names, limited, model) if limited else None
+    predictor = (
+        _FittedResponses(experiment, names, limited, model) if has_response_limit(rules) else None
+    )
     pool = make_pool(predictor)
     met = _runs_meeting(rules, completed, X, names, bounds_arr, predictor)
 

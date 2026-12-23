@@ -123,8 +123,9 @@ def _runs_df(path: str) -> pd.DataFrame:
     return pd.DataFrame(data, columns=headers)
 
 
-# One reserved set for the CLI, Workbook.create and the GUI rename dialog.
-_RESERVED_COLUMN_NAMES = RESERVED_COLUMN_NAMES
+# The names the CLI and Workbook.create reserve, and the column that numbers the
+# setups of a hard-to-change factor.
+_RESERVED_COLUMN_NAMES = RESERVED_COLUMN_NAMES | {"setup"}
 # Templates whose `extend` augments a regression basis greedily (no strategy).
 _CLASSICAL_FOR_EXTEND = frozenset(
     {
@@ -1671,9 +1672,13 @@ _CONSTRAINT_HELP = (
     "- `3*A + 12*B <= 50`: a limit on the settings, for example a cost\n"
     "- `cost: 10 <= 3*A + 12*B <= 50`: the same, with a name and both sides\n"
     "- `3*A + 12*B <= 400 (batch)`: on the total of the runs designed together\n"
-    "- `y >= 200` or `y >= 200 (confidence 0.95)`: on a response\n"
+    "- `y >= 200` or `y >= 200 (confidence 0.95)`: on a response; "
+    "`(confidence 0.95 for the batch, measured)` covers all runs and their noise\n"
     "- `not together: A, B`: at most one of them above zero; "
-    "`(absent: up to 0.1)` allows a trace"
+    "`(absent: up to 0.1)` allows a trace\n"
+    "- `T in steps of 5`, `vial in {2, 5, 20}`: only these settings\n"
+    "- `T hard to change: 4 setups, variance ratio 2`: runs grouped into setups\n"
+    "- `T changes by at most 20`: from one run to the next"
 )
 
 
@@ -1774,6 +1779,8 @@ def _status_banner(status: dict[str, Any]) -> None:
     cols[0].metric("Model", label)
     cols[1].metric("Completed", f"{status['n_completed']} / {status['n_total']}")
     cols[2].metric("Pending", status["n_pending"])
+    if status.get("failed_runs"):
+        st.caption(f"Failed, left out: run {', '.join(map(str, status['failed_runs']))}")
     cols[3].metric(
         "Parameters",
         len(status["parameters"]) if status["parameters"] else 0,

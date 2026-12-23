@@ -373,7 +373,7 @@ const OPTION_SPECS = {
   tolerances: { label: "Target tolerances (name=SE, ...)", type: "text", value: "" },
   relative_precision: { label: "Tolerances relative to the value", type: "check", value: false },
   constraints: {
-    label: "Constraints (optional): cost: 3*A + 12*B <= 50; not together: A, B",
+    label: "Constraints (optional): cost: 3*A + 12*B <= 50; T in steps of 5",
     type: "text",
     value: "",
   },

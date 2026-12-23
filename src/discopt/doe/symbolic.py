@@ -413,6 +413,9 @@ def fit_least_squares(
     max_nfev: int | None = None,
     level: float = 0.95,
     sigma: float | str | None = None,
+    setups: Sequence[Any] | None = None,
+    setup_ratio: float | str | None = None,
+    assumed_setup_ratio: float = 1.0,
 ) -> dict[str, Any]:
     """Fit a user-defined model to completed runs by nonlinear least squares.
 
@@ -444,6 +447,15 @@ def fit_least_squares(
         from a few degrees of freedom is itself very uncertain (the intervals
         then use the normal critical value). ``"residual"`` insists on the
         residual estimate.
+    setups : sequence, optional
+        The setup each run was made in, when a factor is hard to change (see
+        :class:`~discopt.doe.HardToChange`). Runs with equal labels share an
+        error, and the fit is then generalized least squares.
+    setup_ratio : float, "assumed", "estimate" or None
+        Variance of the setup error over that of the run error. ``None``
+        (default) estimates it when the setups leave enough degrees of freedom
+        and otherwise uses ``assumed_setup_ratio``.
+    assumed_setup_ratio : float, default 1.0
 
     Returns
     -------
@@ -462,6 +474,11 @@ def fit_least_squares(
         noise from. ``sigma`` is therefore always positive. ``fim`` is
         ``JᵀJ / sigma²`` with that same sigma, so ``inv(fim) == covariance``
         and ``sqrt(diag(inv(fim)))`` reproduces ``std_errors``.
+
+        With ``setups``: ``sigma`` is the error of one run within a setup, ``fim``
+        and ``residual_sum_of_squares`` use the covariance of the runs, and
+        ``setup_ratio``, ``setup_ratio_source``, ``setup_ratio_note`` and
+        ``parameter_dof`` (the degrees of freedom behind each interval) are added.
     """
     if not 0.0 < float(level) < 1.0:
         raise ValueError(f"level must be in (0, 1), got {level!r}")
@@ -498,7 +515,21 @@ def fit_least_squares(
     if max_nfev is not None:
         kwargs["max_nfev"] = int(max_nfev)
 
-    result = least_squares(residuals, x0, **kwargs)
+    ratio = None
+    if setups is None:
+        result = least_squares(residuals, x0, **kwargs)
+    else:
+        from discopt.doe.setups import fit_with_setups, satterthwaite_dof, whiten
+
+        if len(setups) != len(obs):
+            raise ValueError(f"{len(setups)} setups for {len(obs)} runs")
+
+        def solve(value: float) -> tuple[np.ndarray, np.ndarray, Any]:
+            kw = kwargs | {"jac": lambda v: whiten(jac(v), setups, value)}
+            res = least_squares(lambda v: whiten(residuals(v), setups, value), x0, **kw)
+            return jac(res.x), residuals(res.x), res
+
+        ratio, result = fit_with_setups(solve, setups, assumed_setup_ratio, setup_ratio)
     theta = unpack(result.x)
     rss = float(np.sum(result.fun**2))
     n_obs = len(obs)
@@ -507,6 +538,11 @@ def fit_least_squares(
     # variance estimate when there are degrees of freedom left, since the
     # declared sigma is often a guess; fall back to the declared one otherwise.
     J = model.design_matrix(theta, designs)
+    per_parameter: np.ndarray | None = None
+    if ratio is not None and setups is not None:
+        if ratio.source == "estimated":
+            per_parameter = satterthwaite_dof(J, setups, ratio.value)
+        J = whiten(J, setups, ratio.value)
     dof = n_obs - n_p
     known = False
     if sigma is None:
@@ -550,17 +586,18 @@ def fit_least_squares(
     elif dof > 0:
         from scipy.stats import t as t_dist
 
-        crit = float(t_dist.ppf(0.5 + float(level) / 2.0, dof))
+        crit = t_dist.ppf(0.5 + float(level) / 2.0, dof if per_parameter is None else per_parameter)
     else:
         crit = float("nan")
 
     estimates = np.array([theta[n] for n in names], dtype=np.float64)
-    return {
+    crit = np.broadcast_to(crit, (n_p,))
+    out = {
         "parameter_names": names,
         "estimates": {n: float(v) for n, v in zip(names, estimates)},
         "std_errors": {n: float(s) for n, s in zip(names, std_errors)},
-        "ci_lower": {n: float(e - crit * s) for n, e, s in zip(names, estimates, std_errors)},
-        "ci_upper": {n: float(e + crit * s) for n, e, s in zip(names, estimates, std_errors)},
+        "ci_lower": {n: float(v) for n, v in zip(names, estimates - crit * std_errors)},
+        "ci_upper": {n: float(v) for n, v in zip(names, estimates + crit * std_errors)},
         "residual_sum_of_squares": rss,
         "n_observations": n_obs,
         "degrees_of_freedom": dof,
@@ -572,6 +609,15 @@ def fit_least_squares(
         "success": bool(result.success),
         "message": str(result.message),
     }
+    if ratio is not None:
+        used = np.full(n_p, float(dof)) if per_parameter is None else per_parameter
+        out |= {
+            "setup_ratio": ratio.value,
+            "setup_ratio_source": ratio.source,
+            "setup_ratio_note": ratio.note,
+            "parameter_dof": {n: float(v) for n, v in zip(names, used)},
+        }
+    return out
 
 
 def check_jacobian_rank(J: np.ndarray, names: Sequence[str], *, stacklevel: int = 3) -> int:

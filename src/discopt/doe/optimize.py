@@ -182,13 +182,14 @@ import numpy as np
 
 from discopt.doe.acquisition import _mean_std, call_acquisition, resolve_acquisition
 from discopt.doe.constraints import (
+    PRESENCE_RULES,
+    after_runs,
     CompiledConstraints,
     Constraint,
-    NotTogether,
     ResponseLimit,
-    as_list,
     compile_constraints,
 )
+from discopt.doe.failures import _success_classifier
 from discopt.doe.surrogate import GPSurrogate, Surrogate, coerce_surrogate
 from discopt.doe.workbook import Workbook
 from discopt.doe._seed import SeedLike, normalize_seed
@@ -249,7 +250,7 @@ def _candidate_rows(
     conditions than another.
 
     With ``constraints`` every row satisfies them. A pool sampled here covers
-    each combination ``NotTogether`` allows, with the absent factors at zero; a
+    each combination of factors the rules allow, with the absent ones at zero; a
     pool the caller supplies is only filtered.
     """
     if candidates is not None:
@@ -350,10 +351,10 @@ def _satisfying(X: np.ndarray, constraints: "CompiledConstraints") -> np.ndarray
             f"none of the {len(X)} candidates satisfies the constraints; they break "
             f"[{'; '.join(constraints.violated(X))}]."
         )
-        if any(isinstance(c, NotTogether) for c in constraints.constraints):
+        if any(isinstance(c, PRESENCE_RULES) for c in constraints.constraints):
             message += (
-                " Supplied candidates are used as given, so NotTogether needs some with the "
-                "absent factor at zero (or within its tol)."
+                " Supplied candidates are used as given, so a rule on which factors are present "
+                "needs some with the absent factors at zero (or within its tol)."
             )
         raise ValueError(message)
     return keep
@@ -407,8 +408,17 @@ class _MeasuredLimits:
         encoder: "_InputEncoder",
         surrogate: object,
         seed: int | None,
+        batch_size: int = 1,
+        standardized: bool = True,
     ) -> None:
         self.limits = list(limits)
+        self.batch_size = int(batch_size)
+        for c in limits:
+            if c.throughout:
+                raise ValueError(
+                    f"constraint {str(c)!r}: a limit throughout the run needs a model of the run "
+                    "in time, an ODEExperiment, not a surrogate"
+                )
         self._surrogates: dict[str, Surrogate] = {}
         for column in dict.fromkeys(c.response for c in limits):
             if rows and column not in rows[0]:
@@ -422,7 +432,7 @@ class _MeasuredLimits:
             # A surrogate object belongs to the response (and may hold a model of
             # it), so the limited column gets a preset.
             preset = surrogate if isinstance(surrogate, str) else "gp"
-            model = coerce_surrogate(preset, random_state=seed)
+            model = _surrogate_on_encoded(preset, seed, standardized)
             model.fit(encoder.encode(known), np.array([_measured(r, column) for r in known]))
             self._surrogates[column] = model
 
@@ -445,14 +455,29 @@ class _MeasuredLimits:
         p = np.ones(len(X))
         allowed = np.ones(len(X), dtype=bool)
         for c in self.limits:
-            mean, std = _mean_std(self._surrogates[c.response], X, latent=True)
+            mean, std = _mean_std(self._surrogates[c.response], X, latent=not c.measured)
             std = np.maximum(std, 1e-12 * np.maximum(1.0, np.abs(mean)))
             below = np.zeros(len(X)) if c.lower is None else norm.cdf((c.lower - mean) / std)
             above = np.zeros(len(X)) if c.upper is None else norm.sf((c.upper - mean) / std)
             p *= np.clip(1.0 - below - above, 0.0, 1.0)
             if c.confidence is not None:
-                allowed &= np.maximum(below, above) <= 1.0 - c.confidence
+                margin, _ = c.margin_for(self.batch_size)
+                allowed &= np.maximum(below, above) <= norm.sf(margin) * (1 + 1e-9)
         return p, allowed
+
+
+def _surrogate_on_encoded(surrogate: Any, seed: int | None, standardized: bool) -> Surrogate:
+    """The surrogate for features the encoder produced.
+
+    With standardized inputs the encoder already put every feature on its
+    intended scale (standardized continuous inputs, unit-distance indicators,
+    scaled descriptors), so a preset's length-scale bounds are meant in those
+    units.
+    """
+    made = coerce_surrogate(surrogate, random_state=seed)
+    if isinstance(surrogate, str) and standardized and isinstance(made, GPSurrogate):
+        made.relative_length_scales = False
+    return made
 
 
 def _rows_from_candidates(candidates: Any, names: Sequence[str]) -> list[dict[str, Any]]:
@@ -813,7 +838,7 @@ def optimize_round(
     feasibility_column : str, optional
         A workbook column marking each finished run as feasible (1, True,
         "yes") or not (0, False, "no", "fail", "infeasible").
-    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+    constraints : a constraint or a list of them, optional
         Known constraints on the continuous inputs, e.g.
         ``[Limit("3*A + 12*B", upper=50), NotTogether("A", "B")]``. Every
         proposed run satisfies them. Completed runs need not: they still inform
@@ -827,13 +852,15 @@ def optimize_round(
 
         ``Limit(..., over="batch")`` limits the total over the runs proposed in
         this round. Each run may use an even share of what the runs before it
-        leave.
+        leave. ``over="campaign"`` counts the workbook's earlier runs too,
+        measured or pending.
 
         ``ResponseLimit("viscosity", lower=200)`` limits a *measured* column of
         the workbook. The threshold is known but where it is crossed is not, so a
         surrogate of that column is fitted to the runs where it was measured, and
-        the probability of meeting the limit weights the acquisition. The
-        incumbent is the best run measured to meet every such limit; until there is one,
+        the probability of meeting the limit weights the acquisition. A run more
+        likely to break a limit than to meet it is left out while there is any
+        other. The incumbent is the best run measured to meet every such limit; until there is one,
         the search looks for the first. With ``confidence=0.95`` only runs with
         at least that probability (for each side of the limit) are proposed; if
         there are none, the most probable one is, with a warning.
@@ -880,7 +907,7 @@ def optimize_round(
     if bounds_arr.shape != (len(names), 2):
         raise ValueError(f"bounds shape {bounds_arr.shape} does not match {len(names)} input(s)")
 
-    rules = as_list(constraints)
+    rules = after_runs(constraints, wb.all_runs())
     outcome_limits = [c for c in rules if isinstance(c, ResponseLimit)]
     compiled = _compile_for_pool(
         [c for c in rules if not isinstance(c, ResponseLimit)],
@@ -892,7 +919,7 @@ def optimize_round(
     )
 
     response = wb.response_name()
-    failed_ids = {int(r) for r in (infeasible_runs or [])}
+    failed_ids = {int(r) for r in (infeasible_runs or [])} | set(wb.failed_runs())
     all_rows = wb.all_runs()
     if feasibility_column is not None:
         if all_rows and feasibility_column not in all_rows[0]:
@@ -914,13 +941,7 @@ def optimize_round(
     encoder = _InputEncoder(names, categorical, standardize_inputs, descriptors, level_effects)
 
     def _make_surrogate() -> Surrogate:
-        made = coerce_surrogate(surrogate, random_state=seed)
-        # The encoder already put every feature on its intended scale
-        # (standardized continuous inputs, unit-distance indicators, scaled
-        # descriptors), so the gp preset's bounds are meant in those units.
-        if isinstance(surrogate, str) and standardize_inputs and isinstance(made, GPSurrogate):
-            made.relative_length_scales = False
-        return made
+        return _surrogate_on_encoded(surrogate, seed, standardize_inputs)
 
     encoder.fit(completed)
     X = encoder.encode(completed)
@@ -936,7 +957,15 @@ def optimize_round(
     outcome = None
     if outcome_limits:
         measured = [r for r in all_rows if int(r["run_id"]) not in failed_ids]
-        outcome = _MeasuredLimits(outcome_limits, measured, encoder, surrogate, seed)
+        outcome = _MeasuredLimits(
+            outcome_limits,
+            measured,
+            encoder,
+            surrogate,
+            seed,
+            int(batch_size),
+            standardized=standardize_inputs,
+        )
 
     rng = np.random.default_rng(seed)
     candidate_rows = _candidate_rows(
@@ -1085,15 +1114,19 @@ def optimize_round(
         if p_feasible is not None:
             scores = _apply_feasibility(acq_fn, scores, p_feasible)
         if p_limit is not None:
-            # As for P(feasible): weight by which acquisition is used, never by
-            # the sign of this round's scores (that made the pick depend on an
-            # arbitrary offset of the response).
+            # As for P(feasible): by which acquisition is used, never by the sign
+            # of this round's scores (that made the pick depend on an arbitrary
+            # offset of the response), and a run more likely to break a limit
+            # than to meet it is proposed only when no other is left.
             if not allowed.any():
                 scores = p_limit
-            elif searching or _is_nonnegative_acquisition(acq_fn):
-                scores = np.where(p_limit > 0, scores, 0.0) * np.where(p_limit > 0, p_limit, 1.0)
             else:
-                scores = np.where(p_limit >= 0.5, scores, -np.inf)
+                likely_met = p_limit >= 0.5
+                if searching or _is_nonnegative_acquisition(acq_fn):
+                    scores = np.where(p_limit > 0, scores, 0.0) * p_limit
+                    if not likely_met[available & now].any():
+                        likely_met = np.ones(len(scores), dtype=bool)
+                scores = np.where(likely_met, scores, -np.inf)
         # Choose among the rows not yet picked, rather than masking with -inf: the
         # feasibility screen may already have put every remaining score at -inf.
         open_idx = np.flatnonzero(available & now)
@@ -1235,6 +1268,13 @@ def _is_nonnegative_acquisition(acq_fn: Callable) -> bool:
 _INFEASIBLE_MARKS = {"0", "false", "no", "n", "fail", "failed", "infeasible"}
 
 
+def _feasibility_probability(
+    X_ok: np.ndarray, X_fail: np.ndarray, candidates: np.ndarray, seed: int | None
+) -> np.ndarray:
+    """P(feasible) at the candidates from a GP classifier on feasible vs failed runs."""
+    return _success_classifier(X_ok, X_fail, seed)(candidates)
+
+
 def _is_infeasible_mark(value: Any) -> bool:
     if value is None or value == "":
         return False  # not yet marked
@@ -1243,27 +1283,6 @@ def _is_infeasible_mark(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return float(value) == 0.0
     return str(value).strip().lower() in _INFEASIBLE_MARKS
-
-
-def _feasibility_probability(
-    X_ok: np.ndarray, X_fail: np.ndarray, candidates: np.ndarray, seed: int | None
-) -> np.ndarray:
-    """P(feasible) at the candidates from a GP classifier on feasible vs failed runs."""
-    try:
-        from sklearn.gaussian_process import GaussianProcessClassifier
-        from sklearn.gaussian_process.kernels import ConstantKernel, Matern
-    except ImportError as e:  # pragma: no cover - the GP preset already needs sklearn
-        raise ImportError(
-            'learning unknown constraints needs scikit-learn: pip install "discopt-doe[ml]"'
-        ) from e
-    X_all = np.vstack([X_ok, X_fail])
-    labels = np.concatenate([np.ones(len(X_ok)), np.zeros(len(X_fail))])
-    kernel = ConstantKernel(1.0, (1e-2, 1e2)) * Matern(
-        length_scale=1.0, length_scale_bounds=(0.05, 1e2), nu=2.5
-    )
-    clf = GaussianProcessClassifier(kernel=kernel, random_state=0 if seed is None else int(seed))
-    clf.fit(X_all, labels)
-    return np.asarray(clf.predict_proba(candidates)[:, 1], dtype=float)
 
 
 _ = Surrogate  # ensure protocol import is exported for downstream users

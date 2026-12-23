@@ -35,8 +35,8 @@ question you are trying to answer.
   surface, and the three Scheffé mixture models, each designed by maximizing
   the chosen information criterion (D, A, E, or modified-E). The *constraints* box
   takes limits on the runs, separated by semicolons:
-  `cost: 3*A + 12*B <= 50; not together: A, B`. The workbook keeps them (see
-  {doc}`notebooks/designing-with-constraints`).
+  `cost: 3*A + 12*B <= 50; not together: A, B; T in steps of 5`. The workbook keeps
+  them (see {doc}`notebooks/designing-with-constraints`).
 - **Your own model** — write the response formula, name its parameters, and it
   is differentiated symbolically to design for it. See below.
 

@@ -187,3 +187,28 @@ def test_no_earlier_run_satisfies_the_limit(tmp_path, criterion):
     assert r.incumbent_x is None
     pick = r.next_designs[0]
     assert pick["A"] + pick["B"] <= 9.0 + 1e-5
+
+
+def test_the_limited_response_is_modelled_like_the_objective(tmp_path, monkeypatch):
+    import discopt.doe.optimize as module
+
+    made = []
+    build = module.coerce_surrogate
+    monkeypatch.setattr(
+        module, "coerce_surrogate", lambda *a, **k: made.append(build(*a, **k)) or made[-1]
+    )
+    optimize_round(_campaign(tmp_path), constraints=LIMIT, n_candidates=32, seed=0)
+    assert len(made) >= 2
+    # Both see the encoder's standardized inputs, so neither rescales them again.
+    assert not any(s.relative_length_scales for s in made)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_no_run_is_proposed_that_probably_breaks_the_limit(tmp_path, seed):
+    # Expected improvement times P(limit met) alone prefers a large improvement
+    # with a small chance of being allowed.
+    path = _campaign(tmp_path)
+    for k in range(3):
+        res = optimize_round(path, constraints=LIMIT, batch_size=2, n_candidates=512, seed=seed + k)
+        assert min(res.limit_probability) >= 0.5
+        _measure(path)

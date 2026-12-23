@@ -466,7 +466,6 @@ def target_spec_from_text(
     ``tolerances`` is ``name=tau`` items separated by commas, semicolons or new
     lines. Returns ``None`` when no target is named.
     """
-    import re
 
     def items(text: str | Sequence[str] | None, seps: str) -> list[str]:
         if text is None:
@@ -659,13 +658,18 @@ def _basis_target_or_error(
 def constraints_from_text(text: str | Sequence[str] | None) -> list[str] | None:
     """The constraints in free text, one per line or separated by semicolons.
 
-    For the GUI and the browser app; each item is read by
+    A semicolon inside parentheses belongs to the constraint it is in. For the GUI and the browser app; each item is read by
     :func:`discopt.doe.parse_constraint`. Returns ``None`` when there are none.
     """
     if text is None:
         return None
     lines = [text] if isinstance(text, str) else list(text)
-    items = [c.strip() for line in lines for c in line.replace("\n", ";").split(";")]
+    items = [
+        c.strip()
+        for line in lines
+        for part in line.splitlines()
+        for c in re.split(r";(?![^()]*\))", part)
+    ]
     return [c for c in items if c] or None
 
 
@@ -691,25 +695,68 @@ def _read_constraints(
     return out
 
 
+def _stored_constraints(
+    wb: Workbook, response_names: Sequence[str], input_names: Sequence[str]
+) -> list[str]:
+    """The workbook's constraints as text, with what a campaign limit has left."""
+    from discopt.doe.constraints import after_runs
+
+    constraints = _read_constraints(wb.constraints_spec(), response_names, input_names)
+    try:
+        return [str(c) for c in after_runs(constraints, wb.all_runs())]
+    except ValueError:  # a run without a value for one of its factors
+        return [str(c) for c in constraints]
+
+
+def _mark_failed(wb: Workbook, params: ExtendParams | OptimizeParams) -> None:
+    """Store which runs failed, before anything reads the completed ones."""
+    failed, unmarked = set(params.failed or ()), set(params.not_failed or ())
+    if not failed and not unmarked:
+        return
+    if failed & unmarked:
+        raise DoEError(f"runs {sorted(failed & unmarked)} are given as failed and as not failed")
+    try:
+        wb.set_failed_runs(sorted((set(wb.failed_runs()) | failed) - unmarked))
+    except ValueError as e:
+        raise DoEError(str(e)) from e
+
+
 def _campaign_constraints(
     wb: Workbook,
     params: ExtendParams | OptimizeParams,
     response_names: Sequence[str],
     input_names: Sequence[str],
 ) -> list[Any]:
-    """The constraints for this batch: new ones (stored for next time) or the stored ones."""
-    from discopt.doe.constraints import constraints_to_spec
+    """The constraints for this batch: new ones (stored for next time) or the stored ones.
+
+    A limit over the campaign comes back as what the workbook's runs leave of it.
+    """
+    from discopt.doe.constraints import after_runs, constraints_to_spec
+
+    failed = wb.failed_runs()
+
+    def for_this_batch(constraints: list[Any]) -> list[Any]:
+        try:
+            left = after_runs(constraints, wb.all_runs())
+        except ValueError as e:
+            raise DoEError(str(e)) from e
+        if failed and isinstance(params, ExtendParams):  # an optimize round learns by itself
+            from discopt.doe.failures import avoid_failures
+
+            rows = [r for r in wb.all_runs() if r["run_id"] in failed]
+            left.append(avoid_failures(wb.completed_runs(), rows))
+        return left
 
     if params.constraints and params.clear_constraints:
         raise DoEError("give new constraints or --clear-constraints, not both")
     if params.clear_constraints:
         wb.set_constraints_spec(None)
-        return []
+        return for_this_batch([])
     if not params.constraints:
-        return _read_constraints(wb.constraints_spec(), response_names, input_names)
+        return for_this_batch(_read_constraints(wb.constraints_spec(), response_names, input_names))
     constraints = _read_constraints(params.constraints, response_names, input_names)
     wb.set_constraints_spec(constraints_to_spec(constraints))
-    return constraints
+    return for_this_batch(constraints)
 
 
 def _compiled(
@@ -718,13 +765,81 @@ def _compiled(
     n: int,
     predictor: Any = None,
 ) -> Any:
-    """The constraints ready for a search (None without any); errors as DoEError."""
+    """The constraints ready for a batch search (None without any); errors as DoEError."""
+    from discopt.doe.batch_rules import hard_to_change
     from discopt.doe.constraints import compile_constraints
 
+    if hard_to_change(constraints) is not None and "setup" in bounds:
+        raise DoEError(
+            "with a hard-to-change factor the workbook numbers the setups in a column "
+            "'setup'; rename the input of that name"
+        )
     try:
-        return compile_constraints(constraints, bounds, n_runs=int(n), predictor=predictor)
+        return compile_constraints(
+            constraints, bounds, n_runs=int(n), predictor=predictor, batch_rules=True
+        )
     except (ValueError, TypeError) as e:
         raise DoEError(str(e)) from e
+
+
+def _append_designs(
+    wb: Workbook, batch_idx: int, designs: Sequence[Mapping[str, Any]], limits_out: dict[str, Any]
+) -> list[int]:
+    """Append a batch and its setups; ``limits_out["setups"]`` becomes the workbook's numbers."""
+    setups = limits_out.get("setups")
+    try:
+        new_ids = wb.append_runs(batch_idx, designs, setups=setups)
+    except ValueError as e:
+        raise DoEError(str(e)) from e
+    if setups is not None:
+        rows = [r for r in wb.all_runs() if r.get("run_id") in set(new_ids)]
+        limits_out["setups"] = [int(s) for s in wb.run_setups(rows) or []]
+    return new_ids
+
+
+def _assumed_setup_ratio(wb: Workbook) -> float:
+    """The setup/run variance ratio that the workbook's hard-to-change rule assumes."""
+    from discopt.doe.batch_rules import hard_to_change
+
+    names = [s.name for s in wb.input_specs()]
+    rule = hard_to_change(_read_constraints(wb.constraints_spec(), wb.response_names(), names))
+    return 1.0 if rule is None else float(rule.variance_ratio)
+
+
+def _runs_information(wb: Workbook, runs: Sequence[Mapping[str, Any]], J: Any) -> np.ndarray:
+    """Information of runs with sensitivities ``J`` in units of the run error.
+
+    Runs made in one setup share its error, with the variance ratio of the last
+    fit, or the assumed one before there is a fit.
+    """
+    from discopt.doe.setups import grouped_information
+
+    J = np.asarray(J, dtype=np.float64)
+    setups = wb.run_setups(runs)
+    if setups is None:
+        flat = J.reshape(-1, J.shape[-1])
+        return flat.T @ flat
+    ratio = wb.setup_ratio()
+    return grouped_information(J, setups, _assumed_setup_ratio(wb) if ratio is None else ratio)
+
+
+def _setup_ratio_out(wb: Workbook, ratio: Any) -> tuple[dict[str, Any], list[str]]:
+    """Store the fit's setup/run variance ratio; its output entry and any warning."""
+    if ratio is None:
+        if wb.setup_ratio() is not None:
+            wb.set_setup_ratio(None)
+        return {}, []
+    wb.set_setup_ratio(ratio.value)
+    out = {"setup_ratio": ratio.value, "setup_ratio_source": ratio.source}
+    warnings_out = []
+    assumed = _assumed_setup_ratio(wb)
+    if ratio.source == "estimated" and not assumed / 4 <= ratio.value <= assumed * 4:
+        warnings_out.append(
+            f"the data suggest a setup/run variance ratio of {ratio.value:.2g}, and the "
+            f"hard-to-change constraint assumes {assumed:g}; consider changing its "
+            "variance_ratio before the next `extend`"
+        )
+    return {"setups": out | {"note": ratio.note}}, warnings_out
 
 
 def _check_response_limits(
@@ -756,6 +871,7 @@ def _basis_predictor(
     basis: Any,
     mean: Any,
     information: np.ndarray | None,
+    measurement_error: float,
 ) -> Any:
     """Predictions for a ResponseLimit on the jax-free path.
 
@@ -763,23 +879,36 @@ def _basis_predictor(
     ``mean(design)`` its value; ``information`` is that of the data, without a
     ridge.
     """
-    from discopt.doe.constraints import ResponsePredictor, prior_covariance
+    from discopt.doe.constraints import (
+        Prediction,
+        ResponsePredictor,
+        covariance_factor,
+        linear_prediction,
+        prior_covariance,
+        undefined,
+    )
 
-    covariance: list[np.ndarray] = []
+    factors: list[np.ndarray] = []
 
-    def evaluate(design: dict[str, float], need_std: bool) -> list[dict[str, tuple[float, float]]]:
-        if need_std and not covariance:
-            covariance.append(prior_covariance(information))
+    def evaluate(design: dict[str, float], need_std: bool) -> list[dict[str, Prediction]]:
+        if need_std and not factors:
+            factors.append(covariance_factor(prior_covariance(information)))
         try:
-            value, std = float(mean(design)), 0.0
-            if need_std:
-                row = np.asarray(basis(np.array([design[n] for n in input_names])), dtype=float)
-                std = float(np.sqrt(row @ covariance[0] @ row))
+            value = float(mean(design))
+            if not need_std:
+                return [{response: Prediction(value)}]
+            row = np.asarray(basis(np.array([design[n] for n in input_names])), dtype=float)
         except (ArithmeticError, ValueError):
-            value = std = float("nan")  # undefined there: violated
-        return [{response: (value, std)}]
+            n = len(factors[0]) if factors else 0
+            return [{response: undefined(n)}]  # violated there
+        return [{response: linear_prediction(value, row, factors[0])}]
 
-    predictor = ResponsePredictor([response], evaluate)
+    predictor = ResponsePredictor(
+        [response],
+        evaluate,
+        noise=[{response: float(measurement_error)}],
+        n_parameters=None if information is None else len(information),
+    )
     predictor.n_probe = 512  # a formula: as cheap as a Limit
     return predictor
 
@@ -810,6 +939,7 @@ def _constraints_out(constraints: Sequence[Any], result: Any = None) -> dict[str
         "constraints": [str(c) for c in constraints],
         "active_constraints": active if constraints else None,
         "batch_constraints": getattr(result, "batch_constraints", None) or None,
+        "setups": getattr(result, "setups", None),
     }
 
 
@@ -840,6 +970,13 @@ def _print_constraints(out: Mapping[str, Any], indent: str = "  ") -> None:
             print(f"{indent}  {', '.join(map(str, ids))}: {c}")
     for line in out.get("batch_constraints") or []:
         print(f"{indent}  whole batch: {line}")
+    runs_of: dict[int, list[int]] = {}
+    for run_id, setup in zip(out.get("new_run_ids") or [], out.get("setups") or []):
+        runs_of.setdefault(setup, []).append(run_id)
+    if runs_of:
+        print(f"{indent}setups (run_ids; do the runs in this order):")
+        for setup, ids in runs_of.items():
+            print(f"{indent}  setup {setup}: {', '.join(map(str, ids))}")
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -965,6 +1102,10 @@ class OptimizeParams:
     # objects. They replace the stored ones (None: keep those).
     constraints: Sequence[Any] | None = None
     clear_constraints: bool = False
+    # Runs that gave no result: they join the ones marked before, are left out of the
+    # fit, and new runs stay away from settings like theirs. not_failed unmarks runs.
+    failed: Sequence[int] | None = None
+    not_failed: Sequence[int] | None = None
 
 
 @dataclass
@@ -983,6 +1124,10 @@ class ExtendParams:
     # objects. They replace the stored ones (None: keep those).
     constraints: Sequence[Any] | None = None
     clear_constraints: bool = False
+    # Runs that gave no result: they join the ones marked before, are left out of the
+    # fit, and new runs stay away from settings like theirs. not_failed unmarks runs.
+    failed: Sequence[int] | None = None
+    not_failed: Sequence[int] | None = None
 
 
 @dataclass
@@ -1183,6 +1328,7 @@ def _cumulative_fim_from_completed(
     param_values: dict[str, float] | None = None,
     *,
     ridge: bool = True,
+    wb: Workbook | None = None,
 ) -> np.ndarray:
     """Sum FIMs over every completed run. Adds a ridge so first-batch
     FIMs stay non-singular when fewer runs than parameters have come in.
@@ -1190,12 +1336,16 @@ def _cumulative_fim_from_completed(
     ``param_values`` is the point at which each per-run FIM is evaluated; for a
     nonlinear model it must be the fitted/guessed parameters (the FIM at θ=0 is
     meaningless there). Rows whose FIM cannot be evaluated are skipped with a
-    warning rather than dropped silently.
+    warning rather than dropped silently. With ``wb``, runs that its ``setup``
+    column puts in one setup share an error.
     """
     from discopt.doe.fim import compute_fim
 
     n_p = len(parameter_names)
     fim = np.zeros((n_p, n_p), dtype=np.float64)
+    grouped = wb is not None and wb.run_setups([]) is not None
+    kept: list[Mapping[str, Any]] = []
+    rows_of: list[np.ndarray] = []
     if param_values is None:
         param_values = {name: 0.0 for name in parameter_names}
     for row in completed_runs:
@@ -1209,6 +1359,11 @@ def _cumulative_fim_from_completed(
             )
             continue
         fim = fim + np.asarray(r.fim)
+        if grouped:
+            kept.append(row)
+            rows_of.append(np.atleast_2d(r.whitened_jacobian))
+    if wb is not None and kept:
+        fim = _runs_information(wb, kept, np.stack(rows_of))
     # Ridge last, scaled to what the completed runs actually carry — the sum
     # is its own best scale reference.
     return fim + _scaled_ridge(fim, n_p) if ridge else fim
@@ -1258,6 +1413,7 @@ def _measured_fim(
     experiment: Any,
     runs: list[dict[str, Any]],
     param_values: dict[str, float],
+    wb: Workbook,
 ) -> np.ndarray:
     """Information in the responses actually measured in ``runs``, at ``param_values``.
 
@@ -1271,7 +1427,24 @@ def _measured_fim(
     camp = campaign_experiment(experiment, runs)
     data = camp.data_from_runs(runs)
     fixed = {n: float(param_values.get(n, 0.0)) for n in camp.parameter_names}
-    return np.asarray(_weighted_fit(camp, data, initial_guess=None, fixed_parameters=fixed)["fim"])
+    setups = _setups_of(wb, runs)
+    ratio = wb.setup_ratio()
+    fit = _weighted_fit(
+        camp,
+        data,
+        initial_guess=None,
+        fixed_parameters=fixed,
+        setups=setups,
+        ratio=_assumed_setup_ratio(wb) if ratio is None else ratio,
+    )
+    return np.asarray(fit["fim"])
+
+
+def _setups_of(wb: Workbook, runs: Sequence[Mapping[str, Any]]) -> list[Any] | None:
+    """The setups of runs known by their ``run_id`` (rows without the bookkeeping)."""
+    ids = [r.get("run_id") for r in runs]
+    rows = {r.get("run_id"): r for r in wb.all_runs()}
+    return wb.run_setups([rows[i] for i in ids])
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1540,6 +1713,16 @@ def _extra_columns(params: Any) -> list[str]:
             f"extra column name(s) {bad} clash with the workbook's own columns "
             f"({', '.join(sorted(BOOKKEEPING_COLUMNS))}) or are blank"
         )
+    if "setup" in names:
+        from discopt.doe.batch_rules import hard_to_change
+
+        inputs = [str(i[0]) for i in getattr(params, "inputs", None) or []]
+        stated = getattr(params, "constraints", None) or []
+        if hard_to_change(_read_constraints(stated, [params.response_name], inputs)) is not None:
+            raise DoEError(
+                "with a hard-to-change factor the workbook numbers the setups in a column "
+                "'setup'; rename the extra column of that name"
+            )
     return names
 
 
@@ -1663,7 +1846,7 @@ def do_new(params: NewParams) -> dict[str, Any]:
         _experiment_predictor(constraints, experiment, param_values, None),
     )
 
-    if params.n == 1:
+    if params.n == 1 and not getattr(compiled, "batch_rules", None):
         from discopt.doe import optimal_experiment
 
         single = optimal_experiment(
@@ -1738,7 +1921,7 @@ def do_new(params: NewParams) -> dict[str, Any]:
         wb.set_target_spec(target_spec)
     if constraints:
         wb.set_constraints_spec(constraints_to_spec(constraints))
-    new_ids = wb.append_runs(1, designs)
+    new_ids = _append_designs(wb, 1, designs, limits_out)
     wb.log(
         "new",
         {
@@ -2002,8 +2185,11 @@ def _symbolic_start_values(wb: Workbook, model) -> dict[str, float]:
     return out
 
 
-def _do_fit_symbolic(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, Any]:
+def _do_fit_symbolic(
+    wb: Workbook, completed: list[dict[str, Any]], setup_ratio: Any = None
+) -> dict[str, Any]:
     """Fit a user-defined model by nonlinear least squares."""
+    from discopt.doe.setups import SetupRatio
     from discopt.doe.symbolic import fit_least_squares
 
     model = wb.symbolic_model()
@@ -2014,7 +2200,14 @@ def _do_fit_symbolic(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str,
         raise DoEError(f"completed runs have blank values for input(s) {missing}")
 
     try:
-        out = fit_least_squares(model, completed, start)
+        out = fit_least_squares(
+            model,
+            completed,
+            start,
+            setups=wb.run_setups(completed),
+            setup_ratio=setup_ratio,
+            assumed_setup_ratio=_assumed_setup_ratio(wb),
+        )
     except (ValueError, RuntimeError) as e:
         raise DoEError(str(e)) from e
 
@@ -2034,6 +2227,10 @@ def _do_fit_symbolic(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str,
     declared = float(model.measurement_error)
     design_fim = np.asarray(out["fim"]) * (float(out["sigma"]) / declared) ** 2
     wb.write_fim(design_fim, names)
+    ratio = None
+    if "setup_ratio" in out:
+        ratio = SetupRatio(out["setup_ratio"], out["setup_ratio_source"], out["setup_ratio_note"])
+    setups_out, warnings_out = _setup_ratio_out(wb, ratio)
 
     # The same regression statistics the linear path reports, so a user-defined
     # model is not the one kind of fit that cannot tell you whether its
@@ -2051,6 +2248,9 @@ def _do_fit_symbolic(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str,
         n_p=len(names),
         sigma=float(model.measurement_error),
         inputs=_input_matrix(wb, completed),
+        setups=wb.run_setups(completed),
+        ratio=ratio,
+        dofs=None if ratio is None else [out["parameter_dof"][n] for n in names],
     )
     wb.write_anova(coefficients=coefficients, anova_rows=anova_rows, fit_summary=fit_summary)
     wb.log(
@@ -2090,11 +2290,15 @@ def _do_fit_symbolic(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str,
         "expression": model.source,
         "converged": out["success"],
         "solver_message": out["message"],
+        **setups_out,
+        "warnings": warnings_out,
         "next_command": f"discopt doe extend {wb.path} --n N",
     }
 
 
-def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, Any]:
+def _do_fit_module(
+    wb: Workbook, completed: list[dict[str, Any]], setup_ratio: Any = None
+) -> dict[str, Any]:
     """Fit a user-defined ``--module`` experiment to the completed runs.
 
     This is the estimate :func:`discopt.doe.sequential_doe` makes from
@@ -2112,7 +2316,13 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
     experiment, names = wb.rebuild_experiment()
     runs, n_missing = _module_campaign_runs(wb, completed)
     try:
-        camp = campaign_experiment(experiment, runs)
+        camp = campaign_experiment(
+            experiment,
+            runs,
+            setups=wb.run_setups(completed),
+            setup_ratio=setup_ratio,
+            assumed_setup_ratio=_assumed_setup_ratio(wb),
+        )
         data = camp.data_from_runs(runs)
         est = camp.estimate(data, initial_guess=wb.param_initial_guess())
     except (ValueError, RuntimeError, KeyError) as e:
@@ -2136,6 +2346,8 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
     )
     fim = np.asarray(est.fim, dtype=np.float64)
     wb.write_fim(fim, names)
+    ratio = getattr(est, "setup_ratio", None)
+    setups_out, setup_warnings = _setup_ratio_out(wb, ratio)
 
     deviance = report.chi2
     reduced_chi2 = report.reduced_chi2
@@ -2165,6 +2377,11 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
         ),
         ("Uncertainty from", "declared measurement errors"),
     ]
+    if ratio is not None:
+        fit_summary += [
+            ("Setup/run variance ratio", ratio.value),
+            ("Setup/run variance ratio from", ratio.note),
+        ]
     wb.write_anova(coefficients=coefficients, anova_rows=[], fit_summary=fit_summary)
     converged = bool(getattr(est.solve_result, "success", True))
     wb.log(
@@ -2181,7 +2398,7 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
 
     # The report already covers no residual dof, non-convergence, lack of fit,
     # unidentifiable parameters and parameters on bounds.
-    warnings_out = list(report.warnings)
+    warnings_out = list(report.warnings) + setup_warnings
 
     sign, logdet = np.linalg.slogdet(fim)
     return {
@@ -2215,6 +2432,7 @@ def _do_fit_module(wb: Workbook, completed: list[dict[str, Any]]) -> dict[str, A
         "summary": dict(fit_summary),
         "converged": converged,
         "solver_message": str(getattr(est.solve_result, "message", "")),
+        **setups_out,
         "warnings": warnings_out,
         "next_command": f"discopt doe extend {wb.path} --n N",
     }
@@ -2254,7 +2472,8 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
     # own scale reference; without them, fall back to sampling the box.
     if completed:
         designs_done = [{n: float(r[n]) for n in model.input_names} for r in completed]
-        collected = model.fim(theta, designs_done)
+        J = model.design_matrix(theta, designs_done) / float(model.measurement_error)
+        collected = _runs_information(wb, completed, J)
         ridge = _scaled_ridge(collected, n_p)
         prior = collected + ridge
     else:
@@ -2285,6 +2504,7 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
             basis_evaluator(model, theta),
             lambda d: model.predict(theta, d),
             collected,
+            float(model.measurement_error),
         ),
     )
     criterion = wb.criterion() or _DEFAULT_CRITERION
@@ -2324,7 +2544,8 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
     except (ValueError, RuntimeError) as e:
         raise DoEError(str(e)) from e
 
-    new_ids = wb.append_runs(batch_idx, designs)
+    limits_out = _constraints_out(constraints, batch)
+    new_ids = _append_designs(wb, batch_idx, designs, limits_out)
     wb.log(
         "extend",
         {
@@ -2352,7 +2573,7 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
         "design_parameters": theta,
         "target": target_spec,
         "target_precision": _precision_out(precision) if precision is not None else None,
-        **_constraints_out(constraints, batch),
+        **limits_out,
         "warnings": warnings_out,
         "next_command": f"discopt doe status {wb.path}",
     }
@@ -2454,7 +2675,7 @@ def _symbolic_target_design(
     exp = symbolic_experiment(model, input_bounds=bounds)
     target = _target_from_spec(spec)
     theta = {k: float(v) for k, v in theta.items()}
-    if n == 1:
+    if n == 1 and not getattr(constraints, "batch_rules", None):
         res = optimal_experiment(
             exp,
             theta,
@@ -2527,7 +2748,12 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
         _design_bounds(params.inputs),
         params.n,
         _basis_predictor(
-            model.response_name, input_names, basis, lambda d: model.predict(nominal, d), None
+            model.response_name,
+            input_names,
+            basis,
+            lambda d: model.predict(nominal, d),
+            None,
+            float(params.measurement_error),
         ),
     )
     prior = _scaled_ridge(_basis_reference_fim(basis, params.inputs, params.measurement_error), n_p)
@@ -2583,7 +2809,7 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
     limits_out = _constraints_out(constraints, batch)
     if constraints:
         wb.set_constraints_spec(constraints_to_spec(constraints))
-    new_ids = wb.append_runs(1, designs)
+    new_ids = _append_designs(wb, 1, designs, limits_out)
     wb.log(
         "new",
         {
@@ -2736,7 +2962,7 @@ def _do_new_linear(params: NewParams) -> dict[str, Any]:
     limits_out = _constraints_out(constraints, batch)
     if constraints:
         wb.set_constraints_spec(constraints_to_spec(constraints))
-    new_ids = wb.append_runs(1, designs)
+    new_ids = _append_designs(wb, 1, designs, limits_out)
     wb.log(
         "new",
         {
@@ -3122,11 +3348,17 @@ def _do_new_optimize(params: NewParams) -> dict[str, Any]:
 
 def _optimize_constraints(params: NewParams) -> list[Any]:
     """The constraints of a new optimize campaign; response limits name a measured column."""
+    from discopt.doe.batch_rules import BatchRule
     from discopt.doe.constraints import ResponseLimit
 
     columns = [params.response_name, *_extra_columns(params)]
     constraints = _read_constraints(params.constraints, columns, [n for n, _, _ in params.inputs])
     for c in constraints:
+        if isinstance(c, BatchRule):
+            raise DoEError(
+                f"constraint {str(c)!r}: an optimize campaign chooses its runs one at a time "
+                "and cannot follow a rule about the runs of a batch together"
+            )
         if isinstance(c, ResponseLimit) and c.response not in columns:
             raise DoEError(
                 f"constraint {str(c)!r}: {c.response!r} is not a column that will be measured; "
@@ -3158,14 +3390,17 @@ def _setting_limits(
 def _constrained_seed_runs(compiled: Any, n: int, draw: Any) -> np.ndarray:
     """At most ``n`` runs that satisfy the constraints, taken in turn from each branch."""
     k = len(compiled.branches)
+    # With more branches than runs, a random choice of them: neighbors in the list are alike.
+    order = [int(b) for b in np.random.default_rng(0).permutation(k)] if k > n else list(range(k))
     if compiled.batch_limits:
         # Each run may use an even share of what the earlier ones left.
         chosen: list[dict[str, float]] = []
         for i in range(n):
-            x = compiled.next_run(chosen, n - i).sample_branch(i % k, 1, draw)[0]
+            now = compiled.next_run(chosen, n - i)
+            x = now.sample_branch(order[i % k] % len(now.branches), 1, draw)[0]
             chosen.append({name: float(v) for name, v in zip(compiled.names, x)})
         return np.array([[d[name] for name in compiled.names] for d in chosen])
-    pools = [compiled.sample_branch(b, n, draw) for b in range(k)]
+    pools = [compiled.sample_branch(b, n, draw) for b in order[: max(n, 1)]]
     rows: list[np.ndarray] = []
     for i in range(n):
         for pool in pools:
@@ -3208,6 +3443,7 @@ def do_optimize(params: OptimizeParams) -> dict[str, Any]:
             f"workbook template is {wb.template_name()!r}, not 'optimize'; "
             "use `discopt doe new optimize` to create one"
         )
+    _mark_failed(wb, params)
 
     # Resolve criterion/surrogate/acquisition from the settings the workbook
     # was created with, unless the caller explicitly overrode them. Without
@@ -3889,18 +4125,14 @@ def do_status(params: dict[str, Any]) -> dict[str, Any]:
         "n_total": len(all_runs),
         "n_completed": len(completed),
         "n_pending": len(pending),
+        "failed_runs": wb.failed_runs(),
         "next_batch_index": wb.next_batch_index(),
         "parameters": fitted,
         "has_fim": fim_data is not None,
         "fim_size": fim_data[0].shape[0] if fim_data is not None else 0,
-        "constraints": [
-            str(c)
-            for c in _read_constraints(
-                wb.constraints_spec(),
-                [r.name for r in response_specs],
-                [s.name for s in wb.input_specs()],
-            )
-        ],
+        "constraints": _stored_constraints(
+            wb, [r.name for r in response_specs], [s.name for s in wb.input_specs()]
+        ),
         "target": target_spec,
         "target_precision": target_out,
         "target_precision_error": target_error,
@@ -4118,6 +4350,8 @@ def _cmd_status(args) -> int:
             f"  runs:        {out['n_completed']} completed / "
             f"{out['n_pending']} pending / {out['n_total']} total"
         )
+        if out["failed_runs"]:
+            print(f"  failed:      run {', '.join(map(str, out['failed_runs']))} (left out)")
         _print_constraints(out)
         if out["parameters"]:
             print("  parameters:")
@@ -4197,13 +4431,22 @@ def _describe_target(spec: Mapping[str, Any]) -> str:
 # ──────────────────────────────────────────────────────────────────
 
 
-def _linear_ols(wb: Workbook, completed: list[dict[str, Any]], template: str) -> dict[str, Any]:
-    """Ordinary least squares of a built-in (linear-in-parameters) template.
+def _linear_ols(
+    wb: Workbook, completed: list[dict[str, Any]], template: str, setup_ratio: Any = None
+) -> dict[str, Any]:
+    """Least squares of a built-in (linear-in-parameters) template.
 
     Shared by ``fit`` and the regression form of ``anova``. Returns the design
     matrix, response, estimates, residual SS, standard errors, CIs,
     ``(XᵀX)⁻¹`` and the matrix of input settings (for the pure-error split).
+
+    Runs made in one setup share an error, and the fit is then generalized least
+    squares: ``ratio`` is the variance ratio it used, ``dofs`` the degrees of
+    freedom of each estimate, and ``X_fit``, ``residual_ss`` and ``xtx_inv`` are
+    in the scale where the errors are independent. Without setups ``X_fit`` is ``X``.
     """
+    from discopt.doe.setups import choose_ratio, satterthwaite_dof, whiten
+
     response = wb.response_name()
     input_names = [s.name for s in wb.input_specs()]
     # Derived from metadata rather than rebuild_experiment(): the fit below is
@@ -4245,6 +4488,18 @@ def _linear_ols(wb: Workbook, completed: list[dict[str, Any]], template: str) ->
     y = np.array([float(row[response]) for row in completed], dtype=np.float64)
 
     rank = int(np.linalg.matrix_rank(X)) if n_obs else 0
+    setups = wb.run_setups(completed)
+    ratio = None
+    dofs = np.full(n_p, float(n_obs - n_p))
+    X_raw, y_raw = X, y
+    if setups is not None:
+        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+        # Too few runs for the model say nothing about its error either.
+        given = "assumed" if rank < n_p and setup_ratio in (None, "estimate") else setup_ratio
+        ratio = choose_ratio(X, y - X @ beta, setups, _assumed_setup_ratio(wb), given)
+        if ratio.source == "estimated":
+            dofs = satterthwaite_dof(X, setups, ratio.value)
+        X, y = whiten(X, setups, ratio.value), whiten(y, setups, ratio.value)
     if rank < n_p:
         beta, *_ = np.linalg.lstsq(X, y, rcond=None)
         # Undetermined fit — too few runs, or runs whose settings cannot
@@ -4271,7 +4526,7 @@ def _linear_ols(wb: Workbook, completed: list[dict[str, Any]], template: str) ->
         std_errs = np.sqrt(np.clip(np.diag(cov), 0.0, None))
         from scipy.stats import t as t_dist
 
-        t_val = float(t_dist.ppf(0.975, df=dof)) if n_obs > n_p else float("nan")
+        t_val = t_dist.ppf(0.975, df=dofs) if n_obs > n_p else float("nan")
         cis_arr = np.column_stack([beta - t_val * std_errs, beta + t_val * std_errs])
     inputs = np.array(
         [[float(row[nm]) for nm in input_names] for row in completed], dtype=np.float64
@@ -4282,8 +4537,12 @@ def _linear_ols(wb: Workbook, completed: list[dict[str, Any]], template: str) ->
         "sigma": sigma,
         "n_p": n_p,
         "n_obs": n_obs,
-        "X": X,
-        "y": y,
+        "X": X_raw,
+        "X_fit": X,
+        "y": y_raw,
+        "setups": setups,
+        "ratio": ratio,
+        "dofs": dofs,
         "inputs": inputs,
         "beta": beta,
         "residual_ss": residual_ss,
@@ -4352,7 +4611,13 @@ def _do_fit(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
     A ``--module`` experiment is fitted by weighted nonlinear least squares
     over every measured response of every completed run (see
     :func:`_do_fit_module`).
+
+    Where the workbook has a ``setup`` column (a hard-to-change factor), runs of
+    one setup share an error, in the fit and in that information.
+    ``params["setup_ratio"]`` sets the variance ratio: a number, ``"assumed"``,
+    ``"estimate"``, or None to estimate it when the setups allow.
     """
+    setup_ratio = params.get("setup_ratio")
     response = wb.response_name()
     completed = wb.completed_runs()
     if not completed:
@@ -4360,16 +4625,19 @@ def _do_fit(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
 
     template = wb.template_name()
     if not template:
-        return _do_fit_module(wb, completed)
+        return _do_fit_module(wb, completed, setup_ratio)
 
     if template == "symbolic":
-        return _do_fit_symbolic(wb, completed)
+        return _do_fit_symbolic(wb, completed, setup_ratio)
 
-    ols = _linear_ols(wb, completed, template)
+    try:
+        ols = _linear_ols(wb, completed, template, setup_ratio)
+    except ValueError as e:
+        raise DoEError(str(e)) from e
     parameter_names = ols["parameter_names"]
     sigma = ols["sigma"]
     n_p, n_obs = ols["n_p"], ols["n_obs"]
-    X, y, beta = ols["X"], ols["y"], ols["beta"]
+    X, y, beta = ols["X_fit"], ols["y"], ols["beta"]
     residual_ss, std_errs, cis_arr = ols["residual_ss"], ols["std_errs"], ols["cis_arr"]
     sigma_hat_sq = ols["sigma_hat_sq"]
     rank = ols["rank"]
@@ -4411,6 +4679,8 @@ def _do_fit(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
         parameter_names, estimates, std_errors, cis, sigma=sigma_hat, sigma_source=sigma_source
     )
     wb.write_fim(cum_fim, parameter_names)
+    setups_out, setup_warnings = _setup_ratio_out(wb, ols["ratio"])
+    warnings_out += setup_warnings
     coefficients, anova_rows, fit_summary = _compute_anova(
         y=y,
         beta=beta,
@@ -4422,6 +4692,9 @@ def _do_fit(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
         sigma=sigma,
         inputs=ols["inputs"],
         rank=rank,
+        setups=ols["setups"],
+        ratio=ols["ratio"],
+        dofs=ols["dofs"],
     )
     wb.write_anova(
         coefficients=coefficients,
@@ -4453,6 +4726,7 @@ def _do_fit(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
         "sigma_source": sigma_source,
         "degrees_of_freedom": max(0, n_obs - rank),
         "estimable": estimable,
+        **setups_out,
         "warnings": warnings_out,
         "log_det_fim": log_det_fim,
         # The regression statistics that already go into the workbook's ANOVA
@@ -4487,6 +4761,9 @@ def _compute_anova(
     sigma: float,
     inputs: np.ndarray | None = None,
     rank: int | None = None,
+    setups: Sequence[Any] | None = None,
+    ratio: Any = None,
+    dofs: Sequence[float] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[tuple[str, Any]]]:
     """Compute coefficient table, ANOVA decomposition, and fit summary.
 
@@ -4508,9 +4785,17 @@ def _compute_anova(
     reuse it: for a model nonlinear in its parameters the same quantities are
     the usual asymptotic (Wald) ones, on the same footing as the confidence
     intervals that fit already reports.
+
+    With ``ratio`` (runs in ``setups`` that share an error) the sums of squares
+    are generalized ones, in units of the run error, and each coefficient is
+    tested with its own ``dofs``. There is then no overall F and no lack-of-fit
+    test: the setups and the runs within them have different errors, and one
+    residual cannot stand for both.
     """
     from scipy.stats import f as f_dist
     from scipy.stats import t as t_dist
+
+    from discopt.doe.setups import whiten
 
     # ``rank`` (of the design matrix) is the number of terms the runs actually
     # determine; below ``n_p`` the regression and residual degrees of freedom
@@ -4520,16 +4805,17 @@ def _compute_anova(
     has_dof = dof_resid > 0
     nan = float("nan")
 
+    dof_of = np.full(n_p, float(dof_resid)) if dofs is None else np.asarray(dofs, dtype=float)
     if has_dof:
-        t_crit = float(t_dist.ppf(0.975, df=dof_resid))
+        t_crit = t_dist.ppf(0.975, df=dof_of)
         t_stats = np.where(std_errs > 0, beta / np.where(std_errs > 0, std_errs, 1.0), nan)
         p_vals = np.where(
             std_errs > 0,
-            2.0 * t_dist.sf(np.abs(t_stats), df=dof_resid),
+            2.0 * t_dist.sf(np.abs(t_stats), df=dof_of),
             nan,
         )
     else:
-        t_crit = nan
+        t_crit = np.full(n_p, nan)
         t_stats = np.full(n_p, nan)
         p_vals = np.full(n_p, nan)
 
@@ -4537,7 +4823,7 @@ def _compute_anova(
     for i, name in enumerate(parameter_names):
         se = float(std_errs[i])
         est = float(beta[i])
-        ci_half = t_crit * se if has_dof and np.isfinite(se) else nan
+        ci_half = float(t_crit[i]) * se if has_dof and np.isfinite(se) else nan
         coefficients.append(
             {
                 "name": name,
@@ -4553,6 +4839,10 @@ def _compute_anova(
     # Overall ANOVA (corrected total; intercept-aware).
     y_bar = float(np.mean(y))
     ss_total = float(np.sum((y - y_bar) ** 2))
+    if ratio is not None and setups is not None:
+        inputs = None
+        yw, one = whiten(y, setups, ratio.value), whiten(np.ones(n_obs), setups, ratio.value)
+        ss_total = float(np.sum((yw - one * (one @ yw) / (one @ one)) ** 2))
     ss_residual = float(residual_ss)
     ss_regression = max(ss_total - ss_residual, 0.0)
     df_regression = max(n_eff - 1, 0)
@@ -4561,7 +4851,7 @@ def _compute_anova(
     if has_dof and df_regression > 0:
         ms_regression = ss_regression / df_regression
         ms_residual = ss_residual / dof_resid
-        f_stat = ms_regression / ms_residual if ms_residual > 0 else nan
+        f_stat = ms_regression / ms_residual if ms_residual > 0 and ratio is None else nan
         p_f = float(f_dist.sf(f_stat, df_regression, dof_resid)) if np.isfinite(f_stat) else nan
     else:
         ms_regression = nan
@@ -4628,6 +4918,11 @@ def _compute_anova(
             ("lack_of_fit_F", float(lof["f"])),
             ("lack_of_fit_p_value", float(lof["p"])),
             ("pure_error_df", int(lof["df_pe"])),
+        ]
+    if ratio is not None:
+        fit_summary += [
+            ("setup_run_variance_ratio", float(ratio.value)),
+            ("setup_run_variance_ratio_from", ratio.note),
         ]
     return coefficients, anova_rows, fit_summary
 
@@ -4703,7 +4998,7 @@ _design_row = design_row
 
 def _cmd_fit(args) -> int:
     try:
-        out = do_fit({"workbook": args.workbook})
+        out = do_fit({"workbook": args.workbook, "setup_ratio": getattr(args, "setup_ratio", None)})
     except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, RuntimeError) as e:
         return _fail(args, str(e), workbook_path=args.workbook)
     for _w in out.get("warnings", []):
@@ -4716,6 +5011,8 @@ def _cmd_fit(args) -> int:
         if out.get("n_missing"):
             print(f"  missing:      {out['n_missing']} blank response cell(s), not fitted")
         print(f"  objective:    {out['objective']:.6g}")
+        if out.get("setups"):
+            print(f"  setups:       {out['setups']['note']}")
         if out.get("reduced_chi_square") is not None and math.isfinite(out["reduced_chi_square"]):
             print(f"  reduced chi2: {out['reduced_chi_square']:.4g}")
         if "adequate" in out:
@@ -5312,7 +5609,10 @@ def _regression_anova(
         raise DoEError(f"--include-replicate does not apply to a '{template}' workbook")
 
     response = wb.response_name()
-    ols = _linear_ols(wb, completed, template)
+    try:
+        ols = _linear_ols(wb, completed, template, params.get("setup_ratio"))
+    except ValueError as e:
+        raise DoEError(str(e)) from e
     names, beta, y = ols["parameter_names"], ols["beta"], ols["y"]
     n_obs, n_p = ols["n_obs"], ols["n_p"]
     if n_obs <= n_p:
@@ -5339,6 +5639,9 @@ def _regression_anova(
         n_p=n_p,
         sigma=ols["sigma"],
         inputs=ols["inputs"],
+        setups=ols["setups"],
+        ratio=ols["ratio"],
+        dofs=ols["dofs"],
     )
     dof_resid = n_obs - n_p
     ms_resid = ols["residual_ss"] / dof_resid
@@ -5369,7 +5672,7 @@ def _regression_anova(
         d = float(xtx_inv[j, j])
         ss = float(beta[j] ** 2 / d) if d > 0 and np.isfinite(d) else float("nan")
         f = ss / ms_resid if ms_resid > 0 and np.isfinite(ss) else float("nan")
-        p = float(f_dist.sf(f, 1, dof_resid)) if np.isfinite(f) else float("nan")
+        p = float(f_dist.sf(f, 1, ols["dofs"][j])) if np.isfinite(f) else float("nan")
         rows.append(
             {"source": f"  {labels[j]}", "term": name, "ss": ss, "df": 1, "ms": ss, "f": f, "p": p}
         )
@@ -5412,7 +5715,12 @@ def _regression_anova(
         f"R^2 = {summary['R_squared']:.4f}, adjusted R^2 = "
         f"{summary['adjusted_R_squared']:.4f}, RMSE = {summary['RMSE (sigma_hat)']:.4g}",
     ]
-    if "lack_of_fit_p_value" in summary:
+    if ols["ratio"] is not None:
+        notes += [
+            f"Runs of one setup share an error: {ols['ratio'].note}. Each term is tested "
+            "against the error it is subject to; there is no overall F and no lack-of-fit test."
+        ]
+    elif "lack_of_fit_p_value" in summary:
         p_lof = summary["lack_of_fit_p_value"]
         if np.isfinite(p_lof):
             verdict = (
@@ -5458,6 +5766,7 @@ def _cmd_anova(args) -> int:
                 "include_replicate": args.include_replicate,
                 "interactions": interactions,
                 "sn_kind": getattr(args, "sn", None),
+                "setup_ratio": getattr(args, "setup_ratio", None),
             }
         )
     except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, RuntimeError) as e:
@@ -5708,6 +6017,7 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
             f"unknown batch strategy {strategy!r}; choose from {list(_BATCH_STRATEGIES)}"
         )
     wb = Workbook.open(params.workbook)
+    _mark_failed(wb, params)
     # A targeted symbolic campaign is designed through its Experiment, where
     # every strategy is available.
     symbolic_targeted = wb.template_name() == "symbolic" and bool(
@@ -5802,14 +6112,14 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
         # measured (a per-run compute_fim would count every response).
         runs, _ = _module_campaign_runs(wb, completed)
         try:
-            info = _measured_fim(experiment, runs, param_values)
+            info = _measured_fim(experiment, runs, param_values, wb)
         except (ValueError, RuntimeError) as e:
             raise DoEError(f"could not evaluate the information in the completed runs: {e}") from e
         ridge = _scaled_ridge(info, len(parameter_names))
         prior_fim = info + ridge
     else:
         info = _cumulative_fim_from_completed(
-            experiment, parameter_names, completed, input_names, param_values, ridge=False
+            experiment, parameter_names, completed, input_names, param_values, ridge=False, wb=wb
         )
         ridge = _scaled_ridge(info, len(parameter_names))
         prior_fim = info + ridge
@@ -5828,7 +6138,7 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
         params.n,
         _experiment_predictor(constraints, experiment, param_values, info),
     )
-    if params.n == 1:
+    if params.n == 1 and not getattr(compiled, "batch_rules", None):
         from discopt.doe import optimal_experiment
 
         single = optimal_experiment(
@@ -5871,7 +6181,7 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
         criterion_value = float(batch.criterion_value)
         precision = _target_precision_without_ridge(batch.target, batch.joint_fim, ridge)
 
-    new_ids = wb.append_runs(batch_idx, designs)
+    new_ids = _append_designs(wb, batch_idx, designs, limits_out)
     wb.log(
         "extend",
         {
@@ -5963,7 +6273,7 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
     batch_idx = wb.next_batch_index()
 
     X = np.array([design_row(template, args, names, input_names, row) for row in rows], dtype=float)
-    prior = (X.T @ X) / sigma**2 if len(rows) else None
+    prior = _runs_information(wb, rows, X / sigma) if len(rows) else None
     criterion = wb.criterion()
     if criterion not in _CRITERION_CHOICES:
         # Classical workbooks record no optimality criterion of their own.
@@ -5984,9 +6294,8 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
             criterion = "trace"
 
     constraints = _campaign_constraints(wb, params, [wb.response_name()], input_names)
-    done = np.array(
-        [design_row(template, args, names, input_names, r) for r in wb.completed_runs()]
-    )
+    completed = wb.completed_runs()
+    done = np.array([design_row(template, args, names, input_names, r) for r in completed])
     _check_response_limits(
         constraints, has_estimates=bool(wb.read_parameters()), has_data=bool(len(done))
     )
@@ -6003,7 +6312,8 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
             basis,
             lambda d: basis(np.array([d[n] for n in input_names])) @ beta,
             # Only measured runs tell anything about the response.
-            (done.T @ done) / sigma**2 if len(done) else None,
+            _runs_information(wb, completed, done / sigma) if len(done) else None,
+            float(sigma),
         ),
     )
 
@@ -6023,7 +6333,8 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
         constraints=compiled,
     )
     designs = [{nm: float(d[nm]) for nm in input_names} for d in result.designs]
-    new_ids = wb.append_runs(batch_idx, designs)
+    limits_out = _constraints_out(constraints, result)
+    new_ids = _append_designs(wb, batch_idx, designs, limits_out)
     wb.log(
         "extend",
         {
@@ -6060,7 +6371,7 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
             if target is not None
             else None
         ),
-        **_constraints_out(constraints, result),
+        **limits_out,
         "warnings": [],
         "next_command": f"discopt doe status {wb.path}",
     }
@@ -6340,6 +6651,8 @@ def _build_doehlert_followup(
     response_names = source.response_names()
     headers = source._runs_headers()
     automatic = {"run_id", "batch", *response_names, "measured_at", "run_order"}
+    if source.run_setups([]) is not None:
+        automatic.add("setup")
     inputs = set(source._input_column_names())
     extra_columns = [h for h in headers if h not in automatic and h not in inputs]
 
@@ -6379,7 +6692,10 @@ def _build_doehlert_followup(
         for c in extra_columns:
             point[c] = old.get(c)
         copied.append(point)
-    reused_ids = wb.append_runs(1, copied) if copied else []
+    labels = source.run_setups([source_runs[int(r["source"])] for r in reused_rows])
+    number: dict[Any, int] = {}
+    setups = None if labels is None else [number.setdefault(s, len(number) + 1) for s in labels]
+    reused_ids = wb.append_runs(1, copied, setups=setups) if copied else []
 
     measured = {}
     stamps = {}
@@ -6562,7 +6878,8 @@ def do_add_factor(params: DoehlertAddFactorParams) -> dict[str, Any]:
 
     wb, design, runs = _doehlert_source(Path(params.workbook))
     name, lb, ub = params.factor
-    if name in wb.response_names() or name in RESERVED_COLUMN_NAMES:
+    taken = {*RESERVED_COLUMN_NAMES, "setup", *wb.response_names()}
+    if name in taken:
         raise DoEError(f"{name!r} is already a column of this workbook; pick another name")
     seed = wb.seed() + 1 if params.seed is None else int(params.seed)
     try:
@@ -6702,6 +7019,8 @@ def _cmd_extend(args) -> int:
                 clear_target=bool(getattr(args, "clear_target", False)),
                 constraints=args.constraint,
                 clear_constraints=bool(args.clear_constraints),
+                failed=args.failed,
+                not_failed=args.not_failed,
             )
         )
     except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, RuntimeError) as e:
@@ -6773,6 +7092,8 @@ def _cmd_optimize(args) -> int:
                 custom_surrogate_kwargs=custom_kwargs,
                 constraints=args.constraint,
                 clear_constraints=bool(args.clear_constraints),
+                failed=args.failed,
+                not_failed=args.not_failed,
             )
         )
     except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, RuntimeError) as e:
@@ -7292,6 +7613,7 @@ def add_subparser(subparsers) -> None:
     # --- fit ---
     p_fit = doe_sub.add_parser("fit", help="Estimate parameters from completed runs.")
     p_fit.add_argument("workbook", help="Path to the .xlsx workbook.")
+    _add_setup_ratio(p_fit)
     _add_json(p_fit)
     p_fit.set_defaults(doe_func=_cmd_fit)
 
@@ -7326,6 +7648,7 @@ def add_subparser(subparsers) -> None:
         default=None,
         help="Taguchi workbooks: the S/N ratio to use (default: the one chosen at `new`).",
     )
+    _add_setup_ratio(p_anova)
     _add_json(p_anova)
     p_anova.set_defaults(doe_func=_cmd_anova)
 
@@ -7654,6 +7977,16 @@ def _add_design_search_options(sp) -> None:
     _add_constraint_options(sp)
 
 
+# Kept to what str() of the constraints gives, which reads back.
+_MORE_CONSTRAINTS = (
+    "'(confidence 0.95, throughout)' holds during a whole run of a model in time. Settings: "
+    "'T in steps of 5', 'vial in {2, 5, 20}'. The batch as a whole: 'T hard to change: 3 "
+    "setups', 'at most 4 distinct recipes', 'at least 2 replicates', 'T changes by at most 20 "
+    "between runs', 'clean after dye at most 1 times', 'runs at least 0.2 apart', 'include 2 at "
+    "T=300, P=1'."
+)
+
+
 def _add_constraint_options(sp, *, stored: bool = False) -> None:
     """Constraints on the runs; with ``stored``, on a workbook that may hold some."""
     kept = (
@@ -7670,8 +8003,13 @@ def _add_constraint_options(sp, *, stored: bool = False) -> None:
         help=(
             "One constraint (repeatable; quote it): '3*A + 12*B <= 50'; "
             "'cost: 10 <= 3*A + 12*B <= 50' (named); '3*A + 12*B <= 400 (batch)' (total of the "
-            "runs designed together); 'y >= 200' or 'y >= 200 (confidence 0.95)' (a response); "
-            "'not together: A, B' or 'not together: A, B (absent: up to 0.1)'."
+            "runs designed together) or '(campaign)' (earlier runs count too); 'y >= 200' or "
+            "'y >= 200 (confidence 0.95)' (a response; also '(confidence 0.95 for the batch)' and "
+            "'(confidence 0.95, measured)'); "
+            "'not together: A, B' or 'not together: A, B (absent: up to 0.1)'; "
+            "'A absent or 5 <= A <= 20'; 'at most 3 of: A, B, C, D' (also 'at least', "
+            "'exactly', '1 to 3 of'); 'if A present then B present'; 'if T > 80 then p >= 2'; "
+            + _MORE_CONSTRAINTS
         ),
     )
     if stored:
@@ -7679,6 +8017,24 @@ def _add_constraint_options(sp, *, stored: bool = False) -> None:
             "--clear-constraints",
             action="store_true",
             help="Drop the stored constraints.",
+        )
+        g.add_argument(
+            "--failed",
+            type=int,
+            nargs="+",
+            metavar="RUN_ID",
+            help=(
+                "Runs that gave no result. They are left out of the fit, no longer count as "
+                "pending, and new runs stay away from settings like theirs. Remembered in the "
+                "workbook."
+            ),
+        )
+        g.add_argument(
+            "--not-failed",
+            type=int,
+            nargs="+",
+            metavar="RUN_ID",
+            help="Take back an earlier --failed for these runs.",
         )
 
 
@@ -7737,6 +8093,34 @@ def _add_target_options(sp) -> None:
         help=(
             "Measure precision relative to each target's value: tolerances become "
             "fractions (0.05 = 5%%), weights apply to relative variances."
+        ),
+    )
+
+
+def _setup_ratio_arg(text: str) -> float | str:
+    if text in ("assumed", "estimate"):
+        return text
+    from discopt.doe.setups import check_ratio
+
+    try:
+        return check_ratio(float(text))
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not 'estimate', 'assumed' or a number that is not negative"
+        ) from e
+
+
+def _add_setup_ratio(sp) -> None:
+    sp.add_argument(
+        "--setup-ratio",
+        type=_setup_ratio_arg,
+        default=None,
+        metavar="RATIO",
+        help=(
+            "Hard-to-change factors: the variance of the error between setups over that "
+            "between runs of one setup. A number, 'estimate' (from the data), or 'assumed' "
+            "(the constraint's variance_ratio). Default: estimated when there are enough "
+            "setups, else assumed."
         ),
     )
 
