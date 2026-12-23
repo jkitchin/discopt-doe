@@ -312,3 +312,48 @@ def test_expected_improvement_is_non_negative_and_quiet():
             _S([2.0, 0.0], [1e-300, 1e-300]), np.zeros((2, 1)), y_best=1.0, direction=1
         )
     np.testing.assert_allclose(ei, [1.0, 0.0])
+
+
+# ── 6. exploration: non-finite criterion values are never "best" ──────────
+
+
+class _Lin2(Experiment):
+    """y = a + b x: two parameters, so one run never identifies both."""
+
+    def create_model(self, **kw):
+        m = dm.Model("lin2")
+        a = m.continuous("a", lb=-5, ub=5.0)
+        b = m.continuous("b", lb=-5, ub=5.0)
+        x = m.continuous("x", lb=0.0, ub=2.0)
+        return ExperimentModel(m, {"a": a, "b": b}, {"x": x}, {"y": a + b * x}, {"y": 0.5})
+
+
+def test_best_point_refuses_when_fim_is_singular_everywhere():
+    from discopt.doe import explore_design_space
+
+    with pytest.warns(UserWarning, match="singular at every grid point"):
+        r = explore_design_space(_Lin2(), {"a": 0.0, "b": 1.0}, {"x": np.linspace(0, 2, 9)})
+    for crit in r.metrics:
+        with pytest.raises(ValueError, match="singular"):
+            r.best_point(crit)
+    # with prior information the grid is informative again
+    r = explore_design_space(
+        _Lin2(), {"a": 0.0, "b": 1.0}, {"x": np.linspace(0, 2, 9)}, prior_fim=np.diag([4.0, 0.0])
+    )
+    assert r.best_point("log_det_fim")["x"] == pytest.approx(2.0)
+
+
+def test_best_point_treats_non_finite_as_worst():
+    from discopt.doe.exploration import ExplorationResult
+
+    grid = {"x": np.array([1.0, 2.0, 3.0])}
+    res = ExplorationResult(
+        grid=grid,
+        metrics={
+            "log_det_fim": np.array([-np.inf, 1.0, 0.5]),
+            "condition_number": np.array([1e17, 3.0, 2.0]),
+        },
+        design_names=["x"],
+    )
+    assert res.best_point("log_det_fim")["x"] == 2.0
+    assert res.best_point("condition_number")["x"] == 3.0
