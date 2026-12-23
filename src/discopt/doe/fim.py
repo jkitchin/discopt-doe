@@ -30,7 +30,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from discopt.doe.linear_design import trace_inverse
+from discopt.doe.linear_design import log_det, trace_inverse
 from discopt.estimate import Experiment, ExperimentModel
 
 
@@ -88,6 +88,14 @@ class FIMResult:
     jacobian: np.ndarray
     parameter_names: list[str]
     response_names: list[str]
+    sigma: np.ndarray | None = None
+
+    @property
+    def whitened_jacobian(self) -> np.ndarray:
+        """The sensitivities in units of the measurement error of each response."""
+        if self.sigma is None:
+            raise ValueError("this result does not say what the measurement errors are")
+        return np.asarray(self.jacobian) / np.asarray(self.sigma, dtype=float)[:, None]
 
     @property
     def d_optimal(self) -> float:
@@ -96,12 +104,9 @@ class FIMResult:
         Uses ``slogdet`` rather than ``log(det(...))``: for badly-scaled FIMs
         (parameters spanning many decades) ``det`` overflows to inf or
         underflows to 0, whereas ``slogdet`` computes the log-determinant
-        directly and stably.
+        directly and stably. A FIM that is singular up to round-off gives ``-inf``.
         """
-        sign, logdet = np.linalg.slogdet(self.fim)
-        if sign <= 0 or not np.isfinite(logdet):
-            return -np.inf
-        return float(logdet)
+        return log_det(self.fim)
 
     @property
     def a_optimal(self) -> float:
@@ -243,7 +248,8 @@ def _direct_var_values(
         _check_nominal_in_bounds(name, var, arr)
         return arr
     if not design_values or name not in design_values:
-        return None
+        fixed = _fixed_design_value(var)
+        return None if fixed is None else np.broadcast_to(fixed, (size,)).astype(np.float64)
     dv: np.ndarray = np.asarray(design_values[name], dtype=np.float64).ravel()
     if dv.size == 1:
         return np.full(size, float(dv[0]))
@@ -359,28 +365,158 @@ class _FIMKernel:
 
     def result(self, J: np.ndarray, prior_fim: np.ndarray | None) -> FIMResult:
         fim = J.T @ self.sigma_inv @ J
+        names = fim_parameter_names(self.em)
         if prior_fim is not None:
-            fim = fim + prior_fim
+            fim = fim + _prior_matrix(prior_fim, names)
         return FIMResult(
             fim=np.asarray(fim),
             jacobian=np.asarray(J),
-            parameter_names=fim_parameter_names(self.em),
+            parameter_names=names,
             response_names=self.em.response_names,
+            sigma=1.0 / np.sqrt(np.diag(self.sigma_inv)),
         )
 
 
+class _Unfingerprintable(Exception):
+    """Raised inside :func:`_fingerprint_value` for state it cannot summarise."""
+
+
+# Bounds on the work a fingerprint may do; past them the experiment is simply
+# not cached (always correct, only slower).
+_FINGERPRINT_MAX_DEPTH = 8
+_FINGERPRINT_MAX_NODES = 20_000
+
+
+def _fingerprint_value(value: Any, depth: int, memo: dict[int, int], budget: list[int]) -> Any:
+    """A hashable, content-based summary of ``value`` (raises when it cannot be made).
+
+    Unlike ``repr`` this never truncates (numpy summarises arrays over 1000
+    elements as ``[1. 1. ... 1.]``) and never relies on object addresses for
+    plain data: arrays are hashed by dtype, shape and bytes, containers and
+    instances are walked recursively. Functions are identified by identity
+    (their bodies are invisible either way -- see :func:`clear_fim_cache`).
+    """
+    import hashlib
+    import types
+
+    budget[0] -= 1
+    if budget[0] < 0 or depth > _FINGERPRINT_MAX_DEPTH:
+        raise _Unfingerprintable
+    if value is None or isinstance(value, (bool, int, str, bytes)):
+        return (type(value).__name__, value)
+    if isinstance(value, (float, complex)):
+        return (type(value).__name__, repr(value))  # repr of a float round-trips exactly
+    if isinstance(value, (np.ndarray, np.generic)):
+        arr = np.asarray(value)
+        if arr.dtype.hasobject:
+            return (
+                "ndarray-object",
+                arr.shape,
+                tuple(_fingerprint_value(v, depth + 1, memo, budget) for v in arr.ravel()),
+            )
+        digest = hashlib.sha1(np.ascontiguousarray(arr).tobytes()).hexdigest()
+        return ("ndarray", arr.dtype.str, arr.shape, digest)
+    if isinstance(value, (types.FunctionType, types.BuiltinFunctionType, type, types.ModuleType)):
+        return ("id", type(value).__name__, getattr(value, "__qualname__", ""), id(value))
+    if isinstance(value, types.MethodType):
+        return (
+            "method",
+            _fingerprint_value(value.__func__, depth + 1, memo, budget),
+            _fingerprint_value(value.__self__, depth + 1, memo, budget),
+        )
+    oid = id(value)
+    if oid in memo:  # a shared or cyclic reference
+        return ("ref", memo[oid])
+    memo[oid] = len(memo)
+    if isinstance(value, (list, tuple)):
+        return (
+            type(value).__name__,
+            tuple(_fingerprint_value(v, depth + 1, memo, budget) for v in value),
+        )
+    if isinstance(value, (set, frozenset)):
+        items = [_fingerprint_value(v, depth + 1, memo, budget) for v in value]
+        return (type(value).__name__, tuple(sorted(items, key=repr)))
+    if isinstance(value, dict):
+        items = [
+            (
+                _fingerprint_value(k, depth + 1, memo, budget),
+                _fingerprint_value(v, depth + 1, memo, budget),
+            )
+            for k, v in value.items()
+        ]
+        return (type(value).__name__, tuple(items))
+    if hasattr(value, "__array__") and not hasattr(value, "__dict__"):
+        try:  # a jax / other array-like
+            return _fingerprint_value(np.asarray(value), depth, memo, budget)
+        except Exception as e:  # noqa: BLE001
+            raise _Unfingerprintable from e
+    try:
+        import pandas as pd
+
+        if isinstance(value, (pd.DataFrame, pd.Series, pd.Index)):
+            hashed = pd.util.hash_pandas_object(value, index=not isinstance(value, pd.Index))
+            names = list(value.columns) if isinstance(value, pd.DataFrame) else [value.name]
+            return (
+                type(value).__name__,
+                _fingerprint_value(names, depth + 1, memo, budget),
+                _fingerprint_value(np.asarray(hashed), depth + 1, memo, budget),
+            )
+    except ImportError:  # pragma: no cover - pandas is a dependency
+        pass
+    if callable(value) and not hasattr(value, "__dict__"):
+        # A compiled callable (a jitted function, a C extension object): only
+        # its identity is observable.
+        return ("id", type(value).__qualname__, id(value))
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        # compare=False marks derived state (a memo such as SymbolicModel._cache).
+        fields = [f.name for f in dataclasses.fields(value) if f.compare]
+        return (
+            type(value).__qualname__,
+            tuple(
+                (n, _fingerprint_value(getattr(value, n), depth + 1, memo, budget)) for n in fields
+            ),
+        )
+    attrs = getattr(value, "__dict__", None)
+    if isinstance(attrs, dict):
+        return (
+            type(value).__qualname__,
+            tuple(
+                (k, _fingerprint_value(v, depth + 1, memo, budget))
+                for k, v in attrs.items()
+                if k != _FIM_CACHE_ATTR
+            ),
+        )
+    # No instance dict (__slots__ or an extension type): trust repr only when
+    # the type defines its own -- the default one shows nothing but an address.
+    if type(value).__repr__ is not object.__repr__:
+        text = repr(value)
+        if "..." not in text and " at 0x" not in text:
+            return (type(value).__qualname__, text)
+    raise _Unfingerprintable
+
+
 def _experiment_fingerprint(experiment: Experiment) -> Any:
-    """A cheap summary of the experiment's state, to detect edits after caching."""
+    """A content summary of the experiment's state, to detect edits after caching.
+
+    Returns ``None`` when some attribute cannot be summarised reliably (an
+    opaque object, a very large or deeply nested structure); callers then do
+    not cache at all, which is always correct.
+    """
     try:
         if dataclasses.is_dataclass(experiment):
             items = [
                 (f.name, getattr(experiment, f.name))
                 for f in dataclasses.fields(experiment)
-                if f.name != _FIM_CACHE_ATTR
+                if f.name != _FIM_CACHE_ATTR and f.compare
             ]
         else:
             items = [(k, v) for k, v in vars(experiment).items() if k != _FIM_CACHE_ATTR]
-        return repr(items)
+        memo: dict[int, int] = {}
+        budget = [_FINGERPRINT_MAX_NODES]
+        return (
+            type(experiment).__qualname__,
+            tuple((k, _fingerprint_value(v, 0, memo, budget)) for k, v in items),
+        )
     except Exception:  # noqa: BLE001 - an unfingerprintable experiment is not cached
         return None
 
@@ -471,9 +607,15 @@ def clear_fim_cache(experiment: Experiment | None = None) -> None:
     :func:`compute_fim` and the design searches keep, per experiment, the built
     model and a jitted Jacobian, reused across designs and across nominal
     parameter values that build the same model, and recompiled automatically
-    when the experiment's attributes or its model change. Clear the
-    cache after changing something the fingerprint cannot see, such as the body
-    of a function the experiment calls, or to release memory.
+    when the experiment's attributes or its model change. The attributes are
+    compared by content: numpy arrays by dtype, shape and a digest of their
+    bytes (so an in-place edit of one element is seen), containers and plain
+    objects recursively. An experiment holding something that cannot be
+    summarised reliably (an opaque object with no instance dict and no
+    content-based ``repr``, or very large / deeply nested state) is not cached
+    at all. Functions are compared by identity, so clear the cache after
+    changing something the fingerprint cannot see -- the body of a function the
+    experiment calls, or data a closure captured -- or to release memory.
     """
     targets = [experiment] if experiment is not None else [r() for r in _CACHED_EXPERIMENTS]
     for exp in targets:
@@ -579,6 +721,18 @@ def _build_fim_kernel(experiment: Experiment, param_values: dict[str, float], *,
     )
 
 
+def _fixed_design_value(var: Any) -> np.ndarray | None:
+    """The value of a design variable whose bounds pin it (``lb == ub``), else ``None``."""
+    try:
+        lb = np.asarray(var.lb, dtype=np.float64).ravel()
+        ub = np.asarray(var.ub, dtype=np.float64).ravel()
+    except (TypeError, ValueError):
+        return None
+    if lb.size and np.all(np.isfinite(lb)) and np.array_equal(lb, ub):
+        return lb
+    return None
+
+
 def _check_design_names(em: ExperimentModel, design_values: dict[str, float] | None) -> None:
     # Reject unknown design_values keys. Silently ignoring them (e.g. a typo
     # like "temperture") would leave the real design input free and compute the
@@ -591,6 +745,21 @@ def _check_design_names(em: ExperimentModel, design_values: dict[str, float] | N
                 f"unknown design input(s) {unknown} in design_values; "
                 f"model design inputs are {sorted(em.design_inputs)}."
             )
+    # Reject missing ones for the same reason: a design input left out stays a
+    # free variable, so the FIM would be evaluated wherever the solver happened
+    # to put it (the midpoint of its bounds, say) -- a silently arbitrary answer.
+    # A design input the model pins itself (lb == ub) needs no value.
+    missing = [
+        name
+        for name, var in em.design_inputs.items()
+        if not (design_values and name in design_values) and _fixed_design_value(var) is None
+    ]
+    if missing:
+        raise ValueError(
+            f"missing value(s) for design input(s) {missing}: the FIM depends on the "
+            "design, so every design input must be given in design_values (model "
+            f"design inputs are {sorted(em.design_inputs)})."
+        )
 
 
 class ParameterScaledExperiment(Experiment):
@@ -681,15 +850,18 @@ def compute_fim(
     design_values : dict[str, float], optional
         Values for design input variables. If provided, these are fixed
         before computing the Jacobian.
-    prior_fim : numpy.ndarray, optional
-        Prior FIM from previous experiments (for sequential DoE).
+    prior_fim : numpy.ndarray or FIMResult, optional
+        Prior FIM from previous experiments (for sequential DoE). A bare matrix
+        must be in this experiment's parameter order (``result.parameter_names``);
+        a :class:`FIMResult` is reordered by its ``parameter_names``.
     method : str, default "autodiff"
         Sensitivity computation method: ``"autodiff"`` (exact JAX) or
         ``"finite_difference"`` (central differences, for validation).
     fd_step : float, default 1e-5
         Relative perturbation size for finite differences: the actual step
-        for each parameter is ``fd_step * max(|value|, 1)`` (only used when
-        ``method="finite_difference"``).
+        for each parameter is ``fd_step * |value|`` (``fd_step`` itself for a
+        parameter whose nominal value is exactly zero); only used when
+        ``method="finite_difference"``.
 
     Returns
     -------
@@ -849,13 +1021,14 @@ def _compute_fim(experiment, param_values, design_values, *, prior_fim, method, 
     fim = np.asarray(J.T @ Sigma_inv @ J)
 
     if prior_fim is not None:
-        fim = fim + prior_fim
+        fim = fim + _prior_matrix(prior_fim, fim_parameter_names(em))
 
     return FIMResult(
         fim=fim,
         jacobian=np.asarray(J),
         parameter_names=fim_parameter_names(em),
         response_names=em.response_names,
+        sigma=sigma,
     )
 
 
@@ -1123,9 +1296,16 @@ class IdentifiabilityDiagnostics:
         Parameter correlation from FIM^-1 (pseudoinverse if singular).
         Entries touching a null direction are ``nan``.
     log_eigenvalue_spectrum : numpy.ndarray
-        log10 of FIM eigenvalues, sorted descending.
+        log10 of FIM eigenvalues, sorted descending. Eigenvalues are first
+        clipped below at ``eps * lambda_max`` (``eps`` = 2.2e-16), so a zero or
+        round-off-negative eigenvalue reads as ``log10(lambda_max) - 15.65``
+        rather than ``-inf``/``nan``.
     normalized_log_spectrum : numpy.ndarray
-        log10(lambda_k / lambda_max); the Gutenkunst sloppy-model form.
+        log10(lambda_k / lambda_max); the Gutenkunst sloppy-model form. Floored
+        at ``log10(eps)`` = -15.65 by the same clip: a value at the floor means
+        "zero to working precision", not a measured ratio, and the true ratio
+        of a numerically singular FIM is unknowable from it. The spectrum is of
+        the unscaled FIM, so it depends on the parameters' units.
     null_space : list[dict[str, float]]
         One entry per null direction (sigma_k < tol). Each entry maps
         parameter name to the (sign-normalized) coefficient in the
@@ -1192,8 +1372,11 @@ def diagnose_identifiability(
     proportions, the correlation matrix, the sloppy-model eigenvalue
     spectrum, and a null-space report.
 
-    The function replaces :func:`check_identifiability` for new code;
-    ``check_identifiability`` is kept as a thin wrapper.
+    The function replaces :func:`check_identifiability` for new code.
+    ``check_identifiability`` is kept for backwards compatibility: it uses the
+    same scale-invariant (unit-column-length) view of the sensitivities but a
+    looser rank tolerance, so it also flags nearly collinear parameters that
+    this function reports through its condition indices and VIFs instead.
 
     Parameters
     ----------
@@ -1230,6 +1413,19 @@ def diagnose_identifiability(
     return _diagnostics_from_fim_result(fim_result, tol=tol)
 
 
+def _dominant_index(direction: np.ndarray) -> int:
+    """Index of the largest-magnitude entry of a null direction, ties to the first.
+
+    Entries equal up to round-off (``a`` and ``b`` of a model that sees only
+    ``a*b`` have null direction ``(1, -1)/sqrt(2)``) would otherwise be split by
+    the last bits of the SVD, so two diagnostics could name different parameters.
+    """
+    mag = np.abs(np.asarray(direction, dtype=float))
+    if not mag.size:
+        return 0
+    return int(np.flatnonzero(mag >= mag.max() * (1.0 - 1e-8))[0])
+
+
 def _diagnostics_from_fim_result(
     fim_result: FIMResult,
     *,
@@ -1237,8 +1433,8 @@ def _diagnostics_from_fim_result(
 ) -> IdentifiabilityDiagnostics:
     """Build diagnostics from an existing FIMResult.
 
-    Factored out so both :func:`diagnose_identifiability` and
-    :func:`check_identifiability` can use the same linear-algebra path.
+    Factored out so callers that already hold a FIM (the design reports,
+    the CLI) get the same diagnostics as :func:`diagnose_identifiability`.
     """
     fim = np.asarray(fim_result.fim, dtype=np.float64)
     jac = np.asarray(fim_result.jacobian, dtype=np.float64)
@@ -1373,7 +1569,7 @@ def _diagnostics_from_fim_result(
         if direction[max_mag] < 0:
             direction = -direction
         null_space.append({names[j]: float(direction[j]) for j in range(n_params)})
-        problematic.append(names[max_mag])
+        problematic.append(names[_dominant_index(direction)])
 
     # Warnings.
     warnings_out: list[str] = []
@@ -1430,6 +1626,15 @@ def check_identifiability(
     problematic parameter per null direction. For the full Belsley /
     Gutenkunst diagnostic toolkit, use :func:`diagnose_identifiability`.
 
+    The rank is taken on the FIM *equilibrated* by its diagonal,
+    ``D^{-1/2} F D^{-1/2}`` with ``D = diag(F)`` -- the correlation form of
+    the FIM, equivalent to giving every sensitivity column unit length as
+    :func:`diagnose_identifiability` does. That makes the verdict independent
+    of the parameters' units: re-expressing an amplitude in micrograms
+    instead of grams no longer turns an identifiable model into a
+    non-identifiable one. A parameter with no sensitivity at all (a zero
+    diagonal entry) is always reported as problematic.
+
     Parameters
     ----------
     experiment : Experiment
@@ -1439,8 +1644,11 @@ def check_identifiability(
     design_values : dict[str, float], optional
         Design input values.
     tol : float, default 1e-6
-        Absolute-like tolerance (scaled by the top singular value of FIM)
-        used to decide the rank. Kept for backwards compatibility.
+        Relative tolerance on the singular values of the equilibrated FIM
+        (scaled by the largest one) used to decide the rank; ``1e-6`` on the
+        FIM is ``1e-3`` on the scaled sensitivities. Looser than
+        :func:`diagnose_identifiability`'s round-off-level default, so this
+        also flags near-collinear parameter pairs.
 
     Returns
     -------
@@ -1448,21 +1656,25 @@ def check_identifiability(
         Minimal identifiability assessment.
     """
     fim_result = compute_fim(experiment, param_values, design_values)
-    fim = fim_result.fim
-    n_params = len(fim_result.parameter_names)
+    fim = np.asarray(fim_result.fim, dtype=np.float64)
+    names = list(fim_result.parameter_names)
+    n_params = len(names)
 
-    singular_values = np.linalg.svd(fim, compute_uv=False)
+    diag = np.clip(np.diag(fim), 0.0, None) if n_params else np.zeros(0)
+    d_max = float(np.max(diag)) if diag.size else 0.0
+    live = diag > np.finfo(float).tiny * max(d_max, 1.0)
+    inv_sqrt = np.where(live, 1.0 / np.sqrt(np.where(live, diag, 1.0)), 0.0)
+    scaled = inv_sqrt[:, None] * fim * inv_sqrt[None, :]
+
+    _, singular_values, Vt = np.linalg.svd(scaled)
     if singular_values.size and singular_values[0] > 0:
         rank = int(np.sum(singular_values > tol * singular_values[0]))
     else:
         rank = 0
 
-    _, _, Vt = np.linalg.svd(fim)
     problematic: list[str] = []
     for i in range(rank, n_params):
-        direction = Vt[i]
-        max_idx = int(np.argmax(np.abs(direction)))
-        problematic.append(fim_result.parameter_names[max_idx])
+        problematic.append(names[_dominant_index(Vt[i])])
 
     return IdentifiabilityResult(
         is_identifiable=(rank == n_params),
@@ -1479,13 +1691,45 @@ def check_identifiability(
 # ─────────────────────────────────────────────────────────────
 
 
+def _prior_matrix(prior_fim: Any, parameter_names: Sequence[str]) -> np.ndarray:
+    """``prior_fim`` as an array in ``parameter_names`` order.
+
+    A bare matrix is taken as already in that order. Anything carrying its own
+    ``parameter_names`` and ``fim`` (a :class:`FIMResult`, e.g. from an earlier
+    experiment whose parameters were declared in another order) is reordered by
+    name; a name mismatch raises rather than adding information to the wrong
+    parameter.
+    """
+    names = getattr(prior_fim, "parameter_names", None)
+    if names is None or not hasattr(prior_fim, "fim"):
+        return np.asarray(prior_fim, dtype=float)
+    names = list(names)
+    target = list(parameter_names)
+    if sorted(names) != sorted(target) or len(set(names)) != len(names):
+        raise ValueError(
+            f"prior_fim is for the parameters {names}, but this experiment's FIM is for "
+            f"{target}; a prior must cover exactly the same parameters."
+        )
+    P = np.asarray(prior_fim.fim, dtype=float)
+    if P.shape != (len(names), len(names)):
+        raise ValueError(
+            f"prior_fim.fim has shape {P.shape}; expected ({len(names)}, {len(names)}) "
+            f"for its parameter_names {names}"
+        )
+    order = [names.index(n) for n in target]
+    return P[np.ix_(order, order)]
+
+
 def check_prior_fim(prior_fim: Any, parameter_names: list[str]) -> np.ndarray:
     """Validate a prior FIM against the FIM's parameters; return it as an array.
 
     It must be a finite, symmetric, positive semi-definite matrix with one
-    row and column per FIM parameter (see :func:`fim_parameter_names`).
+    row and column per FIM parameter (see :func:`fim_parameter_names`). A bare
+    matrix is taken to be in ``parameter_names`` order; a :class:`FIMResult`
+    (anything with ``fim`` and ``parameter_names``) is reordered to it by name,
+    and refused when its parameters differ.
     """
-    P = np.asarray(prior_fim, dtype=float)
+    P = _prior_matrix(prior_fim, parameter_names)
     n = len(parameter_names)
     if P.shape != (n, n):
         raise ValueError(
@@ -1669,6 +1913,12 @@ def _compute_jacobian_autodiff(response_fns, x_flat, p_flat, param_indices):
     return J_full[:, param_indices]
 
 
+def _fd_scale(value: float) -> float:
+    """Magnitude a finite-difference step is relative to: ``|value|``, or 1 at zero."""
+    mag = abs(value)
+    return mag if mag > 1e-150 else 1.0
+
+
 def _compute_jacobian_fd(response_fns, x_flat, p_flat, param_indices, step):
     """Compute Jacobian via central finite differences."""
     _, jnp = _require_jax()
@@ -1683,9 +1933,11 @@ def _compute_jacobian_fd(response_fns, x_flat, p_flat, param_indices, step):
     for j, idx in enumerate(param_indices):
         # Scale the step by the parameter magnitude so it is a genuine relative
         # perturbation (as documented). A fixed absolute step causes
-        # catastrophic cancellation for large parameters and a ~100%
-        # perturbation for tiny ones.
-        h = step * max(abs(float(x_flat[idx])), 1.0)
+        # catastrophic cancellation for large parameters and a large-fraction
+        # perturbation for small ones (a rate constant of 2e-5 with an absolute
+        # step of 1e-5 gave a 42% Jacobian error). Only an exactly-zero
+        # parameter, which has no magnitude to scale by, falls back to ``step``.
+        h = step * _fd_scale(float(x_flat[idx]))
         x_plus = x_flat.at[idx].set(x_flat[idx] + h)
         x_minus = x_flat.at[idx].set(x_flat[idx] - h)
         J[:, j] = (response_vector(x_plus) - response_vector(x_minus)) / (2 * h)

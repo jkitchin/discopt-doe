@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence, Union
 
 import numpy as np
 
+from discopt.doe.batch_rules import BATCH_RULES, hard_to_change
 from discopt.doe.constraints import Constraint, ResponseLimit, as_list, compile_constraints
 from discopt.doe.design import (
     BatchDesignResult,
@@ -24,6 +25,7 @@ from discopt.doe.design import (
     batch_optimal_experiment,
     optimal_experiment,
 )
+from discopt.doe.failures import constraints_after_failures, gave_result
 from discopt.doe.targets import Target, TargetPrecision
 from discopt.doe._estimation import _validate_estimator_kwargs, estimate_parameters
 from discopt.estimate import (
@@ -58,6 +60,9 @@ class DoERound:
         The loop stopped after this round because every toleranced target was
         already precise enough (``stop_at_tolerance=True``); its recommendation
         was not run.
+    failed : list of dict or None
+        The conditions of this round's runs that gave no result. They are not in
+        the data, and later rounds stay away from settings like them.
     """
 
     round: int
@@ -67,6 +72,7 @@ class DoERound:
     runs: list[dict[str, Any]] | None = None
     target_precision: TargetPrecision | None = None
     stopped: bool = False
+    failed: list[dict[str, float]] | None = None
 
 
 def _round_design(
@@ -84,7 +90,9 @@ def _round_design(
     resolved = None if target is None else target.resolve(experiment, est.parameters)
     precision = None if resolved is None else resolved.precision(est.fim)
     design: DesignResult | BatchDesignResult
-    if experiments_per_round == 1:
+    if experiments_per_round == 1 and not any(
+        isinstance(c, BATCH_RULES) for c in constraints or ()
+    ):
         design = optimal_experiment(
             experiment,
             est.parameters,
@@ -138,6 +146,8 @@ def sequential_doe(
     stop_at_tolerance: bool = False,
     estimator_kwargs: Mapping[str, Any] | None = None,
     constraints: Sequence[Constraint] | None = None,
+    failed_runs: Sequence[Mapping[str, Any]] | None = None,
+    avoid_failures: float | None = 0.5,
 ) -> list[DoERound]:
     """Run the full sequential MBDoE loop.
 
@@ -180,7 +190,9 @@ def sequential_doe(
     run_experiment : callable, optional
         Function ``f(design_dict) -> data_dict`` that runs an experiment
         at the given design conditions and returns observed data.
-        If None, the loop returns after the first recommendation.
+        If None, the loop returns after the first recommendation. A run that
+        gives no result may return None, an empty dict or only NaN: it counts
+        as failed (see ``avoid_failures``) and is left out of the data.
 
         .. important::
            The returned ``data_dict`` is merged into the cumulative data by
@@ -218,9 +230,21 @@ def sequential_doe(
         ``{"solver_options": {"pounce_options": {"hessian_approximation":
         "limited-memory"}}}``. ``initial_guess`` is set by the loop and may not
         appear.
-    constraints : sequence of Limit, ResponseLimit or NotTogether, optional
+    constraints : a constraint or a list of them, optional
         Every recommended run satisfies these; see :func:`optimal_experiment`.
-        The runs already made need not.
+        The runs already made need not. Rules on a batch (:class:`HardToChange`,
+        :class:`MaxChange`, ...) apply to each round's runs, which are then in the
+        order to do them. With a hard-to-change factor, ``initial_runs`` may name
+        their setup in a ``"setup"`` entry (else each counts as its own), every
+        round starts new setups, and the refits let the runs of a setup share an
+        error.
+    failed_runs : sequence of dict, optional
+        The conditions of runs made before the loop that gave no result.
+    avoid_failures : float or None, default 0.5
+        Once runs failed, the next ones need at least this estimated chance of
+        success: :class:`AvoidFailures`, refitted each round to all runs so far. If
+        no allowed run reaches it, only the settings next to the failed runs are
+        left out, with a warning. None: failed runs do not change the designs.
 
     Returns
     -------
@@ -235,6 +259,11 @@ def sequential_doe(
         raise ValueError(f"experiments_per_round must be >= 1, got {experiments_per_round}")
     if stop_at_tolerance and target is None:
         raise ValueError("stop_at_tolerance needs a target with tolerances")
+    if avoid_failures is not None and not 0 < avoid_failures < 1:
+        raise ValueError(f"avoid_failures must be between 0 and 1 or None, got {avoid_failures}")
+    failed = [dict(r) for r in failed_runs or ()]
+    if any(not set(design_bounds) <= set(r) for r in failed):
+        raise ValueError(f"every row of failed_runs needs a value for {list(design_bounds)}")
     opts = _validate_estimator_kwargs(estimator_kwargs, reserved=("initial_guess",))
     # Now, so that constraints no run can satisfy fail before the first fit. The
     # response limits wait for it: each round predicts at its own estimates.
@@ -243,7 +272,13 @@ def sequential_doe(
         [c for c in constraints if not isinstance(c, ResponseLimit)],
         design_bounds,
         n_runs=experiments_per_round,
+        batch_rules=True,
     )
+    if initial_runs is None and hard_to_change(constraints) is not None:
+        raise ValueError(
+            "a hard-to-change factor needs initial_runs: with initial_data the refits "
+            "cannot tell which runs share a setup"
+        )
     if initial_runs is not None:
         if initial_data:
             raise ValueError("pass either initial_data or initial_runs, not both")
@@ -262,6 +297,8 @@ def sequential_doe(
             stop_at_tolerance=stop_at_tolerance,
             estimator_kwargs=opts,
             constraints=constraints,
+            failed=failed,
+            avoid_failures=avoid_failures,
         )
     if initial_data is None:
         raise ValueError("initial_data is required unless initial_runs is given")
@@ -269,6 +306,8 @@ def sequential_doe(
     history = []
     current_guess = dict(initial_guess)
     all_data = dict(initial_data)
+    # The conditions behind initial_data are not known here, only those of the rounds.
+    succeeded: list[dict[str, float]] = []
 
     for round_idx in range(n_rounds):
         # Step 1: Estimate parameters from all data
@@ -291,7 +330,14 @@ def sequential_doe(
             experiments_per_round=experiments_per_round,
             batch_strategy=batch_strategy,
             target=target,
-            constraints=constraints,
+            constraints=constraints_after_failures(
+                constraints,
+                succeeded,
+                failed,
+                design_bounds,
+                avoid_failures,
+                experiments_per_round,
+            ),
         )
         stop = _should_stop(precision, stop_at_tolerance)
 
@@ -308,8 +354,13 @@ def sequential_doe(
         # Step 4: Run experiment(s) if callback provided
         if run_experiment is not None and not stop:
             collected: dict[str, np.ndarray] = {}
+            round_result.failed = []
             for d in round_designs:
                 new_data = run_experiment(d)
+                if not gave_result(new_data):
+                    round_result.failed.append(dict(d))
+                    continue
+                succeeded.append(dict(d))
                 for key, val in new_data.items():
                     arr = np.atleast_1d(val)
                     existing = collected.get(key)
@@ -318,6 +369,7 @@ def sequential_doe(
                     else:
                         collected[key] = np.concatenate([existing, arr])
 
+            failed += round_result.failed
             round_result.data_collected = dict(collected)
 
             # Merge round data into cumulative data
@@ -368,6 +420,8 @@ def _sequential_runs(
     stop_at_tolerance: bool = False,
     estimator_kwargs: Mapping[str, Any] | None = None,
     constraints: Any = None,
+    failed: list[dict[str, Any]],
+    avoid_failures: float | None,
 ) -> list[DoERound]:
     """The loop on runs-with-conditions: refit the campaign, design, run, repeat."""
     from discopt.doe.runs import campaign_experiment, symbolic_experiment
@@ -383,9 +437,25 @@ def _sequential_runs(
     all_runs = [dict(r) for r in runs]
     if not all_runs:
         raise ValueError("initial_runs is empty")
+    responses = list(design_model.create_model(**initial_guess).response_names)
+    # Runs of one setup share an error. Initial runs name theirs in "setup"; each
+    # round then starts new setups.
+    rule = hard_to_change(constraints)
+    setups: list[Any] | None = None
+    if rule is not None:
+        named = "setup" not in design_bounds
+        setups = [
+            ("initial", r["setup"]) if named and r.get("setup") is not None else ("run", i)
+            for i, r in enumerate(all_runs)
+        ]
 
     for round_idx in range(n_rounds):
-        campaign = campaign_experiment(model, all_runs)
+        campaign = campaign_experiment(
+            model,
+            all_runs,
+            setups=setups,
+            assumed_setup_ratio=1.0 if rule is None else rule.variance_ratio,
+        )
         data = campaign.data_from_runs(all_runs)
         # Through the wrapper, so its options (n_starts, ...) work here as with initial_data.
         est = estimate_parameters(
@@ -399,7 +469,14 @@ def _sequential_runs(
             experiments_per_round=experiments_per_round,
             batch_strategy=batch_strategy,
             target=target,
-            constraints=constraints,
+            constraints=constraints_after_failures(
+                constraints,
+                all_runs,
+                failed,
+                design_bounds,
+                avoid_failures,
+                experiments_per_round,
+            ),
         )
         stop = _should_stop(precision, stop_at_tolerance)
 
@@ -414,14 +491,23 @@ def _sequential_runs(
         )
         if run_experiment is not None and not stop:
             collected: dict[str, np.ndarray] = {}
-            for d in round_designs:
-                measured = dict(run_experiment(dict(d)))
+            planned = getattr(design, "setups", None) or range(len(round_designs))
+            round_result.failed = []
+            for d, s in zip(round_designs, planned):
+                given = run_experiment(dict(d))
+                if not gave_result(given, responses):
+                    round_result.failed.append(dict(d))
+                    continue
+                measured = dict(given)
+                if setups is not None:
+                    setups.append((round_idx, s))
                 all_runs.append({**d, **measured})
                 for key, val in measured.items():
                     arr = np.atleast_1d(val)
                     collected[key] = (
                         arr if key not in collected else np.concatenate([collected[key], arr])
                     )
+            failed += round_result.failed
             round_result.data_collected = collected
             current_guess = dict(est.parameters)
         history.append(round_result)

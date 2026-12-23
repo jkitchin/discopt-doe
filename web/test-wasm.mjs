@@ -324,6 +324,28 @@ check("a design keeps to its constraints, and the form gets them back", () => {
   if (back.options.constraints !== constraints) throw new Error(back.options.constraints);
 });
 
+check("steps and a hard-to-change factor work here too", () => {
+  const spec = {
+    template: "linear",
+    factors: bounds(["A", 0, 10], ["B", 0, 10]),
+    n: 6,
+    criterion: "determinant",
+    constraints: "A in steps of 3; A hard to change: 3 setups",
+  };
+  const settings = (out) => {
+    for (const d of out.designs) {
+      if (Math.abs(d.A / 3 - Math.round(d.A / 3)) > 1e-9) throw new Error(`A = ${d.A}`);
+    }
+    return out.designs.filter((d, i) => i > 0 && d.A !== out.designs[i - 1].A).length + 1;
+  };
+  const out = call("create_design", JSON.stringify(spec));
+  if (settings(out) > 3) throw new Error(`too many setups: ${JSON.stringify(out.designs)}`);
+  // The text the form gets back states the same rules.
+  const { constraints } = call("design_spec_from_workbook", out.file_path).options;
+  const again = call("create_design", JSON.stringify({ ...spec, constraints }));
+  if (settings(again) > 3) throw new Error(`read back as ${constraints}`);
+});
+
 say("\n── design targets (no jax: the basis path) ──");
 
 check("a user-defined model designed for one parameter, fewer runs than parameters", () => {

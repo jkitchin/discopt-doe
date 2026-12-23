@@ -44,12 +44,15 @@ import numpy as np
 from scipy.optimize import minimize
 from discopt.doe._design_gradient import SOFT_MAX_POWER
 from discopt.doe._seed import IntSeedLike, normalize_seed
+from discopt.doe.batch_rules import BatchSearch, criterion_score, hard_to_change
 from discopt.doe.constraints import (
     CompiledConstraints,
     Constraint,
     compile_constraints,
     lost_parameters_message,
+    visit_branches,
 )
+from discopt.doe.setups import grouped_information
 
 # Criterion names. These are the same string values as
 # ``discopt.doe.design.DesignCriterion`` — deliberately duplicated rather than
@@ -127,6 +130,20 @@ _SINGULAR_SENTINEL = 1e12
 _LBFGSB_OPTIONS = {"ftol": 1e-13, "gtol": 1e-10, "maxiter": 2000}
 _SLSQP_OPTIONS = {"ftol": 1e-13, "maxiter": 500}
 
+# How far a returned run may violate a constraint, relative to the constraint's
+# scale (see _feasibility_checker). The same value as design._FEASIBILITY_TOL.
+_FEASIBILITY_TOL = 1e-6
+
+
+class InfeasibleDesignError(ValueError, RuntimeError):
+    """No design point satisfies the constraints within the design bounds.
+
+    A ``ValueError`` (the inputs describe an empty feasible set, or one the
+    search cannot find) that is also a ``RuntimeError``, which is what these
+    searches raised for every failure before the feasibility check existed.
+    """
+
+
 # Relative size of the ridge used while the accumulated FIM is rank-deficient:
 # small enough never to outvote real information, large enough to make the
 # criterion non-degenerate.
@@ -188,7 +205,15 @@ def basis_parameter_names(basis: str, n_inputs: int) -> list[str]:
         main = [f"b{i + 1}" for i in range(n_inputs)]
         squares = [f"b{i + 1}{i + 1}" for i in range(n_inputs)]
         cross = [f"b{i + 1}{j + 1}" for i in range(n_inputs) for j in range(i + 1, n_inputs)]
-        return ["b0", *main, *squares, *cross]
+        names = ["b0", *main, *squares, *cross]
+        if len(set(names)) != len(names):
+            dup = sorted({n for n in names if names.count(n) > 1})
+            raise ValueError(
+                f"the quadratic basis in {n_inputs} factors would give duplicate coefficient "
+                f"names {dup[:5]} (e.g. the main effect of factor 11 and the square of factor "
+                "1 are both 'b11'); the bNN naming supports at most 10 factors"
+            )
+        return names
     raise ValueError(f"unknown basis {basis!r}; expected one of {list(BASES)}")
 
 
@@ -415,6 +440,35 @@ def normalize_criterion(criterion: str) -> str:
     return name
 
 
+def numerically_singular(fim: np.ndarray) -> bool:
+    """Rank-deficient up to round-off, judged on the correlation-scaled matrix.
+
+    The scaling makes the answer independent of the parameters' units.
+    """
+    fim = np.asarray(fim, dtype=float)
+    d = np.sqrt(np.clip(np.diag(fim), 0.0, None))
+    if not np.all(np.isfinite(fim)) or np.any(d == 0):
+        return True
+    return int(np.linalg.matrix_rank(fim / d[:, None] / d)) < fim.shape[0]
+
+
+def log_det(fim: np.ndarray) -> float:
+    """``log det(FIM)``, or ``-inf`` unless the FIM is positive definite beyond round-off.
+
+    ``slogdet`` stays finite where ``det`` over- or underflows, but its sign is
+    no test of singularity: the determinant of a rank-deficient FIM is round-off
+    of either sign, so about half of such designs got a finite value (which
+    half depends on the platform's BLAS).
+    """
+    fim = np.asarray(fim, dtype=float)
+    if not np.all(np.isfinite(fim)):
+        return float("-inf")
+    sign, value = np.linalg.slogdet(fim)
+    if sign <= 0 or not np.isfinite(value) or numerically_singular(fim):
+        return float("-inf")
+    return float(value)
+
+
 def trace_inverse(fim: np.ndarray) -> float:
     """A-optimality ``trace(FIM^{-1})``, or ``inf`` unless the FIM is positive definite.
 
@@ -444,9 +498,8 @@ def evaluate_criterion(
     """Evaluate a design criterion on a FIM.
 
     Matches :func:`discopt.doe.design._evaluate_criterion` term for term:
-    D is ``log det`` (via ``slogdet``, which stays finite for badly scaled
-    FIMs where ``det`` would overflow), A is ``trace(FIM⁻¹)``, E is the
-    minimum eigenvalue, and ME is the condition number.
+    D is ``log det`` (:func:`log_det`, ``-inf`` for a singular FIM), A is
+    ``trace(FIM⁻¹)``, E is the minimum eigenvalue, and ME is the condition number.
 
     The prediction criteria need ``region``: I is the average of
     ``f(x)ᵀ FIM⁻¹ f(x)`` over the region, ``trace(FIM⁻¹ W)`` with ``W`` the
@@ -460,10 +513,7 @@ def evaluate_criterion(
         return region.criterion(fim, target_criterion_name(criterion))
     criterion = normalize_criterion(criterion)
     if criterion == D_OPTIMAL:
-        sign, logdet = np.linalg.slogdet(fim)
-        if sign <= 0 or not np.isfinite(logdet):
-            return -np.inf
-        return float(logdet)
+        return log_det(fim)
     if criterion == A_OPTIMAL:
         return trace_inverse(fim)
     if criterion == E_OPTIMAL:
@@ -595,8 +645,9 @@ def design_region(
       uses a tensor Gauss-Legendre rule, exact for polynomial models of degree
       up to 13 per factor or more; the maximum is taken on a uniform tensor grid
       that includes the faces and corners, where polynomial prediction variance
-      peaks. With 5 or more factors both use ``n_points`` scrambled Sobol points
-      plus the corners.
+      peaks. With 5 or more factors the average uses ``n_points`` scrambled
+      Sobol points, equally weighted, and the maximum those points plus the
+      corners.
     * **A constrained box** (``inequality_constraints`` or a
       ``feasible_projection``): ``n_points`` Sobol points in the box, kept if
       they satisfy every ``h(x) >= 0`` and mapped by the projection. A
@@ -682,7 +733,15 @@ def design_region(
     U = qmc.Sobol(d=k, scramble=True, seed=seed).random(m)
     X = lo + U * (hi - lo)
     if not constrained:
-        X = np.vstack([X, corners])
+        # The corners belong in the grid for the maximum (G), where polynomial
+        # prediction variance peaks, but not among the averaging points (I):
+        # given equal weight next to the Sobol points they over-weighted the
+        # corners, by 2^k / (2^k + n_points), biasing the moment matrix
+        # (W[1,1] = 0.47 instead of 1/3 for 10 factors, and I of a 2^10
+        # factorial 31 % high).
+        F = rows_of(X)
+        G = np.vstack([X, corners])
+        return DesignRegion(F, np.full(X.shape[0], 1.0 / X.shape[0]), rows_of(G), X, G, "sobol")
     else:
         keep = []
         for x in X:
@@ -700,6 +759,61 @@ def design_region(
     F = rows_of(X)
     w = np.full(X.shape[0], 1.0 / X.shape[0])
     return DesignRegion(F, w, F, X, X, "sobol")
+
+
+def _check_measurement_error(sigma: Any) -> float:
+    """σ as a positive finite float, or a ``ValueError`` (as :func:`linear_fim`)."""
+    try:
+        s = float(sigma)
+    except (TypeError, ValueError):
+        raise ValueError(f"measurement_error must be a positive number, got {sigma!r}") from None
+    if not np.isfinite(s) or s <= 0.0:
+        raise ValueError(
+            f"measurement_error must be positive and finite, got {sigma!r}: it is the "
+            "response standard deviation, and the information is 1/σ² per run"
+        )
+    return s
+
+
+def _check_n_experiments(n: Any) -> int:
+    """A run count as an int >= 1; a non-integer (``4.7``) is refused, not truncated."""
+    if isinstance(n, bool):
+        raise ValueError(f"n_experiments must be a positive integer, got {n!r}")
+    try:
+        as_int = int(n)
+        integral = float(n) == float(as_int)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"n_experiments must be a positive integer, got {n!r}") from None
+    if not integral:
+        raise ValueError(f"n_experiments must be a whole number of runs, got {n!r}")
+    if as_int < 1:
+        raise ValueError(f"n_experiments must be >= 1, got {n!r}")
+    return as_int
+
+
+def _check_basis_shape(
+    basis: Callable[[np.ndarray], np.ndarray],
+    lbs: np.ndarray,
+    ubs: np.ndarray,
+    parameter_names: Sequence[str],
+    described: str,
+) -> None:
+    """Evaluate the model row once, at the box centre, and check its length.
+
+    A mismatch (``parameter_names`` for a cubic on a quadratic template,
+    ``response-surface-2d`` with three inputs) otherwise surfaces deep in the
+    search as "failed to find a finite criterion value ... check the bounds".
+    """
+    try:
+        row = np.asarray(basis(0.5 * (lbs + ubs)), dtype=np.float64).ravel()
+    except Exception as exc:  # noqa: BLE001 - re-raised with context
+        raise ValueError(f"cannot evaluate the model row of {described}: {exc}") from exc
+    if row.shape[0] != len(parameter_names):
+        raise ValueError(
+            f"{described} gives {row.shape[0]} model terms per run, but "
+            f"{len(parameter_names)} parameter_names were given {list(parameter_names)}; "
+            "they must match one to one (see discopt.doe.templates.template_parameter_names)"
+        )
 
 
 def _metrics(fim: np.ndarray) -> dict[str, float]:
@@ -783,6 +897,8 @@ class LinearBatchDesignResult:
     active_constraints: list[list[str]] | None = None
     #: The limits on the batch as a whole, each with the total reached.
     batch_constraints: list[str] | None = None
+    #: The setup of each run, numbered from 1, under a ``HardToChange`` rule.
+    setups: list[int] | None = None
 
     @property
     def n_experiments(self) -> int:
@@ -821,6 +937,11 @@ def _basis_evaluator(
     return basis
 
 
+def _setup_ratio(compiled: CompiledConstraints | None) -> float:
+    rule = hard_to_change(compiled)
+    return 0.0 if rule is None else rule.variance_ratio
+
+
 def _uniform_draw(rng: np.random.Generator) -> Callable[[np.ndarray, int], np.ndarray]:
     return lambda box, k: rng.uniform(box[:, 0], box[:, 1], (k, len(box)))
 
@@ -831,19 +952,58 @@ def _on_vector(residual: Any) -> Callable[[np.ndarray], float]:
 
 
 def _search_branches(
-    *args: Any, compiled: CompiledConstraints | None, criterion: str, **kwargs: Any
+    basis: Callable[[np.ndarray], np.ndarray],
+    accumulated: np.ndarray,
+    sigma: float,
+    *args: Any,
+    compiled: CompiledConstraints | None,
+    criterion: str,
+    **kwargs: Any,
 ) -> tuple[np.ndarray, float] | None:
-    """:func:`_search_one_point`, on each branch of the constraints when there are any."""
+    """:func:`_search_one_point`, on the branches of the constraints when there are any."""
     if compiled is None:
-        return _search_one_point(*args, criterion=criterion, **kwargs)
-    found = [
-        _search_one_point(*args, criterion=criterion, compiled=compiled, branch=k, **kwargs)
-        for k in range(len(compiled.branches))
-    ]
-    values = [f for f in found if f is not None]
-    if not values:
-        return None
-    return (max if is_maximized(criterion) else min)(values, key=lambda f: f[1])
+        return _search_one_point(basis, accumulated, sigma, *args, criterion=criterion, **kwargs)
+    sign = -1.0 if is_maximized(criterion) else 1.0
+    best: tuple[np.ndarray, float] | None = None
+
+    def visit(k: int) -> float | None:
+        nonlocal best
+        found = _search_one_point(
+            basis,
+            accumulated,
+            sigma,
+            *args,
+            criterion=criterion,
+            compiled=compiled,
+            branch=k,
+            **kwargs,
+        )
+        if found is None:
+            return None
+        if best is None or sign * found[1] < sign * best[1]:
+            best = found
+        return sign * found[1]
+
+    rng = np.random.default_rng(0)
+    n_p = accumulated.shape[0]
+    ridge = np.asarray(kwargs.get("regularization", 0.0), dtype=np.float64)
+    start = accumulated + (ridge if ridge.ndim == 2 else ridge * np.eye(n_p))
+
+    def guess(k: int) -> float:
+        """The best of a few random runs."""
+        value = np.inf
+        for x in compiled.sample_branch(k, 16, _uniform_draw(rng)):
+            f = basis(x)
+            trial = start + np.outer(f, f) / sigma**2
+            try:
+                v = sign * evaluate_criterion(trial, criterion, region=kwargs.get("region"))
+            except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+                continue
+            value = min(value, v) if np.isfinite(v) else value
+        return value
+
+    visit_branches(compiled, visit, guess)
+    return best
 
 
 def _search_one_point(
@@ -880,6 +1040,11 @@ def _search_one_point(
     ``accumulated`` is rank-deficient, where the unregularized criterion is
     degenerate (the same ``-inf`` / ``inf`` for every candidate) and the choice
     of point would otherwise be arbitrary.
+
+    With constraints, only points that satisfy every constraint (within
+    :data:`_FEASIBILITY_TOL`, relative to the constraint's scale) are returned:
+    SLSQP does not guarantee a feasible result, and an infeasible one often
+    scores best. ``None`` means no finite, feasible point was found.
     """
     maximize = is_maximized(criterion)
     inv_var = 1.0 / (float(sigma) ** 2)
@@ -898,14 +1063,40 @@ def _search_one_point(
         projected = feasible_projection(to_design(x))
         return np.array([projected[n] for n in input_names], dtype=np.float64)
 
-    def objective(x: np.ndarray) -> float:
+    def trial_fim(x: np.ndarray) -> np.ndarray:
+        f = basis(x)
+        # Rank-1 update: one more run adds f fᵀ/σ² to the information.
+        return accumulated + np.outer(f, f) * inv_var + ridge
+
+    def exact(x: np.ndarray) -> float:
+        """The criterion itself, as a minimization objective."""
         try:
-            f = basis(x)
-            # Rank-1 update: one more run adds f fᵀ/σ² to the information.
-            trial = accumulated + np.outer(f, f) * inv_var + ridge
+            value = evaluate_criterion(trial_fim(x), criterion, region=region)
+        except Exception:
+            return _SINGULAR_SENTINEL
+        if not np.isfinite(value):
+            return _SINGULAR_SENTINEL
+        return -value if maximize else value
+
+    def objective(x: np.ndarray, tau: float | None = None) -> float:
+        """What the local search follows: a smooth, scale-free form of the criterion.
+
+        A, I and G are followed on a log scale so the optimizer's tolerances do
+        not depend on the measurement error or the units of the parameters
+        (they once did: an I-optimal design got 11 % worse at σ = 1e-4). E and
+        ME, which are not differentiable where eigenvalues meet, follow a
+        soft-min / soft-max of the log-eigenvalues at width ``tau``.
+        """
+        try:
+            trial = trial_fim(x)
             if _is_target(region):
                 value = region.criterion(trial, target_criterion_name(criterion), smooth=True)
-            elif criterion == G_OPTIMAL and region is not None:
+                if not np.isfinite(value):
+                    return _SINGULAR_SENTINEL
+                return -value if maximize else value
+            if criterion in (E_OPTIMAL, ME_OPTIMAL) and tau is not None:
+                return _smooth_eigen_objective(trial, criterion, tau)
+            if criterion == G_OPTIMAL and region is not None:
                 # Follow a smooth envelope of the maximum; callers re-score exactly.
                 value = region.soft_max_variance(trial)
             else:
@@ -914,7 +1105,11 @@ def _search_one_point(
             return _SINGULAR_SENTINEL
         if not np.isfinite(value):
             return _SINGULAR_SENTINEL
-        return -value if maximize else value
+        if criterion == D_OPTIMAL:
+            return -value
+        if not value > 0:
+            return _SINGULAR_SENTINEL
+        return -float(np.log(value)) if maximize else float(np.log(value))
 
     constraints = [
         {"type": "eq", "fun": (lambda x, g=g: float(g(to_design(x))))} for g in equality_constraints
@@ -925,12 +1120,13 @@ def _search_one_point(
     starts = max(1, int(n_starts))
     drawn: np.ndarray | None = None
     if compiled is not None:
-        box = np.array([compiled.branches[branch][n] for n in input_names], dtype=np.float64)
+        here = compiled.branches[branch]
+        box = np.array([here[n] for n in input_names], dtype=np.float64)
         if feasible_projection is not None and not np.array_equal(box, np.c_[lbs, ubs]):
             feasible_projection = None  # it knows nothing of the factors left out here
         lbs, ubs = box[:, 0], box[:, 1]
-        constraints += [{"type": "eq", "fun": _on_vector(r)} for r in compiled.equality]
-        constraints += [{"type": "ineq", "fun": _on_vector(r)} for r in compiled.inequality]
+        constraints += [{"type": "eq", "fun": _on_vector(r)} for r in here.equality]
+        constraints += [{"type": "ineq", "fun": _on_vector(r)} for r in here.inequality]
         drawn = compiled.sample_branch(branch, starts, _uniform_draw(rng))
         starts = len(drawn)
 
@@ -944,9 +1140,59 @@ def _search_one_point(
         )
 
     bounds = list(zip(lbs, ubs))
+    feasible = _feasibility_checker(
+        lbs, ubs, input_names, equality_constraints, inequality_constraints
+    )
+    # E and ME are refined on a soft-min of the log-eigenvalues, tightened in
+    # stages; the other criteria are smooth enough as they are.
+    taus: tuple[float | None, ...] = (
+        (0.05, 0.005)
+        if criterion in (E_OPTIMAL, ME_OPTIMAL) and not _is_target(region)
+        else (None,)
+    )
+
+    def refine(x0: np.ndarray) -> np.ndarray | None:
+        x = x0
+        for tau in taus:
+            try:
+                if constraints:
+                    res = minimize(
+                        objective,
+                        x,
+                        args=(tau,),
+                        method="SLSQP",
+                        bounds=bounds,
+                        constraints=constraints,
+                        options=_SLSQP_OPTIONS,
+                    )
+                else:
+                    res = minimize(
+                        objective,
+                        x,
+                        args=(tau,),
+                        method="L-BFGS-B",
+                        bounds=bounds,
+                        options=_LBFGSB_OPTIONS,
+                    )
+            except Exception:
+                return None
+            x = project(np.clip(np.asarray(res.x, dtype=np.float64), lbs, ubs))
+        return x
 
     best_x: np.ndarray | None = None
     best_obj = np.inf
+
+    def ok(x: np.ndarray) -> bool:
+        return feasible(x) and (compiled is None or allowed(x))
+
+    def consider(x: np.ndarray | None) -> None:
+        nonlocal best_x, best_obj
+        if x is None or not ok(x):
+            return
+        value = exact(x)
+        if value < _SINGULAR_SENTINEL and value < best_obj:
+            best_obj = value
+            best_x = x
 
     for i_start in range(starts + (start is not None)):
         if start is not None and i_start == 0:
@@ -955,40 +1201,142 @@ def _search_one_point(
             x0 = project(
                 rng.uniform(lbs, ubs) if drawn is None else drawn[i_start - (start is not None)]
             )
-        try:
-            if constraints:
-                res = minimize(
-                    objective,
-                    x0,
-                    method="SLSQP",
-                    bounds=bounds,
-                    constraints=constraints,
-                    options=_SLSQP_OPTIONS,
-                )
-            else:
-                res = minimize(
-                    objective, x0, method="L-BFGS-B", bounds=bounds, options=_LBFGSB_OPTIONS
-                )
-        except Exception:
-            continue
-        x = project(np.clip(np.asarray(res.x, dtype=np.float64), lbs, ubs))
-        if compiled is not None and not allowed(x):
+        x = refine(x0)
+        if constraints and x is not None and not ok(x):
+            # SLSQP often ends just outside a curved or narrow feasible set (or
+            # inside an infeasible corner it was clipped to); restarting from
+            # where it stopped usually lands on the boundary.
+            for _ in range(2):
+                x = refine(x)
+                if x is None or ok(x):
+                    break
+        if compiled is not None and x is not None and not ok(x):
             # SLSQP may stop just outside a limit, or far outside when it fails.
             moved = compiled.nearest(branch, x)
-            if moved is not None and allowed(moved):
+            if moved is not None and ok(moved):
                 x = moved
-            elif allowed(x0):
-                x = x0
-            else:
-                continue
-        value = objective(x)
-        if np.isfinite(value) and value < best_obj:
-            best_obj = value
-            best_x = x
+        consider(x)
+        # A feasible start is itself a candidate: an exchange keeps the run it
+        # was asked to replace when no feasible improvement is found.
+        consider(x0)
 
     if best_x is None or best_obj >= _SINGULAR_SENTINEL:
         return None
     return best_x, (-best_obj if maximize else best_obj)
+
+
+def _settle(
+    compiled: CompiledConstraints,
+    points: Sequence[np.ndarray],
+    basis: Callable[[np.ndarray], np.ndarray],
+    before: np.ndarray,
+    sigma: float,
+    criterion: str,
+    region: Any,
+    equality: Sequence[Callable[[dict[str, float]], float]],
+    inequality: Sequence[Callable[[dict[str, float]], float]],
+    ridge: Any = 0.0,
+) -> tuple[list[np.ndarray], float]:
+    """``points`` moved to the allowed values, and the criterion there."""
+    names = compiled.names
+    sign = -1.0 if is_maximized(criterion) else 1.0
+
+    def value(designs: Sequence[Mapping[str, float]]) -> float:
+        F = np.array([basis(np.array([d[n] for n in names])) for d in designs])
+        fim = before + F.T @ F / float(sigma) ** 2 + ridge
+        return float(evaluate_criterion(fim, criterion, region=region))
+
+    settled = compiled.settle(
+        [dict(zip(names, map(float, x))) for x in points],
+        lambda designs: sign * value(designs),
+        equality=equality,
+        inequality=inequality,
+    )
+    return [np.array([d[n] for n in names]) for d in settled], value(settled)
+
+
+def _feasibility_checker(
+    lbs: np.ndarray,
+    ubs: np.ndarray,
+    input_names: Sequence[str],
+    equality_constraints: Sequence[Callable[[dict[str, float]], float]],
+    inequality_constraints: Sequence[Callable[[dict[str, float]], float]],
+) -> Callable[[np.ndarray], bool]:
+    """``feasible(x)``: True if ``x`` lies in the box and satisfies every constraint.
+
+    The tolerance is :data:`_FEASIBILITY_TOL` times each constraint's own scale
+    (its magnitude at the box centre and the two extreme corners, at least 1),
+    so a constraint written in natural units (``T + 10*P <= 500``) is held to
+    the same relative accuracy as one in coded units.
+    """
+    names = list(input_names)
+    eq, ineq = tuple(equality_constraints), tuple(inequality_constraints)
+    if not eq and not ineq:
+        return lambda x: True
+
+    def to_design(x: np.ndarray) -> dict[str, float]:
+        return {n: float(v) for n, v in zip(names, x)}
+
+    probes = [0.5 * (lbs + ubs), lbs, ubs]
+
+    def scale(c: Callable[[dict[str, float]], float]) -> float:
+        vals = []
+        for z in probes:
+            try:
+                v = abs(float(c(to_design(z))))
+            except Exception:  # noqa: BLE001 - a constraint undefined there gives no scale
+                continue
+            if np.isfinite(v):
+                vals.append(v)
+        return max([1.0, *vals])
+
+    eq_tol = [_FEASIBILITY_TOL * scale(g) for g in eq]
+    ineq_tol = [_FEASIBILITY_TOL * scale(h) for h in ineq]
+    width = ubs - lbs
+
+    def feasible(x: np.ndarray) -> bool:
+        x = np.asarray(x, dtype=np.float64)
+        if np.any(x < lbs - 1e-9 * width) or np.any(x > ubs + 1e-9 * width):
+            return False
+        d = to_design(x)
+        try:
+            for g, tol in zip(eq, eq_tol):
+                v = float(g(d))
+                if not np.isfinite(v) or abs(v) > tol:
+                    return False
+            for h, tol in zip(ineq, ineq_tol):
+                v = float(h(d))
+                if not np.isfinite(v) or v < -tol:
+                    return False
+        except Exception:  # noqa: BLE001 - a constraint that cannot be evaluated is not met
+            return False
+        return True
+
+    return feasible
+
+
+def _smooth_eigen_objective(fim: np.ndarray, criterion: str, tau: float) -> float:
+    """Smooth minimization objective for E (-soft-min log λ) or ME (log-cond).
+
+    Eigenvalues are compared on a log scale, so ``tau`` is a relative width
+    (at 0.01, eigenvalues within ~1 % of each other are blended) and the
+    objective does not depend on the scale of the FIM. The same surrogate as
+    :func:`discopt.doe.design._smooth_eigen_objective`.
+    """
+    fim = np.asarray(fim, dtype=np.float64)
+    ev = np.linalg.eigvalsh(0.5 * (fim + fim.T))
+    if not np.all(np.isfinite(ev)) or ev[0] <= 0:
+        return _SINGULAR_SENTINEL
+    logs = np.log(ev)
+
+    def soft_max(v: np.ndarray) -> float:
+        m = float(np.max(v))
+        return m + tau * float(np.log(np.sum(np.exp((v - m) / tau))))
+
+    soft_min = -soft_max(-logs)
+    if criterion == E_OPTIMAL:
+        return -soft_min
+    return soft_max(logs) - soft_min
 
 
 def _resolve_region(
@@ -1013,7 +1361,7 @@ def _resolve_region(
     if compiled is not None:
         # Predictions matter where runs are allowed, whatever a batch may total.
         box = design_bounds if region_bounds is None else region_bounds
-        here = compile_constraints(compiled.per_run(), {n: box[n] for n in names})
+        here = compile_constraints(compiled.per_run().relaxed(), {n: box[n] for n in names})
         assert here is not None
         X = here.sample(4096, _uniform_draw(np.random.default_rng(seed)))
         rows = [dict(zip(names, map(float, x))) for x in X]
@@ -1033,6 +1381,20 @@ def _resolve_region(
         feasible_projection=feasible_projection,
         seed=seed,
     )
+
+
+def _gain_tolerance(criterion: str, current: float, region: Any = None) -> float:
+    """Smallest improvement an exchange accepts, relative to the criterion's scale.
+
+    D is a log-determinant, already scale-free, so its tolerance is absolute.
+    The others scale with σ² and the parameters' units (A, I and G are
+    variances), so an absolute threshold made the result depend on σ: with
+    σ = 1e-6 every candidate exchange gain was below it and nothing moved.
+    """
+    if criterion == D_OPTIMAL and not _is_target(region):
+        return 1e-10
+    mag = abs(float(current))
+    return 1e-10 * mag if np.isfinite(mag) and mag > 0 else 0.0
 
 
 def _joint_polish(
@@ -1071,6 +1433,14 @@ def _joint_polish(
     def exact(z: np.ndarray) -> float:
         return sign * evaluate_criterion(fim_of(z), criterion, region=region)
 
+    def scale_free(v: float) -> float:
+        # A, I, G, E and ME are followed on a log scale, so the optimizer's
+        # tolerances do not depend on σ or the parameters' units.
+        if _is_target(region) or criterion == D_OPTIMAL:
+            return v
+        mag = sign * v
+        return sign * float(np.log(mag)) if mag > 0 else _SINGULAR_SENTINEL
+
     z = np.concatenate(points)
     best_val = exact(z)
     lo_all, hi_all = np.tile(lbs, n), np.tile(ubs, n)
@@ -1090,6 +1460,14 @@ def _joint_polish(
                 constraints.append(
                     {"type": kind, "fun": lambda zz, r=r: r.values(zz.reshape(n, k))}
                 )
+        for i, b in enumerate(boxes):
+            for is_eq, r in b.own:  # what a rule asks of a run in this branch
+                constraints.append(
+                    {
+                        "type": "eq" if is_eq else "ineq",
+                        "fun": lambda zz, r=r, i=i: r.values(zz.reshape(n, k)[i : i + 1]),
+                    }
+                )
         for kind, g in compiled.batch_residuals():
             constraints.append({"type": kind, "fun": lambda zz, g=g: g(rows_of(zz))})
 
@@ -1099,7 +1477,12 @@ def _joint_polish(
         return bool(per_run.mask(zz.reshape(n, k)).all()) and compiled.batch_ok(rows_of(zz))
 
     bounds = list(zip(lo_all, hi_all))
-    qs = (64.0, 512.0) if criterion == G_OPTIMAL and not _is_target(region) else (None,)
+    if criterion == G_OPTIMAL and not _is_target(region):
+        qs: tuple[float | None, ...] = (64.0, 512.0)
+    elif criterion in (E_OPTIMAL, ME_OPTIMAL) and not _is_target(region):
+        qs = (0.05, 0.005)  # soft-min widths, as in _search_one_point
+    else:
+        qs = (None,)
     # Symmetric designs are often saddle points of I and G (the gradient
     # vanishes by symmetry), so also start from a few small random jitters.
     jitter_rng = np.random.default_rng(12345)
@@ -1112,10 +1495,12 @@ def _joint_polish(
         def smooth(zz: np.ndarray, q=q) -> float:
             M = fim_of(zz)
             if q is None:
-                v = sign * evaluate_criterion(M, criterion, region=region)
+                v = scale_free(sign * evaluate_criterion(M, criterion, region=region))
+            elif criterion in (E_OPTIMAL, ME_OPTIMAL):
+                v = _smooth_eigen_objective(M, criterion, q)
             else:
                 assert region is not None
-                v = region.soft_max_variance(M, q=q)
+                v = scale_free(region.soft_max_variance(M, q=q))
             return v if np.isfinite(v) else _SINGULAR_SENTINEL
 
         try:
@@ -1139,7 +1524,8 @@ def _joint_polish(
             continue
         val = exact(z_new)
         if np.isfinite(val) and (
-            not np.isfinite(best_val) or val < best_val - 1e-12 * max(1.0, abs(best_val))
+            not np.isfinite(best_val)
+            or best_val - val > 0.01 * _gain_tolerance(criterion, sign * best_val, region)
         ):
             z, best_val = z_new, val
     new_points = [z[i * k : (i + 1) * k].copy() for i in range(n)]
@@ -1230,6 +1616,7 @@ def linear_optimal_design(
             f"Linear templates: {sorted(LINEAR_TEMPLATES)}"
         )
     criterion = normalize_criterion(criterion)
+    measurement_error = _check_measurement_error(measurement_error)
 
     names = list(input_names)
     missing = [n for n in names if n not in design_bounds]
@@ -1252,6 +1639,13 @@ def linear_optimal_design(
             f"prior_fim shape {accumulated.shape} does not match "
             f"{n_p} parameters {list(parameter_names)}"
         )
+    _check_basis_shape(
+        _basis_evaluator(template, template_args or {}, parameter_names, names),
+        lbs,
+        ubs,
+        parameter_names,
+        f"template {template!r} with inputs {names}",
+    )
 
     # A rank-deficient result must be rejected up front rather than at the end:
     # one run adds a rank-1 matrix, so with p parameters and no prior the total
@@ -1289,7 +1683,7 @@ def linear_optimal_design(
         measurement_error,
         lbs,
         ubs,
-        compiled=compiled,
+        compiled=None if compiled is None else compiled.relaxed(),
         criterion=criterion,
         n_starts=n_starts,
         rng=np.random.default_rng(seed),
@@ -1300,12 +1694,31 @@ def linear_optimal_design(
         region=region_obj,
     )
     if found is None:
+        if equality_constraints or inequality_constraints:
+            raise InfeasibleDesignError(
+                "no design point satisfying every constraint was found within the design "
+                "bounds; the constraints may be infeasible in this box (check their signs: "
+                "g(d) == 0 and h(d) >= 0), or the feasible set too small for random starts "
+                "(pass a feasible_projection)."
+            )
         raise RuntimeError(
             "optimal design search failed to find a finite criterion value within "
             "the design bounds; check the bounds and any constraints."
         )
 
     x, value = found
+    if compiled is not None and compiled.stepped:
+        [x], value = _settle(
+            compiled,
+            [x],
+            basis,
+            accumulated,
+            measurement_error,
+            criterion,
+            region_obj,
+            tuple(equality_constraints or ()),
+            tuple(inequality_constraints or ()),
+        )
     f = basis(x)
     total = accumulated + np.outer(f, f) / (float(measurement_error) ** 2)
     design = {n: float(v) for n, v in zip(names, x)}
@@ -1379,14 +1792,20 @@ def linear_batch_design(
     Greedy selection never revisits an early pick, so the batch is then
     polished by up to ``exchange_passes`` exchange sweeps: each run in turn is
     removed and replaced by the best point given all the others, if that
-    improves the criterion. Set ``exchange_passes=0`` for pure greedy.
+    improves the criterion. Set ``exchange_passes=0`` for pure greedy. E-, ME-
+    and G-optimal batches start from the D-optimal batch, which their exchange
+    then improves on the exact criterion.
+
+    With constraints every returned run satisfies them (to a relative 1e-6);
+    :class:`InfeasibleDesignError` (a ``ValueError``) is raised when no feasible
+    point can be found. Fewer runs than parameters give a singular design and a
+    ``UserWarning``.
 
     ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
     drawn (so two calls with one generator give two different results).
     """
     seed = normalize_seed(seed)
-    if n_experiments < 1:
-        raise ValueError(f"n_experiments must be >= 1, got {n_experiments}")
+    n_experiments = _check_n_experiments(n_experiments)
     if template not in LINEAR_TEMPLATES:
         raise ValueError(
             f"{template!r} is not linear in its parameters; use "
@@ -1418,6 +1837,9 @@ def linear_batch_design(
         )
 
     basis = _basis_evaluator(template, template_args or {}, parameter_names, names)
+    _check_basis_shape(
+        basis, lbs, ubs, parameter_names, f"template {template!r} with inputs {names}"
+    )
     return batch_design_from_basis(
         basis,
         n_experiments,
@@ -1491,8 +1913,8 @@ def batch_design_from_basis(
     drawn (so two calls with one generator give two different results).
     """
     seed = normalize_seed(seed)
-    if n_experiments < 1:
-        raise ValueError(f"n_experiments must be >= 1, got {n_experiments}")
+    n_experiments = _check_n_experiments(n_experiments)
+    measurement_error = _check_measurement_error(measurement_error)
     if target is not None:
         from discopt.doe.targets import _check_target_criterion
 
@@ -1529,10 +1951,17 @@ def batch_design_from_basis(
             f"prior_fim shape {accumulated.shape} does not match "
             f"{n_p} parameters {list(parameter_names)}"
         )
+    _check_basis_shape(basis, lbs, ubs, parameter_names, "the model row (basis)")
 
     compiled = compile_constraints(
-        constraints, {n: design_bounds[n] for n in names}, n_runs=int(n_experiments)
+        constraints,
+        {n: design_bounds[n] for n in names},
+        n_runs=int(n_experiments),
+        batch_rules=True,
     )
+    ruled = compiled is not None and bool(compiled.batch_rules)
+    if ruled and feasible_projection is not None:
+        raise ValueError("rules about the runs together cannot be combined with a projection")
     region_obj = (
         target
         if target is not None
@@ -1553,6 +1982,9 @@ def batch_design_from_basis(
     inv_var = 1.0 / (float(measurement_error) ** 2)
     eq_cons = tuple(equality_constraints or ())
     ineq_cons = tuple(inequality_constraints or ())
+
+    # Gradients cannot follow allowed values: search between them, then settle on them.
+    search = None if compiled is None else compiled.relaxed()
 
     # Scale for the rank-deficiency ridge: the typical information in one run.
     if compiled is None:
@@ -1599,7 +2031,17 @@ def batch_design_from_basis(
     # (large-N) limit the two coincide (the Kiefer-Wolfowitz equivalence
     # theorem), and the maximum-variance surface is too kinked for a greedy build
     # from scratch. The G exchange passes that follow can then only improve on it.
-    stages = [D_OPTIMAL, G_OPTIMAL] if criterion == G_OPTIMAL and target is None else [criterion]
+    #
+    # E and ME are seeded the same way. Both are nonsmooth (λ_min is a kink
+    # wherever eigenvalues meet, which is where E-optimal designs sit), so a
+    # greedy build lands far from the optimum (first-order, 4 factors, 8 runs:
+    # λ_min 5.2 where the 2^(4-1) fraction gives 8). The D-optimal design is
+    # usually optimal or close for them too, and the E/ME exchange that follows
+    # only accepts moves that improve the exact criterion.
+    seeded_from_d = (G_OPTIMAL, E_OPTIMAL, ME_OPTIMAL)
+    stages = (
+        [D_OPTIMAL, criterion] if criterion in seeded_from_d and target is None else [criterion]
+    )
     build = stages[0]
 
     def pick(
@@ -1628,9 +2070,9 @@ def batch_design_from_basis(
             active, reg = build, eps
         else:
             active, reg = D_OPTIMAL, eps
-        here = compiled
-        if compiled is not None and compiled.batch_limits:
-            here = compiled.next_run([dict(zip(names, x)) for x in previous], n_left)
+        here = search
+        if search is not None and search.batch_limits:
+            here = search.next_run([dict(zip(names, x)) for x in previous], n_left)
         return _search_branches(
             basis,
             base,
@@ -1651,9 +2093,56 @@ def batch_design_from_basis(
         )
 
     points: list[np.ndarray] = []
-    for _ in range(int(n_experiments)):
+    plan = None
+    if ruled:
+
+        def without_rules(m: int, known: np.ndarray) -> np.ndarray:
+            free = batch_design_from_basis(
+                basis,
+                m,
+                parameter_names=parameter_names,
+                input_names=names,
+                design_bounds=design_bounds,
+                measurement_error=measurement_error,
+                criterion=criterion,
+                prior_fim=known,
+                equality_constraints=eq_cons,
+                inequality_constraints=ineq_cons,
+                n_starts=n_starts,
+                seed=seed,
+                exchange_passes=exchange_passes,
+                region=None if target is not None else region_obj,
+                target=target,
+                constraints=compiled.without_rules(),
+            )
+            return np.array([[d[n] for n in names] for d in free.designs])
+
+        plan = BatchSearch(
+            compiled,
+            int(n_experiments),
+            lambda x: np.asarray(basis(x), dtype=float)[None, :] / float(measurement_error),
+            accumulated,
+            criterion_score(
+                lambda m: evaluate_criterion(m, criterion, region=region_obj),
+                criterion,
+                n_p if target is None else len(target.names),
+            ),
+            eps,
+            equality=eq_cons,
+            inequality=ineq_cons,
+            seed=seed,
+        ).run(without_rules)
+        points, accumulated = list(plan.X), plan.fim
+    for _ in range(int(n_experiments) - len(points)):
         found = pick(accumulated, rng, previous=points, n_left=int(n_experiments) - len(points))
         if found is None:
+            if eq_cons or ineq_cons:
+                raise InfeasibleDesignError(
+                    f"no design point satisfying every constraint was found on round "
+                    f"{len(points) + 1}; the constraints may be infeasible within the design "
+                    "bounds (check their signs: g(d) == 0 and h(d) >= 0), or the feasible "
+                    "set too small for random starts (pass a feasible_projection)."
+                )
             raise RuntimeError(
                 "batch design search failed to find a finite criterion value "
                 f"on round {len(points) + 1}; check the design bounds and constraints."
@@ -1663,9 +2152,19 @@ def batch_design_from_basis(
         accumulated = accumulated + np.outer(f, f) * inv_var
         points.append(x)
 
+    if not full_rank(accumulated):
+        warnings.warn(
+            f"{n_experiments} run(s) cannot estimate the {n_p} parameters "
+            f"{list(parameter_names)}: the joint information is singular, so the "
+            "criterion is degenerate and the runs are not optimized for it. Design at "
+            f"least {n_p} runs (fewer with a prior_fim of completed runs).",
+            UserWarning,
+            stacklevel=2,
+        )
+
     # Exchange refinement: greedy never revisits an early pick, which leaves
     # runs stranded where they were only useful before the FIM was full rank.
-    if full_rank(accumulated):
+    if plan is None and full_rank(accumulated):
         for stage in stages:
             maximize = is_maximized(stage)
             current = evaluate_criterion(accumulated, stage, region=region_obj)
@@ -1693,7 +2192,7 @@ def batch_design_from_basis(
                         continue
                     value = evaluate_criterion(trial, stage, region=region_obj)
                     gain = (value - current) if maximize else (current - value)
-                    if np.isfinite(value) and gain > 1e-10 * max(1.0, abs(current)):
+                    if np.isfinite(value) and gain > _gain_tolerance(stage, current, region_obj):
                         points[i] = x_new
                         accumulated = trial
                         current = value
@@ -1710,9 +2209,11 @@ def batch_design_from_basis(
     if (
         (
             criterion in REGION_CRITERIA
+            or criterion in (E_OPTIMAL, ME_OPTIMAL)
             or target is not None
             or (compiled is not None and compiled.batch_limits)
         )
+        and plan is None
         and full_rank(accumulated)
         and not eq_cons
         and not ineq_cons
@@ -1729,8 +2230,32 @@ def batch_design_from_basis(
             region_obj,
             lbs,
             ubs,
-            compiled,
+            search,
         )
+
+    if compiled is not None and compiled.stepped and plan is None:
+        before = np.zeros((n_p, n_p)) if prior_fim is None else np.asarray(prior_fim, dtype=float)
+        points, _ = _settle(
+            compiled,
+            points,
+            basis,
+            before,
+            measurement_error,
+            criterion if full_rank(accumulated) else build if target is not None else D_OPTIMAL,
+            region_obj,
+            eq_cons,
+            ineq_cons,
+            ridge=0.0 if full_rank(accumulated) else np.diag(eps),
+        )
+        accumulated = before + sum(np.outer(f, f) for f in map(basis, points)) * inv_var
+
+    if eq_cons or ineq_cons:
+        # Every accepted run passed the feasibility check; this guards the
+        # invariant, since an infeasible design must never be reported.
+        feasible = _feasibility_checker(lbs, ubs, names, eq_cons, ineq_cons)
+        bad = [i + 1 for i, x in enumerate(points) if not feasible(x)]
+        if bad:
+            raise InfeasibleDesignError(f"runs {bad} of the design violate the constraints")
 
     designs: list[dict[str, float]] = [{n: float(v) for n, v in zip(names, x)} for x in points]
     if compiled is not None and target is None and not full_rank(accumulated):
@@ -1751,9 +2276,14 @@ def batch_design_from_basis(
         if prior_fim is None
         else np.asarray(prior_fim, dtype=np.float64).copy()
     )
-    for x in points:
-        f = basis(x)
-        running = running + np.outer(f, f) * inv_var
+    known = running
+    for k, x in enumerate(points, start=1):
+        if plan is not None and plan.setups is not None:
+            J = np.array([basis(u) for u in points[:k]]) / float(measurement_error)
+            running = known + grouped_information(J, plan.setups[:k], _setup_ratio(compiled))
+        else:
+            f = basis(x)
+            running = running + np.outer(f, f) * inv_var
         if full_rank(running):
             per_round.append(evaluate_criterion(running, criterion, region=region_obj))
         else:
@@ -1766,7 +2296,12 @@ def batch_design_from_basis(
         per_round_criterion=per_round,
         parameter_names=list(parameter_names),
         active_constraints=None if compiled is None else [compiled.active(d) for d in designs],
-        batch_constraints=(compiled and compiled.batch_report(designs)) or None,
+        batch_constraints=(
+            None
+            if compiled is None
+            else [*compiled.batch_report(designs), *(plan.notes if plan else [])] or None
+        ),
+        setups=None if plan is None else plan.setups,
     )
 
 
@@ -1780,6 +2315,7 @@ __all__ = [
     "E_OPTIMAL",
     "G_OPTIMAL",
     "I_OPTIMAL",
+    "InfeasibleDesignError",
     "REGION_CRITERIA",
     "LINEAR_TEMPLATES",
     "LinearBatchDesignResult",

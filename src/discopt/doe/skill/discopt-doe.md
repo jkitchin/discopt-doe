@@ -261,13 +261,16 @@ When the user says a run may cost at most so much, or two things must never be
 mixed, pass `constraints=` (data, not functions):
 
 ```python
-from discopt.doe import Limit, NotTogether, ResponseLimit
+from discopt.doe import AbsentOr, IfThen, Limit, NotTogether, PresentCount, ResponseLimit
 
 constraints = [
     Limit("3*A + 12*B", upper=50, name="cost"),  # also lower=; equal values = equality
     Limit("B", upper=6, over="batch"),           # total over the runs designed together
     ResponseLimit("viscosity", lower=200),       # a predicted (or measured) response
     NotTogether("A", "B"),                       # at most one of them per run
+    AbsentOr("C", 5, 20),                        # no C, or 5 to 20 of it
+    PresentCount("A", "B", "C", "D", at_most=2), # also at_least=, exactly=
+    IfThen("T > 80", "p >= 2"),                  # or IfThen("A present", "D present")
 ]
 design = optimal_experiment(experiment, params, bounds, constraints=constraints)
 design.active_constraints                        # the ones that restrict this run
@@ -287,8 +290,14 @@ design.active_constraints                        # the ones that restrict this r
   some pairs, give one `NotTogether` per pair.
 - Constraints no run can satisfy raise `ValueError` naming those that conflict.
 - `ResponseLimit(..., confidence=0.95)` adds a margin for *parameter* uncertainty
-  (per run, per side, first order; not measurement noise). It needs data
-  (`prior_fim`), so use it from the second batch on.
+  (per run, per side, first order). It needs data (`prior_fim`), so use it from the second
+  batch on. Tell the user which confidence was used: `whole_batch=True` covers all runs of
+  the batch together, `measured=True` the measured value with its noise,
+  `throughout=True` a whole `ODEExperiment` run up to its last sample (a state may be
+  named; checked at 101 times). As text: `(confidence 0.95 for the batch, measured)`,
+  `(confidence 0.95, throughout)`.
+- None of this protects against a wrong model. For a safety limit say so, and advise a
+  margin from elsewhere and an interlock.
 - The plate verbs are file-driven: `layout` writes `<workbook>.plate.json` (or `-o`),
   and `worklist` and `analyze` read it back, so the readings can arrive days later. See
   `references/workbook-cli.md`.
@@ -300,8 +309,49 @@ design.active_constraints                        # the ones that restrict this r
   the best one that *met* the limits, or none.
 - Factors that are never together have no estimable interaction: use a model
   without the `A*B` term (a warning names the lost parameters).
-- "Absent, or between 5 and 20" is not supported; each factor of a
-  `NotTogether` ranges from zero to its upper bound.
+- A rule that can *ask* for a factor (`at_least`, `exactly`, "B present") needs to know
+  what counts as present: the factor's `AbsentOr` range, a lower bound above zero, or
+  `present_from=`. Without one it raises.
+- As text: `"C absent or 5 <= C <= 20"`, `"at most 2 of: A, B, C, D"`,
+  `"if T > 80 then p >= 2"`, `"if A present then D present"`.
+- A budget for the whole campaign: `Limit("A", upper=100, over="campaign")` or
+  `"A <= 100 (campaign)"`. `extend` and `optimize` take off every run in the workbook,
+  pending ones too. In Python, pass `after_runs(constraints, earlier_runs)`; without
+  that, a campaign limit covers only the runs being designed.
+- Above 24 allowed combinations of factors the search starts from the most promising
+  and swaps: a good design, not certainly the best.
+- Values that can be set: `Steps("T", 5)` (also `start=22`), `Steps("vial", values=[2, 5,
+  20])`, or `"T in steps of 5"`, `"vial in {2, 5, 20}"`. Do not round a design afterwards.
+
+Rules on the runs of a batch together go in the same list (batch, linear and sequential
+designs; `new` and `extend`; not `optimize`, which picks runs one at a time):
+
+```python
+from discopt.doe import (
+    CleanAfter, DistinctRecipes, HardToChange, MaxChange, MinDistance, Required)
+
+HardToChange("T", setups=4, variance_ratio=1)  # "T hard to change: 4 setups, variance ratio 1"
+DistinctRecipes(at_most=4)                     # "at most 4 distinct recipes"
+DistinctRecipes(replicates=2)                  # "at least 2 replicates"
+MaxChange("T", 20)                             # "T changes by at most 20"
+CleanAfter("dye", at_most=1)                   # "clean after dye at most 1 times"
+MinDistance(0.2)                               # "runs at least 0.2 apart" (factors scaled 0-1)
+Required({"T": 300, "P": 1}, times=2)          # "include 2 runs at T = 300, P = 1"
+```
+
+- Ask whether any factor is slow or costly to change (furnace, bath, reactor load). If so,
+  use `HardToChange`; ignoring it makes the standard errors too small. `variance_ratio` is
+  the variance between setups over that between runs of one setup.
+- The runs come in the order to make them; result `.setups` numbers the setups. The
+  workbook has a `setup` column: same entry = same setup, blank = its own. Have the user
+  correct it if the experiment went differently. `fit` estimates the ratio when there
+  are 3 or more degrees of freedom between setups; `--setup-ratio` overrides it.
+- `MaxChange` and `CleanAfter` fix the run order: tell the user not to randomize, and
+  pass on what the report says about a drift over the batch.
+- Failed runs (no result): `discopt doe extend runs.xlsx --failed 7 9` (also `optimize`;
+  `--not-failed` undoes it). New runs keep away from such settings. In Python,
+  `AvoidFailures(completed, failed, at_least=0.5)` is a constraint, and `sequential_doe` and
+  `sequential_discrimination` do it themselves (`avoid_failures=0.5`). Not for safety.
 
 ### 5. Present results
 

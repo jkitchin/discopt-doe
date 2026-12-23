@@ -79,7 +79,8 @@ After filling in the response column, run::
 
 which reports Type-I sums of squares + F + p-value for each factor and
 each requested interaction. The signed **effect estimate** for a
-factor is ``mean(y | factor=HIGH) - mean(y | factor=LOW)``; that and
+factor is ``mean(y | factor=HIGH) - mean(y | factor=LOW)`` in a balanced
+design (twice the least-squares coefficient in general); that and
 its standard error are returned by :func:`effects_estimates`. A Pareto
 chart of ``|effect|`` is the standard visualization.
 """
@@ -94,6 +95,7 @@ from typing import Any, Mapping, NamedTuple, Sequence, cast
 
 import numpy as np
 
+from discopt.doe._columns import is_bookkeeping_column, parse_flag
 from discopt.doe._seed import SeedLike, normalize_seed
 
 
@@ -288,7 +290,7 @@ def _center_indicator(
         return None
     if len(np.unique(zeros[at_center], axis=0)) != 1:
         return None
-    flagged = np.array([bool(r.get("is_center")) for r in rows])
+    flagged = np.array([parse_flag(r.get("is_center")) for r in rows], dtype=bool)
     if np.any(flagged & ~at_center):
         return None
     return at_center.astype(float)
@@ -305,28 +307,42 @@ def effects_estimates(
 ) -> list[dict[str, object]]:
     """Signed effect estimates for a 2-level design.
 
-    For each factor, returns ``mean(y | factor=HIGH) - mean(y | factor=LOW)``
-    together with a standard error, t-statistic and two-sided p-value. With
-    ``interactions`` (e.g. ``[("A", "B"), ("A", "B", "C")]``) the same contrast
-    is computed for each product column: ``mean(y | +1) - mean(y | -1)``.
+    For each factor, returns the effect of moving it from LOW to HIGH, together
+    with a standard error, t-statistic and two-sided p-value. With
+    ``interactions`` (e.g. ``[("A", "B"), ("A", "B", "C")]``) the same is done
+    for each product column.
 
-    The standard error is derived from the residual of the *joint* model (all
-    requested effects fitted simultaneously by least squares; the columns of a
-    2-level design are orthogonal), so one effect's real size does not inflate
-    another's standard error. In a 2-level design with center points the model
-    also carries a one-df curvature term (center vs. corners), as
-    :func:`discopt.doe.anova_report` does, so the center runs contribute pure
-    error and a curved response does not inflate the standard errors.
-    Effects left out of the model end up in the residual: if a real
-    interaction is omitted, every standard error is inflated.
+    All requested effects are fitted simultaneously by least squares on the
+    -1/+1 coded columns (the *joint* model), and each effect is twice its
+    coefficient, with the standard error from the same fit. For an orthogonal,
+    balanced design this is exactly ``mean(y | HIGH) - mean(y | LOW)``; when
+    runs are missing or replication is unequal the plain difference of means
+    would pick up the other factors' effects, which the joint fit removes. One
+    effect's real size does not inflate another's standard error. In a 2-level
+    design with center points the model also carries a one-df curvature term
+    (center vs. corners), as :func:`discopt.doe.anova_report` does, so the
+    center runs contribute pure error and a curved response does not inflate
+    the standard errors. Effects left out of the model end up in the residual:
+    if a real interaction is omitted, every standard error is inflated.
+
+    If two requested effects are completely aliased (``C`` and ``A:B`` in a
+    ``C = AB`` half fraction) the runs cannot separate them and a
+    ``ValueError`` names the aliased pair. Runs at a level that is neither the
+    factor's low, high nor their midpoint (the axial points of a central
+    composite design) are coded 0 and contribute nothing to its effect; a
+    ``UserWarning`` says so. With ``factors=None`` every column but the
+    response and the bookkeeping columns is taken as a factor, so such a
+    column (most often a second measured response) raises ``ValueError``
+    asking for ``factors=`` instead.
 
     ``blocks`` names nuisance columns (e.g. ``["block"]`` of a blocked
-    factorial, or ``["replicate"]`` run on different days) to remove from the
-    residual, one df per extra level, as :func:`discopt.doe.anova_report` does
+    factorial, or ``["replicate"]`` run on different days) to fit alongside the
+    effects, one df per extra level, as :func:`discopt.doe.anova_report` does
     when they are among its factors. Without it a real block-to-block shift
-    lands in the residual and inflates every standard error. The contrasts are
-    unchanged, which is exact when the blocks are orthogonal to the effects --
-    as they are in a replicated or blocked 2-level design.
+    lands in the residual and inflates every standard error. The ``block``
+    column is bookkeeping and is never inferred as a factor; when it varies
+    (and is not the point-type label of a central composite design) a warning
+    suggests ``blocks=["block"]``.
 
     When the model leaves **no residual degrees of freedom** (an unreplicated
     design with every effect estimated) there is nothing to estimate sigma
@@ -338,16 +354,24 @@ def effects_estimates(
     a ``UserWarning`` says the p-values are unreliable. Analyse a supersaturated
     design with :func:`discopt.doe.lasso_screening`.
 
-    The estimates are contrasts, exact for orthogonal designs. In a design with
-    partial aliasing (Plackett-Burman, definitive screening) a contrast also
-    picks up a fraction of the effects correlated with it; see
-    :func:`discopt.doe.aliasing.alias_structure`.
+    Effects left *out* of the model are another matter: in a design with
+    partial aliasing (Plackett-Burman, definitive screening) an estimate also
+    picks up a fraction of the omitted effects correlated with it; see
+    :func:`discopt.doe.aliasing.alias_structure`. A supersaturated design has
+    more effects than runs, so the joint fit is not identifiable and the plain
+    contrasts are reported instead (with Lenth's method and a warning).
 
     ``levels`` fixes each factor's ``(low, high)`` orientation (e.g. from a
     :class:`FactorialDesign`'s ``low``/``high``). Without it the low/high are
-    taken as the sorted min/max of the observed values, which can flip an
-    effect's sign for categorical (``("B", "A")``) or reversed-numeric
-    (``(120, 80)``) levels -- pass ``levels`` to be safe.
+    taken as the sorted min/max of the observed values (numerically when every
+    value reads as a number, so the text ``"80"``/``"120"`` of a CSV file sorts
+    as 80 < 120), which can flip an effect's sign for categorical
+    (``("B", "A")``) or reversed-numeric (``(120, 80)``) levels -- pass
+    ``levels`` to be safe. A declared level that never occurs in the data (a
+    coded ``(-1, 1)`` given for natural-unit data) raises ``ValueError``.
+    Levels match across types: ``80``, ``80.0`` and ``"80"`` are one level.
+    With ``interactions`` a factor name may not contain ``:``, which labels
+    interactions.
 
     Returns
     -------
@@ -368,15 +392,24 @@ def effects_estimates(
     if response not in rows[0]:
         raise ValueError(f"response column {response!r} missing from rows")
 
+    inferred = factors is None
     if factors is None:
         factors = [
             k
             for k in rows[0].keys()
-            if k != response
-            and k not in {"replicate", "run_order", "is_center", *(blocks or ())}
-            and not k.startswith("_")
+            if k != response and not is_bookkeeping_column(k) and k not in set(blocks or ())
         ]
+        if "block" not in (blocks or ()):
+            from discopt.doe.anova import _warn_ignored_block
+
+            _warn_ignored_block(rows, "effects_estimates", "pass blocks=['block']")
     factors = list(factors)
+    for f in factors:
+        if interactions and ":" in str(f):
+            raise ValueError(
+                f"factor name {f!r} contains ':', which labels interactions (A:B), so its "
+                "effect could not be told from an interaction's; rename it"
+            )
     blocks = list(blocks or ())
     for b in blocks:
         if b in factors:
@@ -404,31 +437,42 @@ def effects_estimates(
 
     # Determine each factor's (low, high). Prefer the caller-supplied
     # orientation; otherwise fall back to the sorted min/max of observed
-    # values (which can flip the sign for categorical / reversed levels).
+    # values (numerically when every value reads as a number, so the text
+    # "80"/"120" of a CSV file is not sorted as "120" < "80").
     levels_per_factor: dict[str, tuple[object, object]] = {}
     for f in factors:
         vals: list[Any] = []
         for r in rows:
-            if r[f] not in vals:
+            if not any(_same_level(r[f], v) for v in vals):
                 vals.append(r[f])
         if len(vals) < 2:
             continue
         if levels and f in levels:
             lo, hi = levels[f]
+            absent = [lv for lv in (lo, hi) if not any(_same_level(v, lv) for v in vals)]
+            if absent:
+                raise ValueError(
+                    f"factor {f!r}: declared level(s) {absent} of levels={(lo, hi)!r} "
+                    f"never occur in the data, whose values are {_preview(vals)}; "
+                    "check the levels (natural units vs. coded -1/+1?)"
+                )
         else:
-            try:
-                sorted_vals = sorted(vals)
-            except TypeError:
-                sorted_vals = vals
+            sorted_vals = _sorted_levels(vals)
             lo, hi = sorted_vals[0], sorted_vals[-1]
         levels_per_factor[f] = (lo, hi)
 
     # Coded column per factor: +1 at HIGH, -1 at LOW, 0 anywhere else (centre
     # points, the middle level of a definitive screening design).
     coded: dict[str, np.ndarray] = {
-        f: np.array([1.0 if r[f] == hi else (-1.0 if r[f] == lo else 0.0) for r in rows])
+        f: np.array(
+            [
+                1.0 if _same_level(r[f], hi) else (-1.0 if _same_level(r[f], lo) else 0.0)
+                for r in rows
+            ]
+        )
         for f, (lo, hi) in levels_per_factor.items()
     }
+    _warn_off_level_runs(rows, levels_per_factor, inferred=inferred)
 
     # (label, column, low, high) for every effect to estimate.
     terms: list[tuple[str, np.ndarray, object, object]] = []
@@ -447,22 +491,17 @@ def effects_estimates(
         if np.any(col > 0) and np.any(col < 0):
             terms.append((":".join(inter), col, -1, 1))
 
-    # Signed contrast for each effect.
-    contrasts: list[tuple[str, float, int, int, object, object]] = []
-    for label, col, lo, hi in terms:
-        y_hi = y_arr[col > 0]
-        y_lo = y_arr[col < 0]
-        contrasts.append((label, float(y_hi.mean() - y_lo.mean()), y_lo.size, y_hi.size, lo, hi))
-
-    # Residual of the joint least-squares model on the same columns. Centre
-    # points of a 2-level design sit at 0 on every column, so without a term of
-    # their own any curvature lands in the residual and inflates every standard
-    # error -- the more centre runs, the worse. Give them a one-df curvature
-    # indicator, as anova_report does, so they contribute pure error only.
+    # Joint least-squares model on the effect columns. Centre points of a
+    # 2-level design sit at 0 on every column, so without a term of their own
+    # any curvature lands in the residual and inflates every standard error --
+    # the more centre runs, the worse. Give them a one-df curvature indicator,
+    # as anova_report does, so they contribute pure error only.
     columns = [np.ones(n)] + [col for _, col, _, _ in terms]
+    names = ["intercept"] + [label for label, _, _, _ in terms]
     center = _center_indicator(rows, coded)
     if center is not None:
         columns.append(center)
+        names.append("curvature (centre points)")
     for b in blocks:
         block_levels: list[object] = []
         for r in rows:
@@ -470,16 +509,46 @@ def effects_estimates(
                 block_levels.append(r[b])
         for lvl in block_levels[1:]:
             columns.append(np.array([1.0 if r[b] == lvl else 0.0 for r in rows]))
+            names.append(f"{b}={lvl!r}")
     X = np.column_stack(columns)
-    coef, *_ = np.linalg.lstsq(X, y_arr, rcond=None)
-    resid_ss = float(np.sum((y_arr - X @ coef) ** 2))
-    df_resid = n - int(np.linalg.matrix_rank(X))
+    rank = int(np.linalg.matrix_rank(X))
+    df_resid = n - rank
+    n_terms = len(terms)
+    full_rank = rank == X.shape[1]
+    if not full_rank:
+        aliased = _aliased_term_pairs(terms)
+        if aliased or X.shape[1] <= n:
+            raise ValueError(_aliasing_message(X, names, aliased))
+
+    if full_rank:
+        # Each effect is twice its least-squares coefficient in the joint model
+        # (one unit of the -1/+1 coding is half the low-to-high change), with
+        # its standard error from (X'X)^-1. For an orthogonal, balanced design
+        # this is exactly mean(y | +1) - mean(y | -1); with runs missing or
+        # unequal replication the plain contrast would pick up the other
+        # effects, which the joint fit adjusts for.
+        coef, *_ = np.linalg.lstsq(X, y_arr, rcond=None)
+        resid_ss = float(np.sum((y_arr - X @ coef) ** 2))
+        xtx_inv_diag = np.diag(np.linalg.inv(X.T @ X))
+        estimates = [2.0 * float(coef[1 + j]) for j in range(n_terms)]
+        unit_var = [4.0 * float(xtx_inv_diag[1 + j]) for j in range(n_terms)]
+    else:
+        # More effect columns than runs (a supersaturated design): the joint
+        # model is not identifiable, so fall back to plain contrasts.
+        estimates = [float(y_arr[col > 0].mean() - y_arr[col < 0].mean()) for _, col, _, _ in terms]
+        unit_var = [
+            1.0 / int(np.sum(col < 0)) + 1.0 / int(np.sum(col > 0)) for _, col, _, _ in terms
+        ]
+        resid_ss = float("nan")
+        if df_resid > 0:
+            coef, *_ = np.linalg.lstsq(X, y_arr, rcond=None)
+            resid_ss = float(np.sum((y_arr - X @ coef) ** 2))
 
     effects: list[dict[str, object]] = []
     if df_resid > 0:
         sigma2 = resid_ss / df_resid
-        for label, effect, n_lo, n_hi, lo, hi in contrasts:
-            se = math.sqrt(sigma2 * (1.0 / n_lo + 1.0 / n_hi))
+        for (label, _col, lo, hi), effect, v in zip(terms, estimates, unit_var):
+            se = math.sqrt(sigma2 * v)
             t = effect / se if se > 0 else float("nan")
             p = float(2.0 * stats.t.sf(abs(t), df_resid)) if math.isfinite(t) else float("nan")
             effects.append(
@@ -497,13 +566,12 @@ def effects_estimates(
             )
     else:
         _warn_lenth_nonorthogonal([col for _, col, _, _ in terms], n)
-        vals = [c[1] for c in contrasts]
-        if len(vals) >= 3:
-            pse = lenth_pse(vals).pse
-            d = len(vals) / 3.0
+        if len(estimates) >= 3:
+            pse = lenth_pse(estimates).pse
+            d = len(estimates) / 3.0
         else:
             pse, d = float("nan"), float("nan")
-        for label, effect, _n_lo, _n_hi, lo, hi in contrasts:
+        for (label, _col, lo, hi), effect in zip(terms, estimates):
             if math.isfinite(pse) and pse > 0:
                 t = effect / pse
                 p = float(2.0 * stats.t.sf(abs(t), d))
@@ -525,6 +593,128 @@ def effects_estimates(
 
     effects.sort(key=lambda d: abs(float(cast(float, d["effect"]))), reverse=True)
     return effects
+
+
+def _as_number(v: object) -> float | None:
+    """``v`` as a float when it is a number or numeric text, else ``None``."""
+    if isinstance(v, (bool, np.bool_)):
+        return None
+    if isinstance(v, (int, float, np.integer, np.floating)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except ValueError:
+            return None
+    return None
+
+
+def _same_level(a: object, b: object) -> bool:
+    """Level equality that treats ``80``, ``80.0`` and the text ``"80"`` alike."""
+    if a == b:
+        return True
+    fa, fb = _as_number(a), _as_number(b)
+    if fa is None or fb is None:
+        return False
+    return fa == fb or abs(fa - fb) <= 1e-12 * max(1.0, abs(fa), abs(fb))
+
+
+def _sorted_levels(vals: Sequence[object]) -> list[object]:
+    """Observed levels sorted numerically if all read as numbers, else as given."""
+    nums = [_as_number(v) for v in vals]
+    if all(x is not None for x in nums):
+        return [v for _, v in sorted(zip(cast(list[float], nums), vals), key=lambda p: p[0])]
+    try:
+        return sorted(vals)  # type: ignore[type-var]
+    except TypeError:
+        return list(vals)
+
+
+def _preview(vals: Sequence[object], limit: int = 6) -> str:
+    shown = ", ".join(repr(v) for v in vals[:limit])
+    return f"[{shown}{', ...' if len(vals) > limit else ''}]"
+
+
+def _warn_off_level_runs(
+    rows: Sequence[Mapping[str, object]],
+    levels_per_factor: Mapping[str, tuple[object, object]],
+    *,
+    inferred: bool = False,
+) -> None:
+    """Warn when runs sit at a level that is neither low, high nor their midpoint.
+
+    Such runs (the axial and +-1 factorial points of a central composite
+    design, a third level of a factor) are coded 0, so they add nothing to
+    that factor's effect. The midpoint itself is the expected centre point.
+    When the factors were inferred (``factors=None``) such a column is more
+    likely not a factor at all -- a second measured response, a comment --
+    so it raises instead, asking for ``factors=``.
+    """
+    import warnings
+
+    for f, (lo, hi) in levels_per_factor.items():
+        lo_f, hi_f = _as_number(lo), _as_number(hi)
+        mid = None if lo_f is None or hi_f is None else (lo_f + hi_f) / 2.0
+        off: list[object] = []
+        n_off = 0
+        for r in rows:
+            v = r[f]
+            if _same_level(v, lo) or _same_level(v, hi):
+                continue
+            if mid is not None and _same_level(v, mid):
+                continue
+            n_off += 1
+            if not any(_same_level(v, o) for o in off):
+                off.append(v)
+        if n_off and inferred:
+            raise ValueError(
+                f"effects_estimates: column {f!r} was taken as a factor (factors=None) but "
+                f"has {n_off} run(s) at level(s) {_preview(off)} besides its low/high "
+                f"{(lo, hi)!r} and their midpoint; a 2-level factor cannot have them. If it "
+                "is another response or a note, pass factors= naming the real factors; for "
+                "a response-surface design fit a quadratic model (discopt.doe.rsm)"
+            )
+        if n_off:
+            warnings.warn(
+                f"effects_estimates: factor {f!r} has {n_off} run(s) at level(s) "
+                f"{_preview(off)}, which are neither its low/high {(lo, hi)!r} nor their "
+                "midpoint; they are coded 0 and contribute nothing to its effect. For a "
+                "response-surface design (axial points) fit a quadratic model instead "
+                "(discopt.doe.rsm), or pass levels= naming the two factorial levels",
+                UserWarning,
+                stacklevel=3,
+            )
+
+
+def _aliased_term_pairs(terms: Sequence[tuple[str, np.ndarray, object, object]]) -> list[str]:
+    """Pairs of effect columns that are identical up to sign (complete aliasing)."""
+    out = []
+    for i in range(len(terms)):
+        for j in range(i + 1, len(terms)):
+            a, b = terms[i][1], terms[j][1]
+            if np.array_equal(a, b):
+                out.append(f"{terms[i][0]} = {terms[j][0]}")
+            elif np.array_equal(a, -b):
+                out.append(f"{terms[i][0]} = -{terms[j][0]}")
+    return out
+
+
+def _aliasing_message(X: np.ndarray, names: Sequence[str], aliased: Sequence[str]) -> str:
+    if aliased:
+        what = "these effects are completely aliased (their columns are identical): " + "; ".join(
+            aliased
+        )
+    else:
+        _u, sv, vt = np.linalg.svd(X)
+        tol = sv.max() * max(X.shape) * np.finfo(float).eps
+        null = vt[int(np.sum(sv > tol)) :]
+        involved = [nm for j, nm in enumerate(names) if np.any(np.abs(null[:, j]) > 1e-8)]
+        what = "these model columns are linearly dependent: " + ", ".join(involved)
+    return (
+        f"effects_estimates: the runs cannot separate every requested effect -- {what}. "
+        "Drop one of each aliased set (see discopt.doe.alias_structure), or add the "
+        "runs that de-alias them"
+    )
 
 
 def _warn_lenth_nonorthogonal(columns: Sequence[np.ndarray], n_runs: int) -> None:
@@ -612,6 +802,21 @@ def lenth_pse(effects: Sequence[float], *, alpha: float = 0.05) -> LenthResult:
     s0 = 1.5 * float(np.median(c))
     trimmed = c[c < 2.5 * s0]
     pse = 1.5 * float(np.median(trimmed)) if trimmed.size else 0.0
+    if not pse > 0.0:
+        # More than half the effects are exactly zero (or all are): the median
+        # carries no noise information, and a PSE of 0 would declare every
+        # non-zero effect significant. Report "undefined" instead.
+        import warnings
+
+        warnings.warn(
+            "Lenth's PSE is undefined: more than half of the effects are exactly zero, "
+            "so their median says nothing about the noise. The PSE and margins are NaN; "
+            "replicate runs to get an error estimate.",
+            UserWarning,
+            stacklevel=2,
+        )
+        nan = float("nan")
+        return LenthResult(nan, nan, nan)
     d = m / 3.0
     me = float(stats.t.ppf(1.0 - alpha / 2.0, d)) * pse
     gamma = (1.0 + (1.0 - alpha) ** (1.0 / m)) / 2.0

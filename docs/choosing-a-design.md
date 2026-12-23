@@ -503,7 +503,24 @@ search keeps to them:
 - a limit on a response: `"viscosity >= 200"`, or, once there are data,
   `"viscosity >= 200 (confidence 0.95)"` to keep a margin for what the model does
   not know yet;
-- `"not together: A, B"`: at most one of them in a run, the other exactly zero.
+- `"not together: A, B"`: at most one of them in a run, the other exactly zero;
+- `"A absent or 5 <= A <= 20"`: none of it, or an amount that matters;
+- `"at most 2 of: A, B, C, D"`, and likewise `at least` and `exactly`;
+- `"if T > 80 then p >= 2"`, or `"if A present then B present"`;
+- `"A <= 100 (campaign)"`: the total over every run in the workbook, so that `extend`
+  and `optimize` spend only what earlier runs have left;
+- `"T in steps of 5"` or `"vial in {2, 5, 20}"`: only values you can set.
+
+Others are about the runs of a batch together, for the optimal-design templates and your
+own model:
+
+- `"T hard to change: 4 setups"`: the furnace is set four times, and each setting is
+  shared by several runs. See [below](#a-factor-that-is-hard-to-change);
+- `"at most 4 distinct recipes"`, or `"at least 2 replicates"`;
+- `"T changes by at most 20"` from one run to the next, or
+  `"clean after dye at most 1 times"`;
+- `"runs at least 0.2 apart"`, with every factor scaled to 0–1;
+- `"include 2 runs at T = 300, P = 1"`: controls that every batch contains.
 
 ```bash
 discopt doe new linear -o runs.xlsx --n 8 --response y \
@@ -519,6 +536,22 @@ that is *searched for*: the optimal-design templates, your own model, or `optimi
 Fixed designs (factorial, Latin square, central composite, space-filling) choose their
 runs in advance and refuse them. For proportions that sum to a total, use a mixture
 template instead. See {doc}`notebooks/designing-with-constraints`.
+
+(a-factor-that-is-hard-to-change)=
+**A factor that is hard to change.** If heating a furnace takes a day, you make several
+samples per temperature. Those samples share whatever went wrong with that heating, so
+six samples from two heatings say less about temperature than six separate ones.
+`"T hard to change: 4 setups"` plans for this and marks the runs of each setup in a
+`setup` column. How much less they say depends on the variance between setups relative to
+that between runs of one setup. It is taken as 1 until the data can tell; state a better
+guess with `"T hard to change: 4 setups, variance ratio 3"`. For a two-level factorial
+with whole plots, `discopt.doe.split_plot_design` in Python is the classical alternative.
+
+**Some runs fail.** A run that gives nothing (the gel never set, the crystal cracked) has
+no number to fit, but it does say where not to go. Name such runs with
+`--failed 7 9` on `extend` or `optimize`, and new runs keep away from settings like
+theirs. This is a guess from a few yes/no outcomes. Where a failure is *dangerous*, state
+a limit on the settings instead.
 
 **Two rival models.** When the question is *which* model rather than *what
 parameters*, design for the condition where the models disagree most relative

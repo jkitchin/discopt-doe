@@ -45,9 +45,14 @@ import numpy as np
 from discopt.doe.constraints import (
     Constraint,
     ResponsePredictor,
+    MAX_SEARCHED,
+    N_TIMES,
+    Prediction,
     compile_constraints,
     has_response_limit,
+    undefined,
 )
+from discopt.doe.linear_design import log_det
 from discopt.doe.simplex import DesignConstraint
 from discopt.estimate import Experiment
 from discopt.doe._seed import IntSeedLike, normalize_seed
@@ -172,8 +177,8 @@ def _fim_functions(
 
 
 def _logdet(m: np.ndarray) -> float:
-    sign, val = np.linalg.slogdet(m)
-    return float(val) if sign > 0 and np.isfinite(val) else _SINGULAR
+    value = log_det(m)
+    return value if np.isfinite(value) else _SINGULAR
 
 
 _CRITERION_ALIASES = {
@@ -421,7 +426,7 @@ def robust_optimal_experiment(
         parameters (see :class:`~discopt.doe.Target`): ``"D"`` is then ``D_s``
         on the targets, ``"A"`` the weighted sum of their variances, ``"E"``
         the worst weighted target direction. ``K`` is resolved at each sample.
-    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+    constraints : a constraint or a list of them, optional
         Constraints given as data; see :mod:`discopt.doe.constraints`. A
         :class:`~discopt.doe.ResponseLimit` applies to the mean of the
         predictions over ``param_samples``, and its ``confidence`` to their
@@ -483,6 +488,9 @@ def robust_optimal_experiment(
             _sample_predictor(experiment, samples) if has_response_limit(constraints) else None
         ),
     )
+    allowed_values = compiled if compiled is not None and compiled.stepped else None
+    if compiled is not None:  # gradients cannot follow allowed values; settled at the end
+        compiled = compiled.relaxed()
     alone = None if compiled is None else compiled.per_run()
     constrained = bool(equality_constraints or inequality_constraints or compiled is not None)
     fims = _fim_functions(experiment, samples)
@@ -567,6 +575,7 @@ def robust_optimal_experiment(
 
     def over_shares(
         solve: Callable[[Sequence[int] | None], tuple[np.ndarray, float] | None],
+        first: Sequence[int] | None = None,
     ) -> tuple[np.ndarray, float] | None:
         """The best ``(z, value)``, smaller better, over the branches the runs can take."""
         if compiled is None:
@@ -575,12 +584,31 @@ def robust_optimal_experiment(
 
         n_branches = len(compiled.branches)
         best: tuple[np.ndarray, float] | None = None
-        at = [i % n_branches for i in range(n_exp)]
+        many = n_branches > MAX_SEARCHED
+        at = [i % n_branches for i in range(n_exp)] if first is None else list(first)
+
+        def guess(share: Sequence[int]) -> float:
+            value = float(np.mean(log_dets(draw_start(share))))
+            return -value if np.isfinite(value) else np.inf
+
+        if many and first is None:
+            drawn = rng.integers(0, n_branches, (40, n_exp)).tolist()
+            at = min(drawn, key=guess)
         seen: set[tuple[int, ...]] = set()
         while True:
             improved = False
             # All ways to share the runs out, or, when they are many, those next to ``at``.
-            for share in _branch_shares(n_exp, n_branches, at):
+            shares = _branch_shares(n_exp, n_branches, at)
+            if many:
+                # Swap one factor in one run, and search the changes that look best.
+                near = [
+                    s
+                    for s in shares[1:]
+                    if tuple(sorted(s)) not in seen
+                    and all(compiled.swap_distance(a, b) <= 2 for a, b in zip(s, at) if a != b)
+                ]
+                shares = [shares[0], *sorted(near, key=guess)[:MAX_SEARCHED]]
+            for share in shares:
                 key = tuple(sorted(share))
                 if key in seen:
                     continue
@@ -591,11 +619,12 @@ def robust_optimal_experiment(
             if not improved:
                 return best
 
-    def scipy_constraints(offset: int = 0, n_extra: int = 0) -> list[dict]:
+    def scipy_constraints(share: Sequence[int] | None, n_extra: int = 0) -> list[dict]:
         """The per-run constraints, over the flat design vector.
 
-        ``offset``/``n_extra`` let the same constraints be reused when the
-        vector carries extra variables (the max-min epigraph variable).
+        ``share`` gives each run's branch. ``n_extra`` lets the same constraints
+        be reused when the vector carries extra variables (the max-min epigraph
+        variable).
         """
         cons: list[dict] = []
         for i in range(n_exp):
@@ -618,6 +647,14 @@ def robust_optimal_experiment(
                         {"type": kind, "fun": lambda z, r=r, row=row: float(r(row(z)))}
                         for r in residuals
                     ]
+            if compiled is not None and share is not None:
+                cons += [
+                    {
+                        "type": "eq" if is_eq else "ineq",
+                        "fun": lambda z, r=r, row=row: float(r(row(z))),
+                    }
+                    for is_eq, r in compiled.branches[share[i]].own
+                ]
         if compiled is not None:
             for kind, total in compiled.batch_residuals():
 
@@ -637,12 +674,12 @@ def robust_optimal_experiment(
         efficiency references need (see below).
         """
         apply_cons = constrained and use_constraints
-        cons = scipy_constraints() if apply_cons else []
         if apply_cons:
             method = "SLSQP"
 
         def solve(share: Sequence[int] | None) -> tuple[np.ndarray, float] | None:
             box = bounds_of(share)
+            cons = scipy_constraints(share) if apply_cons else []
             lo, hi = np.array(box, dtype=float).T
             best: tuple[np.ndarray, float] | None = None
             for _ in range(max(1, int(n_starts))):
@@ -728,7 +765,7 @@ def robust_optimal_experiment(
                     efficiencies=lambda sc: _efficiencies(sc, ref, crit, p_eff),
                     designs_of=designs_of,
                     bounds=bounds_of(share),
-                    constraints=scipy_constraints(n_extra=1),
+                    constraints=scipy_constraints(share, n_extra=1),
                     draw=lambda: draw_start(share),
                     n_samples=len(samples),
                     n_starts=int(n_starts),
@@ -740,11 +777,31 @@ def robust_optimal_experiment(
                 return None
             return z, -float(np.min(_efficiencies(scores(z), ref, crit, p_eff)))
 
-        found = over_shares(solve_maximin)
+        found = over_shares(solve_maximin, warm_share)
         if found is None:
             raise failure[0]
         z = found[0]
         value = float(np.min(_efficiencies(scores(z), ref, crit, p_eff)))
+
+    if allowed_values is not None:
+
+        def quality(z: np.ndarray) -> float:
+            if robust == "expected":
+                return float(np.mean(scores(z)))
+            return float(np.min(_efficiencies(scores(z), ref, crit, p_eff)))
+
+        def as_z(ds: Sequence[Mapping[str, float]]) -> np.ndarray:
+            return np.array([d[n] for d in ds for n in names])
+
+        z = as_z(
+            allowed_values.settle(
+                designs_of(z),
+                lambda ds: -quality(as_z(ds)),
+                equality=tuple(equality_constraints or ()),
+                inequality=tuple(inequality_constraints or ()),
+            )
+        )
+        value = quality(z)
 
     ld = log_dets(z)
     final_scores = ld if crit == "D" else scores(z)
@@ -787,23 +844,52 @@ def _sample_predictor(
 
     if isinstance(experiment, ParameterScaledExperiment):
         experiment = experiment.experiment
-    names = list(experiment.create_model(**samples[0]).response_names)
+    model = experiment.create_model(**samples[0])
+    names = list(model.response_names)
+    path_names = list(getattr(experiment, "path_names", []))
 
-    def evaluate(design: dict[str, float], need_std: bool) -> list[dict[str, tuple[float, float]]]:
+    def summary(each: list[np.ndarray], need_std: bool) -> Prediction:
+        values = np.array(each, dtype=float)
+        mean = np.mean(values, axis=0)
+        if not need_std:
+            return Prediction(mean, np.zeros_like(mean))
+        # One source of error per sample, which gives back their covariance.
+        loadings = ((values - mean) / np.sqrt(len(values) - 1)).T
+        return Prediction(mean, np.sqrt(np.sum(loadings**2, axis=-1)), loadings)
+
+    def check(need_std: bool) -> None:
         if need_std and len(samples) < 2:
             raise ValueError(
                 "a ResponseLimit with confidence needs at least two param_samples here: their "
                 "spread is the uncertainty"
             )
+
+    def evaluate(design: dict[str, float], need_std: bool) -> list[dict[str, Prediction]]:
+        check(need_std)
         try:
             rows = [predict_responses(experiment, dict(theta), design) for theta in samples]
         except (ArithmeticError, RuntimeError, np.linalg.LinAlgError):
-            return [{n: (np.nan, np.nan) for n in names}]  # undefined there: violated
-        values = {n: np.array([float(r[n]) for r in rows]) for n in names}
-        spread = {n: float(np.std(v, ddof=1)) if need_std else 0.0 for n, v in values.items()}
-        return [{n: (float(np.mean(v)), spread[n]) for n, v in values.items()}]
+            return [{n: undefined(len(samples)) for n in names}]  # violated there
+        return [{n: summary([np.asarray(r[n]) for r in rows], need_std) for n in names}]
 
-    return ResponsePredictor(names, evaluate)
+    def evaluate_path(design: dict[str, float], need_std: bool) -> list[dict[str, Prediction]]:
+        check(need_std)
+        try:
+            rows = [
+                experiment.path(dict(theta), design, N_TIMES)[1]  # type: ignore[attr-defined]
+                for theta in samples
+            ]
+        except (ArithmeticError, RuntimeError, np.linalg.LinAlgError):
+            return [{n: undefined(len(samples), N_TIMES) for n in path_names}]
+        return [{n: summary([r[n] for r in rows], need_std) for n in path_names}]
+
+    return ResponsePredictor(
+        names,
+        evaluate,
+        noise=[{n: float(model.measurement_error[n]) for n in names}],
+        path_names=path_names,
+        evaluate_path=evaluate_path,
+    )
 
 
 _TARGET_CRITERION = {"D": "determinant", "A": "trace", "E": "min_eigenvalue"}
@@ -856,6 +942,10 @@ def design_efficiencies(
     ``reference_designs`` (one design per sample, e.g. each sample's local
     optimum). Use it to check a robust design on fresh parameter draws that it
     was not built on.
+
+    A design whose information matrix is singular at a sample has efficiency
+    0 there. A singular (or non-finite) reference raises ``ValueError``:
+    efficiency relative to it is undefined.
     """
     samples = _as_samples(param_samples)
     fims = _fim_functions(experiment, samples)
@@ -869,12 +959,36 @@ def design_efficiencies(
         return _logdet(total)
 
     if reference_log_dets is not None:
-        ref = np.asarray(reference_log_dets, dtype=float)
+        ref = np.asarray(reference_log_dets, dtype=float).reshape(-1)
+        source = "reference_log_dets"
     elif reference_designs is not None:
+        if len(reference_designs) != len(samples):
+            raise ValueError(
+                f"reference_designs needs one design per parameter sample "
+                f"({len(samples)}), got {len(reference_designs)}"
+            )
         ref = np.array([ld(s, reference_designs[s]) for s in range(len(samples))])
+        source = "reference_designs"
     else:
         raise ValueError("pass reference_log_dets or reference_designs")
-    return np.exp((np.array([ld(s, designs) for s in range(len(samples))]) - ref) / p)
+    if ref.shape[0] != len(samples):
+        raise ValueError(
+            f"reference_log_dets needs one value per parameter sample ({len(samples)}), "
+            f"got {ref.shape[0]}"
+        )
+    bad = np.flatnonzero(~np.isfinite(ref) | (ref <= _SINGULAR / 2))
+    if bad.size:
+        raise ValueError(
+            f"the reference is singular (or not finite) at parameter sample(s) "
+            f"{bad.tolist()} of {source}: an efficiency relative to a design that cannot "
+            "estimate every parameter is undefined. Use a reference design with at least "
+            "as many informative runs as parameters (e.g. each sample's local optimum)."
+        )
+    scores = np.array([ld(s, designs) for s in range(len(samples))])
+    # A singular design (log det -> -inf) has efficiency 0 against a valid reference.
+    with np.errstate(over="ignore"):
+        eff = np.exp((scores - ref) / p)
+    return np.where(scores <= _SINGULAR / 2, 0.0, eff)
 
 
 __all__ = ["RobustDesignResult", "design_efficiencies", "robust_optimal_experiment"]

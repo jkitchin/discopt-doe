@@ -196,8 +196,11 @@ batch = batch_optimal_experiment(
 )
 ```
 
-On the command line the same is `--constraint "cost: 3*A + 12*B <= 50"`, and the
-workbook remembers it. See
+There are also rules for a factor that is absent or in a range (`AbsentOr`), for how many
+are present (`PresentCount`), for if-then (`IfThen`), for values in steps (`Steps`), for
+factors that are hard to change (`HardToChange`), and for the runs of a batch together
+(number of recipes, order, cleaning, spacing, controls). On the command line the first is
+`--constraint "cost: 3*A + 12*B <= 50"`, and the workbook remembers it. See
 [Designing with constraints](docs/notebooks/designing-with-constraints.ipynb).
 
 Identifiability diagnostics before you spend beam time:

@@ -546,10 +546,11 @@ def box_behnken_design(
 
     Notes
     -----
-    Total runs are ``4 * C(k, 2) + center_points``: 15 for k=3, 27 for k=4,
-    and 46 for k=5 at the default centre-point counts of 3, 3, and 6, matching
-    the standard published designs. Six or more factors are rejected: the
-    published designs there are built from a balanced incomplete block design
+    Total runs are ``4 * C(k, 2) + center_points``: 12, 24 and 40 edge-midpoint
+    runs for k=3, 4 and 5, plus the centre points. With the default
+    ``center_points=3`` that is 15, 27 and 43 runs; the published k=5 design
+    (46 runs) uses 6 centre points, so pass ``center_points=6`` to match it.
+    Six or more factors are rejected: the published designs there are built from a balanced incomplete block design
     rather than all pairs, so the all-pairs construction used here would
     silently produce a larger, non-standard design.
     """

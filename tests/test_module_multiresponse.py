@@ -248,8 +248,8 @@ def test_unfitted_prior_counts_only_measured_responses(tmp_path, partition_modul
     seen = {}
     real = cli._measured_fim
 
-    def spy(experiment, runs, theta):
-        seen["fim"] = real(experiment, runs, theta)
+    def spy(*args):
+        seen["fim"] = real(*args)
         return seen["fim"]
 
     monkeypatch.setattr(cli, "_measured_fim", spy)
@@ -269,7 +269,7 @@ def test_unfitted_prior_counts_only_measured_responses(tmp_path, partition_modul
             **{k: (1.0 if k in ("A_aq", "B_org") else None) for k in RESPONSES},
         }
     ]
-    missing = real(Partition(), blank_only, GUESS)
+    missing = real(Partition(), blank_only, GUESS, Workbook.open(path))
     np.testing.assert_allclose(seen["fim"] + missing, full, rtol=1e-8, atol=1e-10)
 
 
@@ -327,3 +327,21 @@ def test_old_single_response_workbook_still_reads(tmp_path):
     assert wb.metadata().get("responses") is None
     assert wb.response_names() == ["yield"]
     assert wb.response_sigmas() == {"yield": 0.3}
+
+
+def test_hard_to_change_setups_through_a_whole_campaign(tmp_path, partition_module):
+    """new -> fit -> extend -> status with runs that share a setup."""
+    path = tmp_path / "p.xlsx"
+    _new(path, partition_module, n=8, constraints=["pH hard to change: 4 setups"])
+    setups = [r["setup"] for r in Workbook.open(path).all_runs()]
+    assert len(set(setups)) <= 4
+    _measure(Workbook.open(path), range(1, 9), np.random.default_rng(0))
+    fitted = do_fit({"workbook": path})
+    out = do_extend(ExtendParams(workbook=path, n=4, n_starts=2))
+    assert len(out["new_run_ids"]) == 4
+    runs = Workbook.open(path).all_runs()
+    # A new batch sets the factor anew, so it shares no setup with the first.
+    assert not {r["setup"] for r in runs[8:]} & set(setups)
+    status = do_status({"workbook": path})
+    assert status["n_completed"] == 8
+    assert all(p["std_error"] > 0 for p in fitted["parameters"])

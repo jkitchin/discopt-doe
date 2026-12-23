@@ -190,14 +190,20 @@ import numpy as np
 
 from discopt.doe.acquisition import _mean_std, call_acquisition, resolve_acquisition
 from discopt.doe.constraints import (
+    PRESENCE_RULES,
+    after_runs,
     CompiledConstraints,
     Constraint,
-    NotTogether,
     ResponseLimit,
-    as_list,
     compile_constraints,
 )
-from discopt.doe.surrogate import Surrogate, coerce_surrogate, joint_latent_samples
+from discopt.doe.failures import _success_classifier
+from discopt.doe.surrogate import (
+    GPSurrogate,
+    Surrogate,
+    coerce_surrogate,
+    joint_latent_samples,
+)
 from discopt.doe.workbook import Workbook
 from discopt.doe._seed import SeedLike, normalize_seed
 
@@ -265,7 +271,7 @@ def _candidate_rows(
     conditions than another.
 
     With ``constraints`` every row satisfies them. A pool sampled here covers
-    each combination ``NotTogether`` allows, with the absent factors at zero; a
+    each combination of factors the rules allow, with the absent ones at zero; a
     pool the caller supplies is only filtered.
     """
     if candidates is not None:
@@ -366,10 +372,10 @@ def _satisfying(X: np.ndarray, constraints: "CompiledConstraints") -> np.ndarray
             f"none of the {len(X)} candidates satisfies the constraints; they break "
             f"[{'; '.join(constraints.violated(X))}]."
         )
-        if any(isinstance(c, NotTogether) for c in constraints.constraints):
+        if any(isinstance(c, PRESENCE_RULES) for c in constraints.constraints):
             message += (
-                " Supplied candidates are used as given, so NotTogether needs some with the "
-                "absent factor at zero (or within its tol)."
+                " Supplied candidates are used as given, so a rule on which factors are present "
+                "needs some with the absent factors at zero (or within its tol)."
             )
         raise ValueError(message)
     return keep
@@ -423,8 +429,17 @@ class _MeasuredLimits:
         encoder: "_InputEncoder",
         surrogate: object,
         seed: int | None,
+        batch_size: int = 1,
+        standardized: bool = True,
     ) -> None:
         self.limits = list(limits)
+        self.batch_size = int(batch_size)
+        for c in limits:
+            if c.throughout:
+                raise ValueError(
+                    f"constraint {str(c)!r}: a limit throughout the run needs a model of the run "
+                    "in time, an ODEExperiment, not a surrogate"
+                )
         self._surrogates: dict[str, Surrogate] = {}
         for column in dict.fromkeys(c.response for c in limits):
             if rows and column not in rows[0]:
@@ -438,7 +453,7 @@ class _MeasuredLimits:
             # A surrogate object belongs to the response (and may hold a model of
             # it), so the limited column gets a preset.
             preset = surrogate if isinstance(surrogate, str) else "gp"
-            model = coerce_surrogate(preset, random_state=seed)
+            model = _surrogate_on_encoded(preset, seed, standardized)
             model.fit(encoder.encode(known), np.array([_measured(r, column) for r in known]))
             self._surrogates[column] = model
 
@@ -461,14 +476,29 @@ class _MeasuredLimits:
         p = np.ones(len(X))
         allowed = np.ones(len(X), dtype=bool)
         for c in self.limits:
-            mean, std = _mean_std(self._surrogates[c.response], X, latent=True)
+            mean, std = _mean_std(self._surrogates[c.response], X, latent=not c.measured)
             std = np.maximum(std, 1e-12 * np.maximum(1.0, np.abs(mean)))
             below = np.zeros(len(X)) if c.lower is None else norm.cdf((c.lower - mean) / std)
             above = np.zeros(len(X)) if c.upper is None else norm.sf((c.upper - mean) / std)
             p *= np.clip(1.0 - below - above, 0.0, 1.0)
             if c.confidence is not None:
-                allowed &= np.maximum(below, above) <= 1.0 - c.confidence
+                margin, _ = c.margin_for(self.batch_size)
+                allowed &= np.maximum(below, above) <= norm.sf(margin) * (1 + 1e-9)
         return p, allowed
+
+
+def _surrogate_on_encoded(surrogate: Any, seed: int | None, standardized: bool) -> Surrogate:
+    """The surrogate for features the encoder produced.
+
+    With standardized inputs the encoder already put every feature on its
+    intended scale (standardized continuous inputs, unit-distance indicators,
+    scaled descriptors), so a preset's length-scale bounds are meant in those
+    units.
+    """
+    made = coerce_surrogate(surrogate, random_state=seed)
+    if isinstance(surrogate, str) and standardized and isinstance(made, GPSurrogate):
+        made.relative_length_scales = False
+    return made
 
 
 def _rows_from_candidates(candidates: Any, names: Sequence[str]) -> list[dict[str, Any]]:
@@ -806,7 +836,13 @@ def optimize_round(
     infeasible_runs : sequence of int, optional
         run_ids of runs that failed (no usable response). With
         ``feasibility_column`` they train a classifier whose probability of
-        feasibility weights the acquisition; they never enter the surrogate.
+        feasibility enters the acquisition; they never enter the surrogate.
+        Candidates with P(feasible) < 0.5 are dropped; among the rest,
+        expected-improvement and max-variance scores are multiplied by
+        P(feasible), while every other acquisition (confidence bounds,
+        steepest ascent, custom callables), whose scores are on the response's
+        own scale, keeps its scores, so the recommendation does not change
+        when a constant is added to the response.
     objectives : sequence of column names, or mapping name -> sense, optional
         Optimize several responses at once (ParEGO; Knowles 2006). Each round
         draws a random weight vector, scalarizes the objectives with an
@@ -851,7 +887,7 @@ def optimize_round(
     feasibility_column : str, optional
         A workbook column marking each finished run as feasible (1, True,
         "yes") or not (0, False, "no", "fail", "infeasible").
-    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+    constraints : a constraint or a list of them, optional
         Known constraints on the continuous inputs, e.g.
         ``[Limit("3*A + 12*B", upper=50), NotTogether("A", "B")]``. Every
         proposed run satisfies them. Completed runs need not: they still inform
@@ -865,13 +901,15 @@ def optimize_round(
 
         ``Limit(..., over="batch")`` limits the total over the runs proposed in
         this round. Each run may use an even share of what the runs before it
-        leave.
+        leave. ``over="campaign"`` counts the workbook's earlier runs too,
+        measured or pending.
 
         ``ResponseLimit("viscosity", lower=200)`` limits a *measured* column of
         the workbook. The threshold is known but where it is crossed is not, so a
         surrogate of that column is fitted to the runs where it was measured, and
-        the probability of meeting the limit weights the acquisition. The
-        incumbent is the best run measured to meet every such limit; until there is one,
+        the probability of meeting the limit weights the acquisition. A run more
+        likely to break a limit than to meet it is left out while there is any
+        other. The incumbent is the best run measured to meet every such limit; until there is one,
         the search looks for the first. With ``confidence=0.95`` only runs with
         at least that probability (for each side of the limit) are proposed; if
         there are none, the most probable one is, with a warning.
@@ -918,7 +956,7 @@ def optimize_round(
     if bounds_arr.shape != (len(names), 2):
         raise ValueError(f"bounds shape {bounds_arr.shape} does not match {len(names)} input(s)")
 
-    rules = as_list(constraints)
+    rules = after_runs(constraints, wb.all_runs())
     outcome_limits = [c for c in rules if isinstance(c, ResponseLimit)]
     compiled = _compile_for_pool(
         [c for c in rules if not isinstance(c, ResponseLimit)],
@@ -930,7 +968,7 @@ def optimize_round(
     )
 
     response = wb.response_name()
-    failed_ids = {int(r) for r in (infeasible_runs or [])}
+    failed_ids = {int(r) for r in (infeasible_runs or [])} | set(wb.failed_runs())
     all_rows = wb.all_runs()
     if feasibility_column is not None:
         if all_rows and feasibility_column not in all_rows[0]:
@@ -950,6 +988,10 @@ def optimize_round(
         )
 
     encoder = _InputEncoder(names, categorical, standardize_inputs, descriptors, level_effects)
+
+    def _make_surrogate() -> Surrogate:
+        return _surrogate_on_encoded(surrogate, seed, standardize_inputs)
+
     encoder.fit(completed)
     X = encoder.encode(completed)
     if objective_senses:
@@ -959,12 +1001,20 @@ def optimize_round(
         Y = None
         y = np.array([float(r[response]) for r in completed], dtype=float)
 
-    s = coerce_surrogate(surrogate, random_state=seed)
+    s = _make_surrogate()
     s.fit(X, y)
     outcome = None
     if outcome_limits:
         measured = [r for r in all_rows if int(r["run_id"]) not in failed_ids]
-        outcome = _MeasuredLimits(outcome_limits, measured, encoder, surrogate, seed)
+        outcome = _MeasuredLimits(
+            outcome_limits,
+            measured,
+            encoder,
+            surrogate,
+            seed,
+            int(batch_size),
+            standardized=standardize_inputs,
+        )
 
     rng = np.random.default_rng(seed)
     candidate_rows = _candidate_rows(
@@ -1137,7 +1187,7 @@ def optimize_round(
             w = rng.dirichlet(np.ones(Y.shape[1]))
             weights_used.append([float(v) for v in w])
             y_round = _chebyshev_scalarization(Y, w)
-            s = coerce_surrogate(surrogate, random_state=seed)
+            s = _make_surrogate()
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", message="the fitted GP noise sits on its floor")
                 s.fit(X, y_round)
@@ -1168,24 +1218,32 @@ def optimize_round(
         # A drawn response is signed like UCB, whatever the sign of its values.
         signed = strategy == "thompson"
         if p_feasible is not None:
-            if not signed and np.all(scores >= 0.0):  # EI, max_variance: weight by P(feasible)
-                scores = scores * p_feasible
-            else:  # signed scores (UCB, steepest ascent): drop likely failures
-                scores = np.where(p_feasible >= 0.5, scores, -np.inf)
+            scores = _apply_feasibility(acq_fn, scores, p_feasible, response_scale=signed)
         if p_limit is not None:
+            # As for P(feasible): by which acquisition is used, never by the sign
+            # of this round's scores (that made the pick depend on an arbitrary
+            # offset of the response), and a run more likely to break a limit
+            # than to meet it is proposed only when no other is left.
             if not allowed.any():
                 scores = p_limit
-            elif not signed and np.all((scores >= 0.0) | np.isneginf(scores)):
-                scores = np.where(p_limit > 0, scores, 0.0) * np.where(p_limit > 0, p_limit, 1.0)
             else:
-                scores = np.where(p_limit >= 0.5, scores, -np.inf)
+                likely_met = p_limit >= 0.5
+                if not signed and (searching or _is_nonnegative_acquisition(acq_fn)):
+                    scores = np.where(p_limit > 0, scores, 0.0) * p_limit
+                    if not likely_met[available & now].any():
+                        likely_met = np.ones(len(scores), dtype=bool)
+                scores = np.where(likely_met, scores, -np.inf)
         # Choose among the rows not yet picked, rather than masking with -inf: the
         # feasibility screen may already have put every remaining score at -inf.
         open_idx = np.flatnonzero(available & now)
         if allowed is not None and allowed[open_idx].any():
             open_idx = open_idx[allowed[open_idx]]
         rank = scores
-        if np.unique(scores[open_idx]).size == 1:
+        if p_feasible is not None and not np.isfinite(scores[open_idx]).any():
+            # Every remaining candidate is more likely to fail than not: take
+            # the one most likely to work rather than an arbitrary first row.
+            rank = p_feasible
+        elif np.unique(scores[open_idx]).size == 1:
             # No run promises an improvement: at least meet the limits, or come close.
             if p_limit is not None:
                 rank = p_limit
@@ -1213,7 +1271,7 @@ def optimize_round(
         likely = p_limit is None or p_limit[pick] >= 0.5
         if likely and direction * float(mu_pick[0]) > direction * incumbent_for_acq:
             incumbent_for_acq = float(mu_pick[0])
-        s = coerce_surrogate(surrogate, random_state=seed)
+        s = _make_surrogate()
         # The fantasy points are noiseless by construction, so a noise estimate
         # on its floor says nothing here; the real fit above already warned.
         with warnings.catch_warnings():
@@ -1293,7 +1351,48 @@ def _as_matrix(pool: Any, names: Sequence[str]) -> np.ndarray:
     return arr
 
 
+def _apply_feasibility(
+    acq_fn: Callable,
+    scores: np.ndarray,
+    p_feasible: np.ndarray,
+    *,
+    response_scale: bool = False,
+) -> np.ndarray:
+    """Fold the probability of feasibility into the acquisition scores.
+
+    Candidates with ``P(feasible) < 0.5`` are dropped for every acquisition.
+    The rest are then weighted by *which* acquisition is used, never by the
+    sign of this round's scores. Expected improvement and max-variance are
+    non-negative by construction and zero for a worthless candidate, so the
+    constrained-EI product ``score * P(feasible)`` (Gardner et al. 2014) is
+    meaningful for them. A confidence bound, steepest ascent or any custom
+    callable is on the scale of the response, so multiplying it by a
+    probability would make the pick depend on an arbitrary offset of the
+    response (``y`` and ``y + 100`` would get different recommendations);
+    those keep their scores. ``response_scale`` says the scores are already on the scale
+    of the response whatever the acquisition is, as a Thompson draw is, so that they are
+    screened but not weighted.
+    """
+    if not response_scale and _is_nonnegative_acquisition(acq_fn):
+        scores = scores * p_feasible
+    return np.where(p_feasible >= 0.5, scores, -np.inf)
+
+
+def _is_nonnegative_acquisition(acq_fn: Callable) -> bool:
+    """Whether ``acq_fn`` is non-negative by construction (EI, max-variance)."""
+    from discopt.doe.acquisition import expected_improvement, max_variance
+
+    return acq_fn in (expected_improvement, max_variance)
+
+
 _INFEASIBLE_MARKS = {"0", "false", "no", "n", "fail", "failed", "infeasible"}
+
+
+def _feasibility_probability(
+    X_ok: np.ndarray, X_fail: np.ndarray, candidates: np.ndarray, seed: int | None
+) -> np.ndarray:
+    """P(feasible) at the candidates from a GP classifier on feasible vs failed runs."""
+    return _success_classifier(X_ok, X_fail, seed)(candidates)
 
 
 def _is_infeasible_mark(value: Any) -> bool:
@@ -1304,27 +1403,6 @@ def _is_infeasible_mark(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return float(value) == 0.0
     return str(value).strip().lower() in _INFEASIBLE_MARKS
-
-
-def _feasibility_probability(
-    X_ok: np.ndarray, X_fail: np.ndarray, candidates: np.ndarray, seed: int | None
-) -> np.ndarray:
-    """P(feasible) at the candidates from a GP classifier on feasible vs failed runs."""
-    try:
-        from sklearn.gaussian_process import GaussianProcessClassifier
-        from sklearn.gaussian_process.kernels import ConstantKernel, Matern
-    except ImportError as e:  # pragma: no cover - the GP preset already needs sklearn
-        raise ImportError(
-            'learning unknown constraints needs scikit-learn: pip install "discopt-doe[ml]"'
-        ) from e
-    X_all = np.vstack([X_ok, X_fail])
-    labels = np.concatenate([np.ones(len(X_ok)), np.zeros(len(X_fail))])
-    kernel = ConstantKernel(1.0, (1e-2, 1e2)) * Matern(
-        length_scale=1.0, length_scale_bounds=(0.05, 1e2), nu=2.5
-    )
-    clf = GaussianProcessClassifier(kernel=kernel, random_state=0 if seed is None else int(seed))
-    clf.fit(X_all, labels)
-    return np.asarray(clf.predict_proba(candidates)[:, 1], dtype=float)
 
 
 _ = Surrogate  # ensure protocol import is exported for downstream users

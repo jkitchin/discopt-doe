@@ -36,10 +36,12 @@ the module runs in the browser build.
 
 from __future__ import annotations
 
+import numbers
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
+from discopt.doe._columns import DESIGN_BOOKKEEPING_COLUMNS
 from discopt.doe._seed import SeedLike, normalize_seed
 
 __all__ = [
@@ -85,9 +87,17 @@ def _infer_input_names(design_rows: Rows, input_names: Sequence[str] | None) -> 
     if isinstance(design_rows, np.ndarray):
         raise ValueError("input_names is required when design_rows is an array")
     first = dict(design_rows[0])
-    # Bookkeeping columns written by the design generators are not inputs.
-    skip = {"run_order", "replicate", "is_center", "block", "run_id", "batch"}
-    return [k for k, v in first.items() if k not in skip and isinstance(v, (int, float))]
+    # Bookkeeping columns written by the design generators (and the workbook's
+    # run_id / batch) are not inputs; numpy scalars are numbers like any other.
+    skip = DESIGN_BOOKKEEPING_COLUMNS | {"run_id", "batch"}
+    return [
+        k
+        for k, v in first.items()
+        if k not in skip
+        and not str(k).startswith("_")
+        and isinstance(v, numbers.Real)
+        and not isinstance(v, (bool, np.bool_))
+    ]
 
 
 def _row_function(

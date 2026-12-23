@@ -115,6 +115,24 @@ out is exactly zero, or at most `tol` with `NotTogether("A", "B", tol=0.1)`. If 
 run can satisfy the constraints, the search stops and names the ones that
 conflict.
 
+Three more rules say which factors a run contains:
+
+- `AbsentOr("A", 5, 20)`: no A, or between 5 and 20 of it.
+- `PresentCount("A", "B", "C", "D", at_most=2)`: at most two of these four. Also
+  `at_least=` and `exactly=`.
+- `IfThen("A present", "B present")`, `IfThen("T > 80", "p >= 2")`: a requirement that
+  holds only under a condition. A run exactly at the condition's limit is free of it.
+
+A rule that can require a factor needs to know how much of it counts as present. That is
+the lower end of its `AbsentOr` range, a lower bound above zero, or `present_from=`.
+
+`Steps("T", 5)` allows only multiples of 5, `Steps("T", 5, start=22)` allows 22, 27, ...,
+and `Steps("vial", values=[2, 5, 20])` allows only those three. The search first treats
+the factor as continuous, then moves to allowed values and tries their neighbors: a good
+design, not certainly the best.
+
+### Limits on a response
+
 To limit a *response* rather than a known function of the settings, use
 {class}`~discopt.doe.ResponseLimit`. With `confidence`, a run is kept only if the
 prediction $\hat y$ stays inside the limit by a margin,
@@ -123,13 +141,97 @@ $$\hat y - z_c \sqrt{J M^{-1} J^\top} \ge \text{lower},$$
 
 where $M$ is the information in the data so far (`prior_fim`), $J$ the sensitivity
 of the response to the parameters, and $z_c$ the normal quantile. The margin is
-first-order, holds for each run and each side separately, and leaves out the noise of
-a single measurement. `Limit(..., over="batch")` bounds the total over the runs
-designed together.
+first-order. What the confidence covers is your choice:
+
+- By default, the *true mean* response of *each run*, and each side of a two-sided limit,
+  separately. Of 20 runs at the limit with confidence 0.95, about one is expected to be
+  over it.
+- `whole_batch=True`: all runs of the batch at once. The margin grows with the number of
+  runs. It is the smaller of Bonferroni's and Scheffé's, so it is on the safe side, and
+  `batch_constraints` in the result gives the joint probability itself.
+- `measured=True`: the *measured* value, so the measurement noise is part of the margin.
+  Combine it with `whole_batch=True` when no reading at all may be over.
+- `throughout=True`, for an {class}`~discopt.doe.ODEExperiment`: the whole run from its
+  start to the last sampling time, not only the sampling times. An intermediate may peak
+  between two samples. `response` may then name a state that is not measured. The limit is
+  checked at 101 equally spaced times, so a spike shorter than 1 % of the run can be
+  missed. Nothing after the last sample is checked: if the reaction goes on after it, the
+  limit does not cover that time.
+
+As text these are `"T <= 400 (confidence 0.95 for the batch, measured)"` and
+`"T <= 400 (confidence 0.95, throughout)"`.
+
+```{warning}
+The confidence is about the parameters of the model you gave. None of these margins
+protects against a model that is wrong. A limit that matters for safety needs a margin
+from elsewhere, and an interlock.
+```
+
+### Totals
+
+`Limit(..., over="batch")` bounds the total over the runs
+designed together, and `over="campaign"` the total over all runs. A Python search does
+not know the earlier runs, so take them off with
+{func}`~discopt.doe.after_runs`: `constraints=after_runs(constraints, runs)`. The
+command line and `optimize_round` do this with the runs in the workbook, including
+planned ones without a result.
+
+### Factors that are hard to change
+
+`HardToChange("T", setups=4)` allows four settings of $T$ in a batch, each shared by
+several runs; `runs_per_setup=3` limits how many fit in one. Several factors that are set
+together go in one rule: `HardToChange("T", "P", setups=4)`.
+
+The runs of a setup share its error. With $\sigma_s^2$ the variance between setups and
+$\sigma^2$ that between runs of one setup, `variance_ratio` is $\sigma_s^2/\sigma^2$. The
+design, the predicted standard errors and the fit all use it, and the result says how much
+the design depends on it. The default is 1. Use 0 for equipment that only holds
+the factor at one value and adds no error of its own.
+
+`designs` lists the runs in the order to make them, and `setups` numbers the setup of each.
+A workbook has a `setup` column. Runs with the same entry share a setup, also across batches; a blank
+entry is a setup of its own. If the experiment went differently, correct that column
+before `fit`. When at least 3 degrees of freedom are left between setups, and one within
+them, `fit` estimates the ratio and later rounds use it; otherwise it assumes the rule's.
+`--setup-ratio` sets it by hand.
+
+### Rules on the runs of a batch together
+
+- `DistinctRecipes(at_most=4)`: a batch of any size from four recipes.
+  `DistinctRecipes(replicates=2)`: at least two runs repeat another one, which measures
+  the run error without trusting the model.
+- `MaxChange("T", 20)`: $T$ changes by at most 20 from one run to the next.
+- `CleanAfter("dye", at_most=1)`: a run without dye follows one with dye at most once.
+- `MinDistance(0.2)`: any two runs are at least 0.2 apart, with each factor scaled to run
+  from 0 to 1.
+- `Required({"T": 300, "P": 1}, times=2)`: two runs of the batch are controls, and the others
+  are designed around what they tell.
+
+`MaxChange` and `CleanAfter` make the run order part of the design, so do not randomize
+it. Randomizing is what normally protects the effects from a slow drift, for example of
+the room temperature. The search picks, among the allowed orders, one that mixes little drift
+into the effects, and `batch_constraints` says what a steady drift would still do.
+
+These rules hold within one batch: the next one starts with new setups and a new order.
+They work in batch, linear and sequential designs. Searches that pick runs one at a time,
+such as `optimize_round`, refuse them.
+
+### Runs that fail
+
+A run without a result still says where not to go. `sequential_doe` treats a run whose
+response is missing as failed, `failed_runs=` adds earlier ones, and new runs need an
+estimated chance of success of at least `avoid_failures` (0.5). Outside that loop, use
+the constraint `AvoidFailures(completed, failed)`; on the command line, name the runs:
+`discopt doe extend runs.xlsx --failed 7 9`. The chance is a rough interpolation of a
+few yes/no outcomes and says nothing about safety.
+
+### How the search works
 
 The same `constraints=` works in the sequential, robust, discrimination and
-optimization functions. The search runs once per combination that `NotTogether`
-allows, so it takes longer the more there are. A worked example is in
+optimization functions. The search runs once per combination of factors that the
+rules allow. With more than 24 combinations ("at most 3 of 8" has 56) it starts from the
+most promising ones and swaps factors for as long as that helps, which gives a good
+design but not certainly the best. A worked example is in
 {doc}`designing-with-constraints`.
 
 ## Design Space Exploration

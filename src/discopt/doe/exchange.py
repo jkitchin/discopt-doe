@@ -31,12 +31,14 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from discopt.doe.linear_design import (
+    numerically_singular,
     A_OPTIMAL,
     D_OPTIMAL,
     G_OPTIMAL,
     I_OPTIMAL,
     DesignRegion,
     design_region,
+    _check_measurement_error,
     design_row,
     evaluate_criterion,
     is_maximized,
@@ -182,12 +184,17 @@ def _swap_scores(
     Fc: np.ndarray,
     criterion: str,
     W: np.ndarray | None,
+    M: np.ndarray | None = None,
 ) -> np.ndarray:
     """Change in the (maximized) criterion from swapping row ``fi`` for each candidate.
 
     Closed-form rank-one updates. For D the determinant lemma gives the ratio
     ``det M' / det M``; for A and I, Sherman-Morrison twice gives
     ``trace(W M'^-1)`` for every candidate at once.
+
+    Removing ``fi`` leaves a singular matrix when the design is saturated (as
+    many runs as parameters, so ``fi M^-1 fi = 1``) and Sherman-Morrison breaks
+    down. Then, given ``M``, each swapped design is scored directly instead.
     """
     d_i = fi @ Minv @ fi
     if criterion == D_OPTIMAL:
@@ -199,8 +206,10 @@ def _swap_scores(
             return np.where(ratio > 0, np.log(ratio), -np.inf)
     # A and I: remove fi, then add each candidate.
     denom = 1.0 - d_i
-    if denom <= 1e-12:
-        return np.full(Fc.shape[0], -np.inf)
+    if denom <= 1e-8:
+        if M is None:
+            return np.full(Fc.shape[0], -np.inf)
+        return _direct_trace_gains(M, Minv, fi, Fc, W)
     u = Minv @ fi
     Mminus = Minv + np.outer(u, u) / denom
     Wm = np.eye(Minv.shape[0]) if W is None else W
@@ -211,6 +220,33 @@ def _swap_scores(
     new_trace = base - num / den
     old_trace = float(np.trace(Wm @ Minv))
     return old_trace - new_trace  # positive = improvement (trace decreases)
+
+
+def _direct_trace_gains(
+    M: np.ndarray,
+    Minv: np.ndarray,
+    fi: np.ndarray,
+    Fc: np.ndarray,
+    W: np.ndarray | None,
+) -> np.ndarray:
+    """A/I gains from scoring ``M - fi fiᵀ + fj fjᵀ`` for every candidate ``j`` directly."""
+    p = M.shape[0]
+    Wm = np.eye(p) if W is None else W
+    old_trace = float(np.trace(Wm @ Minv))
+    base = M - np.outer(fi, fi)
+    out = np.full(Fc.shape[0], -np.inf)
+    for j, fj in enumerate(Fc):
+        Mj = base + np.outer(fj, fj)
+        try:
+            L = np.linalg.cholesky(0.5 * (Mj + Mj.T))
+        except np.linalg.LinAlgError:
+            continue
+        # trace(W Mj^-1) = ||L^-1 R||_F^2 with W = R Rᵀ; solve with W directly.
+        X = np.linalg.solve(L.T, np.linalg.solve(L, Wm))
+        val = float(np.trace(X))
+        if np.isfinite(val) and val > 0:
+            out[j] = old_trace - val
+    return out
 
 
 def candidate_exchange_design(
@@ -267,7 +303,7 @@ def candidate_exchange_design(
         Whether a candidate may be chosen more than once (replication).
     n_starts, max_sweeps, seed
         Random restarts, a cap on sweeps per restart, and the seed.
-    constraints : Limit, NotTogether or a list of them, optional
+    constraints : Constraint or a list of them, optional
         Constraints given as data (see :mod:`discopt.doe.constraints`), on the
         numeric factors of the candidates. Candidates that break one are left
         out, also of the default region for I and G; ``indices`` still count in
@@ -334,7 +370,7 @@ def candidate_exchange_design(
         )
         Fc = np.array([row_fn(c) for c in items], dtype=np.float64)
     p = Fc.shape[1]
-    inv_var = 1.0 / float(measurement_error) ** 2
+    inv_var = 1.0 / _check_measurement_error(measurement_error) ** 2
     Fs = Fc * np.sqrt(inv_var)  # rows scaled so that M = prior + Fs[idx]^T Fs[idx]
     prior = np.zeros((p, p)) if prior_fim is None else np.asarray(prior_fim, dtype=np.float64)
     if prior.shape != (p, p):
@@ -386,14 +422,14 @@ def candidate_exchange_design(
                     if use == G_OPTIMAL:
                         gains = _g_gains(M, Fs, idx, i, region_obj)
                     else:
-                        gains = _swap_scores(Minv, Fs[idx[i]], Fs, use, W)
+                        gains = _swap_scores(Minv, Fs[idx[i]], Fs, use, W, M=M)
                     if not allow_repeats:
                         taken = set(idx) - {idx[i]}
                         gains = np.where(np.isin(np.arange(m), list(taken)), -np.inf, gains)
                     if budget is not None:
                         gains = np.where(budget.excess(idx, i) <= LIMIT_TOL, gains, -np.inf)
                     j = int(np.argmax(gains))
-                    if j != idx[i] and gains[j] > 1e-10:
+                    if j != idx[i] and gains[j] > _min_gain(use, M, region_obj, W):
                         idx[i] = j
                         improved = True
                 if not improved:
@@ -428,6 +464,32 @@ def candidate_exchange_design(
         active_constraints=active,
         batch_constraints=batch,
     )
+
+
+def _min_gain(
+    criterion: str, M: np.ndarray, region: DesignRegion | None, W: np.ndarray | None
+) -> float:
+    """Smallest gain an exchange accepts, relative to the current criterion value.
+
+    D gains are log-determinant ratios and scale-free. A, I and G gains are
+    differences of variances, which scale with σ² (and the parameters' units),
+    so an absolute threshold froze the exchange for a small σ: at σ = 1e-6 every
+    gain was below 1e-10 and the random start was returned.
+    """
+    if criterion == D_OPTIMAL:
+        return 1e-10
+    if criterion == G_OPTIMAL:
+        current = region.max_variance(M) if region is not None else np.inf
+    else:
+        current = evaluate_criterion(M, A_OPTIMAL) if W is None else float("nan")
+        if W is not None:
+            try:
+                current = float(np.trace(np.linalg.solve(M, W)))
+            except np.linalg.LinAlgError:
+                current = np.inf
+    if not np.isfinite(current) or current <= 0:
+        return 0.0
+    return 1e-10 * current
 
 
 def _numeric_settings(
@@ -535,6 +597,11 @@ def _design_fim(
         items = design.designs if hasattr(design, "designs") else design
         items = _candidate_list(items)
         if row_fn is None:
+            if any(isinstance(c, Mapping) for c in items):
+                raise ValueError(
+                    "the design's runs are mappings of factor values; pass template= (with "
+                    "input_names=) or basis= so they can be turned into model rows"
+                )
             F = np.atleast_2d(np.asarray(items, dtype=np.float64))
         else:
             F = np.array([row_fn(c) for c in items], dtype=np.float64)
@@ -574,6 +641,8 @@ def relative_efficiency(
     ``.designs`` or ``.model_rows``.
     """
     crit = normalize_criterion(criterion)
+    if crit not in _EXCHANGE_CRITERIA:
+        raise ValueError(f"efficiency is defined here for D, A, I and G, not {criterion!r}")
     row_fn = (
         _rows_function(
             template=template,
@@ -590,13 +659,23 @@ def relative_efficiency(
     if not per_run:
         Ma, Mb = Ma * Na, Mb * Nb
     p = Ma.shape[0]
+    for which, M in (("design", Ma), ("reference", Mb)):
+        if numerically_singular(M):
+            raise ValueError(
+                f"the {which} cannot estimate the model (singular information): its "
+                f"model rows span fewer than the {p} parameters, so its {crit} efficiency "
+                "is undefined"
+            )
     if crit == D_OPTIMAL:
         la, lb = np.linalg.slogdet(Ma), np.linalg.slogdet(Mb)
         if la[0] <= 0 or lb[0] <= 0:
             raise ValueError("a design cannot estimate the model (singular information)")
         return float(np.exp((la[1] - lb[1]) / p))
     if crit == A_OPTIMAL:
-        return float(np.trace(np.linalg.inv(Mb)) / np.trace(np.linalg.inv(Ma)))
+        ta, tb = evaluate_criterion(Ma, A_OPTIMAL), evaluate_criterion(Mb, A_OPTIMAL)
+        if not (np.isfinite(ta) and np.isfinite(tb)):
+            raise ValueError("a design cannot estimate the model (singular information)")
+        return float(tb / ta)
     if crit in (I_OPTIMAL, G_OPTIMAL):
         if isinstance(region, DesignRegion):
             reg = region
@@ -625,6 +704,8 @@ def relative_efficiency(
             reg = design_region(vec_basis, names, bounds=region_bounds)
         va = evaluate_criterion(Ma, crit, region=reg)
         vb = evaluate_criterion(Mb, crit, region=reg)
+        if not (np.isfinite(va) and np.isfinite(vb)):
+            raise ValueError("a design cannot estimate the model (singular information)")
         return float(vb / va)
     raise ValueError(f"efficiency is defined here for D, A, I and G, not {criterion!r}")
 

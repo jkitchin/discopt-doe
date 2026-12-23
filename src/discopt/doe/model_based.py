@@ -113,11 +113,16 @@ from discopt.doe.constraints import (
     CompiledConstraints,
     Constraint,
     ResponseLimit,
+    ResponsePredictor,
     as_list,
     compile_constraints,
+    has_response_limit,
 )
+from discopt.doe.design import _linear_predictor
+from discopt.doe.linear_design import log_det
 from discopt.doe.optimize import (
     OptimizationCriterion,
+    _apply_feasibility,
     _as_matrix,
     _chebyshev_scalarization,
     _compile_for_pool,
@@ -176,6 +181,8 @@ class _CompiledPredictor:
     parameter_bounds: list[tuple[float, float]]
     y_vec: Callable[[Any, Any], Any]
     """``y_vec(design_vector, theta_vector)`` -> the responses, in the order asked for."""
+    measurement_error: dict[str, float] | None = None
+    """The experiment's measurement standard deviation per requested response."""
 
 
 def _compile_predictor(
@@ -244,7 +251,8 @@ def _compile_predictor(
         x_flat = x_flat.at[p_idx].set(theta_vec)
         return jnp.stack([jnp.reshape(fn(x_flat, p_flat_const), ()) for fn in response_fns])
 
-    return _CompiledPredictor(parameter_names, parameter_bounds, y_vec)
+    sigma = {n: float(em.measurement_error[n]) for n in response_names}
+    return _CompiledPredictor(parameter_names, parameter_bounds, y_vec, sigma)
 
 
 class ParametricSurrogate:
@@ -274,9 +282,11 @@ class ParametricSurrogate:
     initial_guess : dict[str, float], optional
         Starting values for the parameter NLS. Defaults to 1.0 for any
         parameter not provided.
-    measurement_noise_var : float
-        ``σ²_meas`` -- variance of the measurement noise. Added in
-        quadrature to the linearized predictive variance.
+    measurement_noise_var : float, optional
+        ``σ²_meas`` -- the *variance* (not the standard deviation) of the
+        measurement noise. It weights the fit's FIM and is added in quadrature
+        to the linearized predictive variance. Defaults to the square of the
+        experiment's ``measurement_error`` for ``response_name``.
     regularize : float, default 1e-12
         Ridge added to the FIM before inversion to keep the covariance
         well-defined in the early rounds.
@@ -291,14 +301,13 @@ class ParametricSurrogate:
         input_names: Sequence[str],
         response_name: str,
         initial_guess: dict[str, float] | None = None,
-        measurement_noise_var: float = 1.0,
+        measurement_noise_var: float | None = None,
         regularize: float = 1e-12,
     ) -> None:
         self.experiment = experiment
         self.input_names = list(input_names)
         self.response_name = response_name
         self.initial_guess = dict(initial_guess or {})
-        self.measurement_noise_var = float(measurement_noise_var)
         self.regularize = float(regularize)
         self.mode = "parametric"
 
@@ -308,6 +317,15 @@ class ParametricSurrogate:
         self.fim_: np.ndarray | None = None
 
         self._compile()
+        if measurement_noise_var is None:
+            # The experiment already states its noise; a silent unit variance
+            # would make the predictive sd ~1 whatever the data look like.
+            measurement_noise_var = self._measurement_error**2
+        if not float(measurement_noise_var) > 0.0:
+            raise ValueError(
+                f"measurement_noise_var must be a positive variance, got {measurement_noise_var!r}"
+            )
+        self.measurement_noise_var = float(measurement_noise_var)
 
     @classmethod
     def from_symbolic(
@@ -367,6 +385,7 @@ class ParametricSurrogate:
         )
         self.parameter_names_ = compiled.parameter_names
         self.parameter_bounds_ = compiled.parameter_bounds
+        self._measurement_error = float(compiled.measurement_error[self.response_name])
         y_vec = compiled.y_vec
 
         def y_one(d_vec, theta_vec):
@@ -663,7 +682,7 @@ class _FirstResponse:
         return self
 
 
-class _FittedResponses:
+class _FittedResponses(ResponsePredictor):
     """Limited responses at the fitted parameters, for the constraints; vectorized.
 
     Holds its own copy of the estimates, so refits on imputed runs while a batch
@@ -679,7 +698,23 @@ class _FittedResponses:
         responses: Sequence[str],
         fitted: Any,
     ) -> None:
-        self.responses = list(responses)
+        em = experiment.create_model(**dict(fitted.parameters_))
+        parameters = list(em.parameter_names)
+        known = list(fitted.parameter_names_)
+        order = [known.index(n) for n in parameters]
+        covariance = np.array(fitted.covariance_, copy=True)[np.ix_(order, order)]
+        # One run at a time: for the course of a run, and to judge a batch as a whole.
+        one = _linear_predictor(experiment, dict(fitted.parameters_), lambda: covariance)
+        super().__init__(
+            responses,
+            one._evaluate,
+            noise=one.noise,
+            n_parameters=one.n_parameters,
+            path_names=one.path_names,
+            evaluate_path=one._evaluate_path,
+        )
+        if not responses:  # only limits throughout the run
+            return
         self.input_names = list(input_names)
         self.model = MultiResponseParametricSurrogate(
             experiment,
@@ -692,17 +727,28 @@ class _FittedResponses:
         self.model.covariance_ = np.array(fitted.covariance_, copy=True)
 
     def predict(
-        self, X: np.ndarray, names: Sequence[str], response: str, need_std: bool
+        self,
+        X: np.ndarray,
+        names: Sequence[str],
+        response: str,
+        need_std: bool,
+        measured: float = 0.0,
+        throughout: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
+        if throughout:
+            return super().predict(X, names, response, need_std, measured, throughout)
         order = [list(names).index(n) for n in self.input_names]
         mu, se, _ = self.model.predict_all(np.asarray(X, dtype=float)[:, order])
         j = self.responses.index(response)
-        return mu[None, :, j], se[None, :, j]
+        sd = se[:, j]
+        if measured:
+            sd = np.sqrt(sd**2 + measured * self.noise_of(response) ** 2)
+        return mu[None, :, j], sd[None]
 
 
 def _limited_responses(rules: Sequence[Constraint], known: Sequence[str]) -> list[str]:
     """The responses named by the response limits, checked against the model's."""
-    limits = [c for c in rules if isinstance(c, ResponseLimit)]
+    limits = [c for c in rules if isinstance(c, ResponseLimit) and not c.throughout]
     for c in limits:
         if c.response not in known:
             raise ValueError(
@@ -723,7 +769,7 @@ def _runs_meeting(
     """Which completed runs satisfied the constraints on a run.
 
     A response limit is judged by the measured value where there is one,
-    otherwise by the model.
+    otherwise by the model; a limit throughout the run always by the model.
     """
     met = np.ones(len(rows), dtype=bool)
     box = {n: (float(lo), float(hi)) for n, (lo, hi) in zip(names, bounds_arr)}
@@ -731,7 +777,7 @@ def _runs_meeting(
         compiled = compile_constraints([c], box, require_feasible=False, predictor=predictor)
         assert compiled is not None
         satisfied = compiled.per_run().mask(X)
-        if isinstance(c, ResponseLimit):
+        if isinstance(c, ResponseLimit) and not c.throughout:
             for i, row in enumerate(rows):
                 value = _measured(row, c.response)
                 if value is not None:
@@ -767,18 +813,20 @@ class _Pool:
         self.chosen: list[int] = []
         self.scores: list[float] = []
 
-    def pick(self, scores: np.ndarray, mean: Callable[[], np.ndarray]) -> int | None:
+    def pick(
+        self, scores: np.ndarray, mean: Callable[[], np.ndarray], acq_fn: Callable
+    ) -> int | None:
         """The best open candidate, or None when no other fits the batch limits.
 
         ``mean()`` is the predicted objective, larger better. It decides when the
         constraints leave no candidate the acquisition prefers over another.
+        Failed runs are folded in by which acquisition is used, as in
+        :func:`~discopt.doe.optimize.optimize_round`, never by the sign of the
+        scores (that made the pick depend on an offset of the response).
         """
         scores = np.asarray(scores, dtype=float).ravel()
         if self.p_feasible is not None:
-            if np.all(scores >= 0.0):  # EI, max_variance: weight by P(feasible)
-                scores = scores * self.p_feasible
-            else:  # signed scores: drop likely failures
-                scores = np.where(self.p_feasible >= 0.5, scores, -np.inf)
+            scores = _apply_feasibility(acq_fn, scores, self.p_feasible)
         available = np.ones(len(self.X), dtype=bool)
         available[self.chosen] = False
         if self.constraints is not None and self.constraints.batch_limits:
@@ -798,7 +846,11 @@ class _Pool:
                 return None
         open_idx = np.flatnonzero(available)
         rank = scores
-        if self.constraints is not None and np.unique(scores[open_idx]).size == 1:
+        if self.p_feasible is not None and not np.isfinite(scores[open_idx]).any():
+            # Every open candidate is more likely to fail than not: take the one
+            # most likely to work rather than an arbitrary first row.
+            rank = self.p_feasible
+        elif self.constraints is not None and np.unique(scores[open_idx]).size == 1:
             rank = mean()
         pick = int(open_idx[np.argmax(rank[open_idx])])
         self.chosen.append(pick)
@@ -948,7 +1000,7 @@ def model_based_optimize_round(
         then carries ``pareto_front`` (measured), ``predicted_front`` (the
         model's whole trade-off curve) and ``scalarization_weights`` instead of
         a single incumbent.
-    constraints : Limit, ResponseLimit, NotTogether, or a list of them, optional
+    constraints : a constraint or a list of them, optional
         What every proposed run must satisfy. A
         :class:`~discopt.doe.ResponseLimit` applies to any response of the
         experiment, as the fitted model predicts it; with ``confidence`` the
@@ -994,7 +1046,7 @@ def model_based_optimize_round(
         raise ValueError(f"bounds shape {bounds_arr.shape} does not match {len(names)} input(s)")
 
     rules = as_list(constraints)
-    failed_ids = {int(r) for r in (infeasible_runs or [])}
+    failed_ids = {int(r) for r in (infeasible_runs or [])} | set(wb.failed_runs())
     failed = [r for r in wb.all_runs() if int(r["run_id"]) in failed_ids]
     completed = [r for r in wb.completed_runs() if int(r["run_id"]) not in failed_ids]
     if rules and objectives is None:
@@ -1123,7 +1175,9 @@ def model_based_optimize_round(
     real_covariance = np.array(fitted.covariance_, copy=True)
     real_fim = np.array(fitted.fim_, copy=True)
 
-    predictor = _FittedResponses(experiment, names, limited, fitted) if limited else None
+    predictor = (
+        _FittedResponses(experiment, names, limited, fitted) if has_response_limit(rules) else None
+    )
     pool = make_pool(predictor, np.random.default_rng(seed))
     met = _runs_meeting(rules, completed, X, names, bounds_arr, predictor)
 
@@ -1148,7 +1202,7 @@ def model_based_optimize_round(
             y_best=incumbent_for_acq,
             acq_kwargs=acq_kwargs,
         )
-        pick = pool.pick(scores, lambda s=s: direction * s.predict_latent(pool.X)[0])
+        pick = pool.pick(scores, lambda s=s: direction * s.predict_latent(pool.X)[0], acq_fn)
         if pick is None:
             break
 
@@ -1170,8 +1224,7 @@ def model_based_optimize_round(
         n: float(np.sqrt(max(real_covariance[i, i], 0.0)))
         for i, n in enumerate(real_parameter_names)
     }
-    sign, logdet = np.linalg.slogdet(real_fim)
-    fim_log_det = float(logdet) if sign > 0 else float("-inf")
+    fim_log_det = log_det(real_fim)
 
     acq_name = acquisition if isinstance(acquisition, str) else acq_fn.__name__
     log_lines = [
@@ -1285,7 +1338,9 @@ def _multi_objective_round(
     model.fit(X, Y)
     assert model.covariance_ is not None and model.fim_ is not None
 
-    predictor = _FittedResponses(experiment, names, limited, model) if limited else None
+    predictor = (
+        _FittedResponses(experiment, names, limited, model) if has_response_limit(rules) else None
+    )
     pool = make_pool(predictor)
     met = _runs_meeting(rules, completed, X, names, bounds_arr, predictor)
 
@@ -1310,7 +1365,7 @@ def _multi_objective_round(
             y_best=float(np.max(observed[met]) if met.any() else np.min(observed)),
             acq_kwargs=acq_kwargs,
         )
-        if pool.pick(scores, lambda m=scalarized: m.predict_latent(pool.X)[0]) is None:
+        if pool.pick(scores, lambda m=scalarized: m.predict_latent(pool.X)[0], acq_fn) is None:
             break
         weights_used.append([float(v) for v in w])
 
@@ -1341,8 +1396,7 @@ def _multi_objective_round(
     parameter_se = {
         n: float(np.sqrt(max(cov[i, i], 0.0))) for i, n in enumerate(model.parameter_names_)
     }
-    sign, logdet = np.linalg.slogdet(model.fim_)
-    fim_log_det = float(logdet) if sign > 0 else float("-inf")
+    fim_log_det = log_det(model.fim_)
     acq_name = acquisition if isinstance(acquisition, str) else acq_fn.__name__
     log_lines = [
         f"fit {len(model.parameter_names_)} parameter(s) jointly to {len(response_names)} "

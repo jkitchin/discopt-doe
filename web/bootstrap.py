@@ -394,7 +394,10 @@ def create_design(spec_json: str) -> str:
         levels=levels,
         replicates=_int_option(spec, "replicates", 1),
         factor_pairs=factor_pairs,
-        center_points=int(spec.get("center_points") or 0),
+        # Blank is the design's own default; an explicit 0 means no centre runs.
+        center_points=(
+            int(spec["center_points"]) if spec.get("center_points") not in (None, "") else None
+        ),
         basis=spec.get("basis") or "quadratic",
         alpha=str(spec.get("alpha") or "rotatable"),
         within_bounds=not bool(spec.get("outside_bounds")),

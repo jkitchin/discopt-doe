@@ -346,6 +346,8 @@ def identification_report(
         <discopt.doe.ODEExperiment.estimate>` and campaign fits fill both.
         With a finite ``fim`` the covariance is recomputed from it (see the
         module notes); ``covariance`` is used only without one.
+        ``parameter_dof`` (a mapping, from a fit of runs that share setups) gives
+        the degrees of freedom of single parameters where present.
     alpha : float, default 0.05
         Significance level: ``1 - α`` confidence intervals, two-sided t-tests
         at ``α``, and the chi-square test at ``α``.
@@ -434,6 +436,7 @@ def identification_report(
         if dof > 0
         else float(norm_dist.ppf(1.0 - alpha / 2.0))
     )
+    own_dof = dict(getattr(result, "parameter_dof", None) or {}) if dof > 0 else {}
     warnings_out: list[str] = []
     nan = float("nan")
     zero_var: list[str] = []
@@ -459,10 +462,11 @@ def identification_report(
             no_se.append(n)
         if math.isfinite(se) and se > 0:
             t_val = e / se
-            p_val = float(2.0 * t_dist.sf(abs(t_val), df=dof)) if dof > 0 else nan
+            p_val = float(2.0 * t_dist.sf(abs(t_val), df=own_dof.get(n, dof))) if dof > 0 else nan
         else:
             t_val, p_val = nan, nan
-        half = t_ref * se
+        t_n = float(t_dist.ppf(1.0 - alpha / 2.0, df=own_dof[n])) if n in own_dof else t_ref
+        half = t_n * se
         rel = half / abs(e) if e != 0 and math.isfinite(half) else nan
         stats.append(
             ParameterStatistics(
@@ -474,7 +478,7 @@ def identification_report(
                 relative_precision=rel,
                 t_value=t_val,
                 p_value=p_val,
-                significant=bool(dof > 0 and math.isfinite(t_val) and abs(t_val) > t_ref),
+                significant=bool(dof > 0 and math.isfinite(t_val) and abs(t_val) > t_n),
             )
         )
 

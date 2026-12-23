@@ -489,6 +489,12 @@ class CanonicalAnalysis:
     distance : float or None
         ``||x_s||``: in coded units, > 1 means the stationary point lies
         outside the region the design explored.
+    strict_nature : str
+        The classification from the eigenvalue signs alone, with no
+        tolerance: ``"maximum"``, ``"minimum"``, ``"saddle"``, or
+        ``"degenerate"`` (an eigenvalue exactly 0). For a ``"ridge"`` it says
+        which way the nearly flat axes bend: a ridge whose strict nature is
+        ``"saddle"`` has curvatures of both signs.
     """
 
     stationary_point: np.ndarray | None
@@ -497,14 +503,20 @@ class CanonicalAnalysis:
     eigenvectors: np.ndarray
     nature: str
     distance: float | None
+    strict_nature: str = ""
 
     def summary(self) -> str:
         lam = ", ".join(f"{v:.4g}" for v in self.eigenvalues)
+        nature = self.nature
+        if nature == "ridge" and self.strict_nature == "saddle":
+            nature = "ridge (strictly a saddle: the eigenvalues have both signs)"
+        elif nature == "ridge" and self.strict_nature in ("maximum", "minimum"):
+            nature = f"ridge (of a {self.strict_nature})"
         if self.stationary_point is None:
-            return f"B is singular (eigenvalues {lam}): {self.nature}, no unique stationary point"
+            return f"B is singular (eigenvalues {lam}): {nature}, no unique stationary point"
         xs = ", ".join(f"{v:.4g}" for v in self.stationary_point)
         return (
-            f"{self.nature} at x_s = ({xs}), ŷ = {self.response_at_stationary:.4g}, "
+            f"{nature} at x_s = ({xs}), ŷ = {self.response_at_stationary:.4g}, "
             f"|x_s| = {self.distance:.3g}; eigenvalues {lam}"
         )
 
@@ -516,6 +528,7 @@ def canonical_analysis(
     b: Sequence[float] | None = None,
     B: np.ndarray | None = None,
     ridge_tol: float = 0.05,
+    half_range: Sequence[float] | None = None,
 ) -> CanonicalAnalysis:
     """Locate and classify the stationary point of a second-order model.
 
@@ -528,11 +541,49 @@ def canonical_analysis(
     ridge_tol : float, default 0.05
         An eigenvalue smaller than ``ridge_tol`` times the largest ``|λ|`` is
         treated as zero, and the surface is reported as a ``"ridge"``.
+    half_range : sequence of float, optional
+        For a model fitted in **natural units**, each factor's half-range
+        (``coded = (x - center) / half_range``). The ridge test compares
+        curvatures, and a curvature per unit of temperature is not comparable
+        with one per unit of pressure, so it is then made on the curvatures
+        over the coded region, ``H B H`` with ``H = diag(half_range)``. The
+        returned eigenvalues, axes and stationary point stay in the model's
+        units. Not needed for a fit in coded units.
+
+    Notes
+    -----
+    Without ``half_range`` the classification assumes the factors are on
+    comparable scales. A ``"ridge"`` verdict whose stationary point lies far
+    from the origin along the well-curved axes (more than 2 coded units; a true
+    ridge's stationary point runs away along its flat axes only) usually means
+    the fit is in natural units; a ``UserWarning`` then suggests ``half_range``. The
+    ``strict_nature`` attribute gives the sign pattern of the eigenvalues
+    with no tolerance, so a ridge that is strictly a saddle is not hidden.
     """
     b0, b, B = _resolve_bB(coefficients, b, B, b0)
     lam, vec = np.linalg.eigh(B)
     scale = float(np.max(np.abs(lam))) if lam.size else 0.0
-    small = np.abs(lam) <= ridge_tol * scale if scale > 0 else np.ones_like(lam, bool)
+    if half_range is not None:
+        h = np.asarray(half_range, dtype=np.float64).reshape(-1)
+        if h.size != lam.size or not np.all(np.isfinite(h)) or np.any(h <= 0):
+            raise ValueError(
+                f"half_range needs {lam.size} positive finite entries, got {list(half_range)}"
+            )
+        lam_cls = np.linalg.eigvalsh(np.diag(h) @ B @ np.diag(h))
+    else:
+        lam_cls = lam
+    scale_cls = float(np.max(np.abs(lam_cls))) if lam_cls.size else 0.0
+    small = (
+        np.abs(lam_cls) <= ridge_tol * scale_cls if scale_cls > 0 else np.ones_like(lam_cls, bool)
+    )
+    if np.all(lam_cls < 0):
+        strict = "maximum"
+    elif np.all(lam_cls > 0):
+        strict = "minimum"
+    elif np.any(lam_cls == 0):
+        strict = "degenerate"
+    else:
+        strict = "saddle"
     if np.any(small):
         nature = "ridge"
     elif np.all(lam < 0):
@@ -548,6 +599,24 @@ def canonical_analysis(
         dist = float(np.linalg.norm(xs))
     else:
         xs, ys, dist = None, None, None
+    # A genuine (coded) ridge puts the stationary point far out along its flat
+    # axes only; a fit in natural units puts it far from the origin along the
+    # well-curved axes too (it sits at the centre of the natural-unit region).
+    stiff_dist = (
+        float(np.linalg.norm(vec[:, ~small].T @ xs)) if xs is not None and np.any(~small) else 0.0
+    )
+    if nature == "ridge" and half_range is None and stiff_dist > 2.0:
+        import warnings
+
+        warnings.warn(
+            f"canonical_analysis: 'ridge' verdict with the stationary point at |x_s| = "
+            f"{dist:.3g}, far from the origin even along the well-curved axes "
+            f"({stiff_dist:.3g}). If the model was fitted in natural "
+            "units the ridge test is comparing curvatures in different units; pass "
+            "half_range= (each factor's half-range) or fit in coded units",
+            UserWarning,
+            stacklevel=2,
+        )
     return CanonicalAnalysis(
         stationary_point=xs,
         response_at_stationary=ys,
@@ -555,6 +624,7 @@ def canonical_analysis(
         eigenvectors=vec,
         nature=nature,
         distance=dist,
+        strict_nature=strict,
     )
 
 
@@ -631,7 +701,9 @@ def stationary_point_ci(
         Confidence level.
     dof : int, optional
         Residual degrees of freedom: use a ``t`` critical value. The normal
-        value is used when omitted.
+        value is used when omitted. ``dof=0`` (a saturated fit) raises: with
+        no residual degrees of freedom there is no variance estimate and so
+        no interval.
     center, half_range : sequence of float, optional
         The coding of each factor, ``coded = (x - center) / half_range``. When
         both are given the result also carries the interval in natural units.
@@ -652,6 +724,11 @@ def stationary_point_ci(
         coefficients = estimates
     if covariance is None:
         raise ValueError("covariance is required (or pass a fit_least_squares result)")
+    if dof is not None and not dof >= 1:
+        raise ValueError(
+            f"dof={dof!r}: the fit has no residual degrees of freedom, so sigma (and the "
+            "covariance) cannot be estimated and there is no confidence interval; add runs"
+        )
 
     b0, b, B = quadratic_form(coefficients)
     k = b.size

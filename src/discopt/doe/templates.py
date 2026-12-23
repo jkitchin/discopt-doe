@@ -22,6 +22,7 @@ user-defined :class:`Experiment`.
 
 from __future__ import annotations
 
+import math
 from itertools import combinations
 from typing import TYPE_CHECKING, Sequence
 
@@ -594,8 +595,15 @@ def simplex_lattice_points(
     q = len(components)
     if q < 2:
         raise ValueError("simplex_lattice_points requires at least 2 components")
+    if len(set(components)) != q:
+        dup = sorted({c for c in components if list(components).count(c) > 1})
+        raise ValueError(f"simplex_lattice_points: component names {dup} are repeated")
+    if isinstance(degree, bool) or not float(degree).is_integer():
+        raise ValueError(f"simplex_lattice_points requires an integer degree, got {degree!r}")
     if degree < 1:
         raise ValueError("simplex_lattice_points requires degree >= 1")
+    if not (math.isfinite(float(total)) and float(total) > 0):
+        raise ValueError(f"simplex_lattice_points requires a positive finite total, got {total!r}")
     m = int(degree)
 
     # Enumerate all non-negative integer compositions (k_1, ..., k_q) with sum == m.
