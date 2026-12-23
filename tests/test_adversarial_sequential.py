@@ -244,3 +244,48 @@ def test_feasibility_pick_is_offset_invariant(tmp_path, criterion, acq):
             )
             picks.append(r.next_designs[0]["x"])
     assert picks[0] == pytest.approx(picks[1]) == pytest.approx(picks[2])
+
+
+# ── 4. response-surface latent σ excludes the observation noise ───────────
+
+
+def test_response_surface_latent_std_excludes_noise():
+    from discopt.doe.surrogate import coerce_surrogate
+
+    rng = np.random.default_rng(0)
+    X = rng.uniform(-1, 1, (400, 1))
+    y = 1 + 2 * X[:, 0] - X[:, 0] ** 2 + 0.5 * rng.normal(size=400)
+    s = coerce_surrogate("response-surface")
+    s.fit(X, y)
+    Xt = np.array([[0.0], [0.5]])
+    br = s.estimator[-1]
+    phi = s.estimator[:-1].transform(Xt) - br.X_offset_
+    exact = np.sqrt(np.einsum("ij,jk,ik->i", phi, br.sigma_, phi))
+    _, latent = s.predict_latent(Xt)
+    _, total = s.predict(Xt)
+    np.testing.assert_allclose(latent, exact, rtol=1e-6)
+    assert np.all(latent < 0.2 * total)
+
+
+# ── 5. gp preset fits the same way whatever the input units ───────────────
+
+
+@pytest.mark.parametrize("scale", [1000.0, 1e-2])
+def test_gp_preset_is_scale_equivariant(scale):
+    from discopt.doe.surrogate import gp_surrogate
+
+    def f(u):
+        return np.sin(u / 0.3)
+
+    X = np.linspace(0, 1, 8).reshape(-1, 1)
+    Xt = np.linspace(0, 1, 101).reshape(-1, 1)
+    y = f(X[:, 0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ref = gp_surrogate().fit(X / X.std(), y)
+        s = gp_surrogate().fit(X * scale, y)
+    mu_ref, sd_ref = ref.predict_latent(Xt / X.std())
+    mu, sd = s.predict_latent(Xt * scale)
+    np.testing.assert_allclose(mu, mu_ref, atol=1e-4)
+    np.testing.assert_allclose(sd, sd_ref, atol=1e-4)
+    assert np.sqrt(np.mean((mu - f(Xt[:, 0])) ** 2)) < 0.05

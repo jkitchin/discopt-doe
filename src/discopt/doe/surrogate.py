@@ -114,8 +114,9 @@ therefore
   factors active and with inert ones, and "auto" mostly picks it. Without the
   priors (``priors=False``) the choice falls back to a BIC-penalized
   likelihood;
-* floors the length-scales at 0.05 (in the standardized inputs
-  :func:`~discopt.doe.optimize_round` uses) as a hard bound;
+* floors the length-scales at 0.05 times each input's standard deviation in
+  the data (0.05 in the standardized inputs :func:`~discopt.doe.optimize_round`
+  uses) as a hard bound, so raw inputs in any units fit the same way;
 * is deterministic for a given ``random_state``.
 """
 
@@ -237,15 +238,20 @@ class _SklearnUQAdapter:
         """Mean and the standard error of the mean response (no observation noise).
 
         For a scikit-learn GP whose kernel contains a ``WhiteKernel`` the fitted
-        white-noise variance is removed from ``predict``'s std; the bootstrap
-        spread is already a latent quantity. Estimators whose std has no known
-        noise component are returned unchanged.
+        white-noise variance is removed from ``predict``'s std, and for a
+        ``BayesianRidge`` / ``ARDRegression`` (alone or last in a pipeline, as
+        in the ``"response-surface"`` preset) the fitted noise variance
+        ``1/alpha_``; the bootstrap spread is already a latent quantity.
+        Estimators whose std has no known noise component are returned
+        unchanged.
         """
         X = np.asarray(X, dtype=float)
         if self._mode == "bootstrap":
             return self._bootstrap_predict(X)
         mean, std = self.predict(X)
-        noise_var = _white_noise_variance(self._estimator)
+        noise_var = _white_noise_variance(self._estimator) + _bayes_linear_noise_variance(
+            self._estimator
+        )
         if noise_var > 0.0:
             std = np.sqrt(np.clip(std**2 - noise_var, 0.0, None))
         return mean, std
@@ -305,6 +311,29 @@ def _require_sklearn() -> None:
             "scikit-learn, which ships in the optional 'ml' extra. Install it "
             'with: pip install "discopt-doe[ml]"'
         ) from e
+
+
+def _bayes_linear_noise_variance(estimator: Any) -> float:
+    """Noise variance ``1/alpha_`` of a fitted BayesianRidge / ARDRegression (0 otherwise).
+
+    Their ``predict(return_std=True)`` is ``sqrt(x' Σ x + 1/alpha_)``, the
+    predictive SD of a new observation; ``1/alpha_`` is in response units. A
+    pipeline is unwrapped to its final step (feature transforms do not touch
+    ``y``); anything that transforms the target is left alone.
+    """
+    try:
+        from sklearn.linear_model import ARDRegression, BayesianRidge
+    except ImportError:  # pragma: no cover
+        return 0.0
+    final = estimator
+    steps = getattr(estimator, "steps", None)
+    if steps:
+        final = steps[-1][1]
+    if isinstance(final, (BayesianRidge, ARDRegression)):
+        alpha = getattr(final, "alpha_", None)
+        if alpha is not None and np.isfinite(alpha) and alpha > 0:
+            return 1.0 / float(alpha)
+    return 0.0
 
 
 def _white_noise_variance(estimator: Any) -> float:
@@ -468,13 +497,24 @@ class GPSurrogate:
         fixed_noise: float | None,
         y_var: float,
         span: np.ndarray | None = None,
+        scale: np.ndarray | None = None,
     ):
         from sklearn.gaussian_process import GaussianProcessRegressor
         from sklearn.gaussian_process.kernels import ConstantKernel, Matern, WhiteKernel
 
-        ls = np.ones(d) if ard else 1.0
+        # length_scale_bounds are relative to each input's spread (its SD in the
+        # training data), so the same defaults suit inputs in 0..1000 or 0..0.01;
+        # for standardized inputs (optimize_round) scale is 1 and they are absolute.
+        scale = np.ones(d) if scale is None else np.asarray(scale, dtype=float)
+        lo, hi = self.length_scale_bounds
+        if ard:
+            ls = scale.copy()
+            bounds: Any = np.column_stack([lo * scale, hi * scale])
+        else:
+            g = float(np.exp(np.mean(np.log(scale))))
+            ls, bounds = g, (lo * g, hi * g)
         kernel = ConstantKernel(1.0, (1e-3, 1e3)) * Matern(
-            length_scale=ls, length_scale_bounds=self.length_scale_bounds, nu=self.nu
+            length_scale=ls, length_scale_bounds=bounds, nu=self.nu
         )
         # normalize_y=True works in units of the response variance.
         if fixed_noise is None:
@@ -503,6 +543,8 @@ class GPSurrogate:
         y_var = float(np.var(y)) if n > 1 and np.var(y) > 0 else 1.0
         span = np.ptp(X, axis=0) if n > 1 else np.ones(d)
         span = np.where(span > 0, span, 1.0)
+        scale = np.std(X, axis=0) if n > 1 else np.ones(d)
+        scale = np.where(scale > 0, scale, span)
 
         fixed_noise: float | None
         if isinstance(self.noise, str):  # "auto"
@@ -542,7 +584,7 @@ class GPSurrogate:
             except ImportError:  # pragma: no cover
                 pass
             for ard in options:
-                gp = self._build(d, ard, fixed_noise, y_var, span).fit(X, y)
+                gp = self._build(d, ard, fixed_noise, y_var, span, scale).fit(X, y)
                 # With priors, sklearn's stored value is the (negated) MAP
                 # objective, i.e. the log posterior up to a constant, which is
                 # the natural score for the ARD choice; the priors already
@@ -655,8 +697,10 @@ def gp_surrogate(
     nu : float, default 2.5
         Matérn smoothness.
     length_scale_bounds : (float, float), default (0.05, 100)
-        Bounds on the length-scales, in the units of the inputs passed to
-        ``fit`` (standardized, inside :func:`~discopt.doe.optimize_round`).
+        Bounds on the length-scales, as multiples of each input's standard
+        deviation in the data passed to ``fit`` (so the defaults work for
+        inputs on any scale; inside :func:`~discopt.doe.optimize_round`, whose
+        inputs are standardized, that is the inputs' own units).
     noise_floor : float, default 0.01
         Smallest fitted noise variance, as a fraction of the response
         variance (0.01 = a noise SD of 10% of the response SD).
