@@ -119,6 +119,7 @@ from discopt.doe.constraints import (
     has_response_limit,
 )
 from discopt.doe.design import _linear_predictor
+from discopt.doe.linear_design import log_det
 from discopt.doe.optimize import (
     OptimizationCriterion,
     _apply_feasibility,
@@ -1223,8 +1224,7 @@ def model_based_optimize_round(
         n: float(np.sqrt(max(real_covariance[i, i], 0.0)))
         for i, n in enumerate(real_parameter_names)
     }
-    sign, logdet = np.linalg.slogdet(real_fim)
-    fim_log_det = float(logdet) if sign > 0 else float("-inf")
+    fim_log_det = log_det(real_fim)
 
     acq_name = acquisition if isinstance(acquisition, str) else acq_fn.__name__
     log_lines = [
@@ -1396,8 +1396,7 @@ def _multi_objective_round(
     parameter_se = {
         n: float(np.sqrt(max(cov[i, i], 0.0))) for i, n in enumerate(model.parameter_names_)
     }
-    sign, logdet = np.linalg.slogdet(model.fim_)
-    fim_log_det = float(logdet) if sign > 0 else float("-inf")
+    fim_log_det = log_det(model.fim_)
     acq_name = acquisition if isinstance(acquisition, str) else acq_fn.__name__
     log_lines = [
         f"fit {len(model.parameter_names_)} parameter(s) jointly to {len(response_names)} "

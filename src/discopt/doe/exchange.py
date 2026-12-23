@@ -31,6 +31,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from discopt.doe.linear_design import (
+    numerically_singular,
     A_OPTIMAL,
     D_OPTIMAL,
     G_OPTIMAL,
@@ -659,7 +660,7 @@ def relative_efficiency(
         Ma, Mb = Ma * Na, Mb * Nb
     p = Ma.shape[0]
     for which, M in (("design", Ma), ("reference", Mb)):
-        if _numerically_singular(M):
+        if numerically_singular(M):
             raise ValueError(
                 f"the {which} cannot estimate the model (singular information): its "
                 f"model rows span fewer than the {p} parameters, so its {crit} efficiency "
@@ -707,14 +708,6 @@ def relative_efficiency(
             raise ValueError("a design cannot estimate the model (singular information)")
         return float(vb / va)
     raise ValueError(f"efficiency is defined here for D, A, I and G, not {criterion!r}")
-
-
-def _numerically_singular(M: np.ndarray) -> bool:
-    """Rank-deficient up to round-off, judged on the correlation-scaled matrix."""
-    d = np.sqrt(np.clip(np.diag(M), 0.0, None))
-    if not np.all(np.isfinite(M)) or np.any(d == 0):
-        return True
-    return int(np.linalg.matrix_rank(M / np.outer(d, d))) < M.shape[0]
 
 
 def d_efficiency(design: Any, reference: Any, **kwargs: Any) -> float:

@@ -43,7 +43,7 @@ from discopt.doe.fim import (
     compute_fim,
     compute_fim_batch,
 )
-from discopt.doe.linear_design import trace_inverse
+from discopt.doe.linear_design import log_det, numerically_singular, trace_inverse
 
 # The mixture-constraint geometry lives in discopt.doe.simplex, which has no
 # FIM or Experiment dependency — a Scheffé design in a WebAssembly build needs
@@ -301,12 +301,9 @@ class BatchDesignResult:
 
 def _metrics_from_fim(fim: np.ndarray) -> dict[str, float]:
     """All optimality metrics computed from a raw FIM matrix."""
-    # slogdet is stable for badly-scaled FIMs where det over/underflows.
-    sign, slog = np.linalg.slogdet(fim)
-    log_det = float(slog) if sign > 0 and np.isfinite(slog) else float("-inf")
     tr_inv = trace_inverse(fim)
     return {
-        "log_det_fim": log_det,
+        "log_det_fim": log_det(fim),
         "trace_fim_inv": tr_inv,
         "min_eigenvalue": float(np.min(np.linalg.eigvalsh(fim))),
         "condition_number": float(np.linalg.cond(fim)),
@@ -788,6 +785,31 @@ def optimal_experiment(
             seed=seed,
         )
 
+    def singular_everywhere() -> DesignResult | None:
+        return _search_with_ridge(
+            experiment,
+            param_values,
+            design_bounds,
+            criterion,
+            prior_fim,
+            resolved,
+            lambda ridged: optimal_experiment(
+                experiment,
+                param_values,
+                design_bounds,
+                criterion=criterion,
+                prior_fim=ridged,
+                equality_constraints=eq,
+                inequality_constraints=ineq,
+                feasible_projection=feasible_projection,
+                n_starts=n_starts,
+                local_refine=local_refine,
+                n_refine=n_refine,
+                initial_designs=initial_designs,
+                seed=seed,
+            ),
+        )
+
     seed_design, scan_criterion, scan_fim_result = _scan_candidates(
         experiment, param_values, candidates, criterion, prior_fim, region
     )
@@ -808,6 +830,10 @@ def optimal_experiment(
                 "own. Pass a prior_fim from earlier experiments, or design a batch with "
                 "batch_optimal_experiment, so that the information can accumulate."
             )
+        ranked = singular_everywhere()
+        if ranked is not None:
+            _warn_if_singular(ranked.fim_result.fim, ranked.fim_result.parameter_names)
+            return ranked
         raise RuntimeError("No feasible design point found")
 
     if not constrained:
@@ -888,6 +914,12 @@ def optimal_experiment(
                 best_design, best_criterion, best_fim_result = fallback
 
     if best_design is None or best_fim_result is None:
+        # Only designs that break the constraints may identify every parameter.
+        if any(_is_feasible(c, eq, ineq) for c in candidates):
+            ranked = singular_everywhere()
+            if ranked is not None:
+                _warn_if_singular(ranked.fim_result.fim, ranked.fim_result.parameter_names)
+                return ranked
         raise RuntimeError(
             "No constraint-feasible design point found. Pass "
             "feasible_projection (e.g. a partial of project_to_simplex) to "
@@ -906,6 +938,56 @@ def optimal_experiment(
         criterion_value=best_criterion,
         target=resolved,
     )
+
+
+def _search_with_ridge(
+    experiment: Experiment,
+    param_values: dict[str, float],
+    design_bounds: dict[str, tuple[float, float]],
+    criterion: str,
+    prior_fim: np.ndarray | None,
+    target: ResolvedTarget | None,
+    search: Callable[[np.ndarray], DesignResult],
+) -> DesignResult | None:
+    """The D-optimal ``search`` where every design has a singular FIM, so all score ``-inf``.
+
+    The designs still differ in what they say about the parameters they do
+    identify, so ``search(prior)`` ranks them against a small ridge. The result
+    has the exact FIM. ``None`` if a ridge is not the remedy.
+    """
+    import warnings
+
+    prior = _ridged_prior(experiment, param_values, design_bounds, criterion, prior_fim, target)
+    if prior is None:
+        return None
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="the FIM at the optimal design")
+        found = search(prior)
+    fim_result = compute_fim(experiment, param_values, found.design, prior_fim=prior_fim)
+    return dataclasses.replace(
+        found, fim_result=fim_result, criterion_value=_evaluate_criterion(fim_result, criterion)
+    )
+
+
+def _ridged_prior(
+    experiment: Experiment,
+    param_values: dict[str, float],
+    design_bounds: dict[str, tuple[float, float]],
+    criterion: str,
+    prior_fim: np.ndarray | None,
+    region: Any,
+) -> np.ndarray | None:
+    """A prior that makes singular designs comparable by log det, or ``None``.
+
+    ``None`` if the prior is not singular, which also ends the recursion of a
+    search that calls itself with the result.
+    """
+    if criterion != DesignCriterion.D_OPTIMAL or _is_target(region):
+        return None
+    if prior_fim is not None and not numerically_singular(prior_fim):
+        return None
+    ridge = _selection_ridge(experiment, param_values, design_bounds)
+    return None if ridge is None else _selection_prior(prior_fim, ridge)
 
 
 def _branch_projection(
@@ -1007,6 +1089,11 @@ def _branch_guess(
     return lambda k: _best_value(fims[k], prior, criterion, region)
 
 
+# Added to the value of a branch where no design identifies every parameter, so
+# that it ranks behind every branch where one does.
+_SINGULAR_BRANCH = 1e9
+
+
 def _search_branches(
     experiment: Experiment,
     param_values: dict[str, float],
@@ -1030,6 +1117,15 @@ def _search_branches(
     failure: RuntimeError | None = None
     undefined: list[dict[str, float]] = []
 
+    ridge: np.ndarray | None = None
+
+    def ridged(found: DesignResult) -> float:
+        # Ranks the branches in which no design identifies every parameter.
+        nonlocal ridge
+        if ridge is None:
+            ridge = _selection_ridge(experiment, param_values, dict(design_bounds))
+        return -np.inf if ridge is None else log_det(found.fim_result.fim + ridge)
+
     def visit(k: int) -> float | None:
         nonlocal best, best_warnings, failure
         branch, witness = compiled.branches[k], compiled.witnesses[k]
@@ -1048,8 +1144,15 @@ def _search_branches(
                 if _fim_undefined(experiment, param_values, witness):
                     undefined.append(witness)
                 return None
-        if best is None or _is_better(found.criterion_value, best.criterion_value, criterion):
+        singular = found.criterion_value == -np.inf
+        if (
+            best is None
+            or _is_better(found.criterion_value, best.criterion_value, criterion)
+            or (singular and best.criterion_value == -np.inf and ridged(found) > ridged(best))
+        ):
             best, best_warnings = found, caught
+        if singular:
+            return _SINGULAR_BRANCH - ridged(found)
         return -found.criterion_value if _is_maximization(criterion) else found.criterion_value
 
     guess = _branch_guess(
@@ -2466,7 +2569,7 @@ def _settle(
     # Too few runs to estimate everything: compare them with a ridge, as the picks were.
     start = total(designs)
     ridge = None
-    if not _is_target(region) and np.linalg.matrix_rank(start) < len(start):
+    if not _is_target(region) and numerically_singular(start):
         ridge = _selection_ridge(experiment, param_values, compiled.bounds)
     sign = -1.0 if _is_maximization(criterion) else 1.0
 
@@ -2533,7 +2636,7 @@ def _selection_prior(running: np.ndarray | None, ridge: np.ndarray | None) -> np
         return running
     if running is None:
         return ridge
-    if np.linalg.matrix_rank(running) < running.shape[0]:
+    if numerically_singular(running):
         return running + ridge
     return running
 
@@ -2765,6 +2868,44 @@ def _promising_shares(
 
 
 def _joint_batch(
+    experiment: Experiment,
+    param_values: dict[str, float],
+    design_bounds: dict[str, tuple[float, float]],
+    n_experiments: int,
+    *,
+    criterion: str,
+    prior_fim: np.ndarray | None,
+    region: "DesignRegion | None" = None,
+    **options: Any,
+) -> BatchDesignResult:
+    """Joint batch, ranked against a ridge if no batch identifies every parameter."""
+
+    def search(prior: np.ndarray | None) -> BatchDesignResult:
+        return _joint_over_branches(
+            experiment,
+            param_values,
+            design_bounds,
+            n_experiments,
+            criterion=criterion,
+            prior_fim=prior,
+            region=region,
+            **options,
+        )
+
+    try:
+        return search(prior_fim)
+    except RuntimeError:
+        ridged = _ridged_prior(
+            experiment, param_values, design_bounds, criterion, prior_fim, region
+        )
+        if ridged is None:
+            raise
+    found = search(ridged)
+    exact = _batch_result(found, found.designs, found.fim_results, criterion, prior_fim, region)
+    return dataclasses.replace(exact, per_round_criterion=None)
+
+
+def _joint_over_branches(
     experiment: Experiment,
     param_values: dict[str, float],
     design_bounds: dict[str, tuple[float, float]],

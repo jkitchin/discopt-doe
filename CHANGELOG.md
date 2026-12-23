@@ -78,6 +78,17 @@ Constraints
   constrained search projected its starting points, or in the final polish of the
   E and ME criteria.
 
+Singular designs
+- A design that cannot estimate every parameter now always has log det `-inf`. The test
+  was the sign of the determinant, which is round-off for such a design, so some of them
+  got a finite value, and which ones depended on the platform. `explore_design_space`
+  could miss its "singular at every grid point" warning and return such a point as the
+  best one, and `design_efficiencies` could give a small positive efficiency.
+- When no design can estimate every parameter, the D-optimal searches return the design
+  that says most about what can be estimated, with criterion `-inf` and the singular
+  warning. Round-off chose it before, or the search failed with "No feasible design
+  point found".
+
 Classical analysis
 - `effects_estimates` reports least-squares effects and standard errors, so missing
   runs or unequal replication no longer produce spurious significant effects (losing
