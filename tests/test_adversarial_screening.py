@@ -265,3 +265,18 @@ def test_smaller_the_better_warns_on_negative():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         signal_to_noise([1.0, 2.0], "smaller")
+
+
+def test_lenth_pse_undefined_when_most_effects_are_exactly_zero():
+    import math
+    import warnings as _w
+
+    from discopt.doe.screening import lenth_pse
+
+    with _w.catch_warnings(record=True) as rec:
+        _w.simplefilter("always")
+        res = lenth_pse([0.0, 0.0, 0.0, 0.0, 1.0, 5.0])
+    assert math.isnan(res.pse) and math.isnan(res.margin_of_error)
+    assert any("undefined" in str(w.message) for w in rec)
+    # ordinary inputs are unchanged
+    assert lenth_pse([0.1, -0.2, 0.15, 3.0, -0.05, 0.12]).pse > 0

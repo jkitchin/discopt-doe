@@ -802,6 +802,21 @@ def lenth_pse(effects: Sequence[float], *, alpha: float = 0.05) -> LenthResult:
     s0 = 1.5 * float(np.median(c))
     trimmed = c[c < 2.5 * s0]
     pse = 1.5 * float(np.median(trimmed)) if trimmed.size else 0.0
+    if not pse > 0.0:
+        # More than half the effects are exactly zero (or all are): the median
+        # carries no noise information, and a PSE of 0 would declare every
+        # non-zero effect significant. Report "undefined" instead.
+        import warnings
+
+        warnings.warn(
+            "Lenth's PSE is undefined: more than half of the effects are exactly zero, "
+            "so their median says nothing about the noise. The PSE and margins are NaN; "
+            "replicate runs to get an error estimate.",
+            UserWarning,
+            stacklevel=2,
+        )
+        nan = float("nan")
+        return LenthResult(nan, nan, nan)
     d = m / 3.0
     me = float(stats.t.ppf(1.0 - alpha / 2.0, d)) * pse
     gamma = (1.0 + (1.0 - alpha) ** (1.0 / m)) / 2.0
