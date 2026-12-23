@@ -1,0 +1,122 @@
+"""Regression tests for adversarial findings in discrimination / optimize / surrogate /
+exploration (sequential area)."""
+
+from __future__ import annotations
+
+import os
+import warnings
+
+os.environ.setdefault("JAX_PLATFORMS", "cpu")
+os.environ.setdefault("JAX_ENABLE_X64", "1")
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt.estimate import Experiment, ExperimentModel
+
+from discopt.doe import (
+    DiscriminationCriterion,
+    discriminate_design,
+    evaluate_discrimination_criterion,
+)
+
+
+class _Power(Experiment):
+    """y = a * x**k with measurement error sigma."""
+
+    def __init__(self, k: int, sigma: float = 0.5):
+        self.k, self.sigma = k, sigma
+
+    def create_model(self, **kw):
+        m = dm.Model(f"pow{self.k}")
+        a = m.continuous("a", lb=0.1, ub=5.0)
+        x = m.continuous("x", lb=0.0, ub=2.0)
+        y = a * x if self.k == 1 else a * x * x
+        return ExperimentModel(m, {"a": a}, {"x": x}, {"y": y}, {"y": self.sigma})
+
+
+LIN_QUAD = {"lin": _Power(1, 5.0), "quad": _Power(2, 5.0)}
+PE = {"lin": {"a": 1.0}, "quad": {"a": 1.0}}
+
+
+# ── 1. Buzzi-Ferraris must not reward agreement ─────────────────────────
+
+
+@pytest.mark.parametrize("prior", [None, {"lin": np.array([[0.2]]), "quad": np.array([[0.68]])}])
+def test_bf_picks_where_models_disagree(prior):
+    """y=a·x vs y=a·x²: the models agree at x=0 (both 0) and differ most at x=2."""
+    at0 = evaluate_discrimination_criterion(
+        LIN_QUAD, PE, {"x": 0.0}, criterion=DiscriminationCriterion.BF, prior_fims=prior
+    )
+    at2 = evaluate_discrimination_criterion(
+        LIN_QUAD, PE, {"x": 2.0}, criterion=DiscriminationCriterion.BF, prior_fims=prior
+    )
+    assert at0 == pytest.approx(0.0, abs=1e-12)
+    assert at2 > at0
+    r = discriminate_design(
+        LIN_QUAD,
+        PE,
+        {"x": (0.0, 2.0)},
+        criterion=DiscriminationCriterion.BF,
+        prior_fims=prior,
+        seed=0,
+    )
+    assert r.design["x"] == pytest.approx(2.0, abs=1e-3)
+
+
+def test_identical_models_score_zero_for_every_criterion():
+    exps = {"a": _Power(1, 0.05), "b": _Power(1, 0.05)}
+    pe = {"a": {"a": 1.0}, "b": {"a": 1.0}}
+    prior = {"a": np.array([[4.0]]), "b": np.array([[4.0]])}
+    for crit in (
+        DiscriminationCriterion.HR,
+        DiscriminationCriterion.BF,
+        DiscriminationCriterion.BH,
+        DiscriminationCriterion.MI,
+    ):
+        for pf in (None, prior):
+            v = evaluate_discrimination_criterion(
+                exps, pe, {"x": 1.5}, criterion=crit, prior_fims=pf, seed=0
+            )
+            assert v == pytest.approx(0.0, abs=1e-9), (crit, pf)
+
+
+def test_prediction_covariance_is_prior_based_and_reported():
+    """V comes from the prior FIM; without one it is 0, never the run's own FIM."""
+    r = discriminate_design(LIN_QUAD, PE, {"x": (0.0, 2.0)}, seed=0)
+    for V in r.prediction_covariances.values():
+        np.testing.assert_array_equal(V, np.zeros((1, 1)))
+    assert any("prior_fims" in w for w in r.warnings)
+
+    prior = {"lin": np.array([[0.2]]), "quad": np.array([[0.68]])}
+    r = discriminate_design(LIN_QUAD, PE, {"x": (0.0, 2.0)}, prior_fims=prior, seed=0)
+    x = r.design["x"]
+    assert r.prediction_covariances["lin"][0, 0] == pytest.approx(x**2 / 0.2)
+    assert r.prediction_covariances["quad"][0, 0] == pytest.approx(x**4 / 0.68)
+    assert not any("prior_fims" in w for w in r.warnings)
+
+
+def test_bf_warns_when_no_run_can_discriminate():
+    """BF's rule: discrimination needs max T > number of responses."""
+    r = discriminate_design(
+        LIN_QUAD, PE, {"x": (0.0, 2.0)}, criterion=DiscriminationCriterion.BF, seed=0
+    )
+    assert any("does not exceed the number of responses" in w for w in r.warnings)
+    sharp = {"lin": _Power(1, 0.05), "quad": _Power(2, 0.05)}
+    r = discriminate_design(sharp, PE, {"x": (0.0, 2.0)}, criterion=DiscriminationCriterion.BF)
+    assert not any("does not exceed" in w for w in r.warnings)
+
+
+def test_mi_is_within_its_bounds_and_zero_priors_are_quiet():
+    sharp = {"lin": _Power(1, 0.05), "quad": _Power(2, 0.05)}
+    mi = evaluate_discrimination_criterion(
+        sharp, PE, {"x": 2.0}, criterion=DiscriminationCriterion.MI, seed=0
+    )
+    assert 0.0 <= mi <= np.log(2) + 1e-12
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for crit in (DiscriminationCriterion.MI, DiscriminationCriterion.JR):
+            v = evaluate_discrimination_criterion(
+                sharp, PE, {"x": 2.0}, criterion=crit, model_priors={"lin": 1, "quad": 0}, seed=0
+            )
+            assert v == pytest.approx(0.0, abs=1e-8)
