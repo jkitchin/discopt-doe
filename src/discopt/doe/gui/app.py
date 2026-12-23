@@ -196,6 +196,11 @@ def _rename_columns(
                 if s.get("name") in input_renames:
                     s["name"] = input_renames[s["name"]]
             row[1].value = json.dumps(specs, sort_keys=True)
+        elif key == "constraints" and val:
+            from discopt.doe.constraints import rename_in_spec
+
+            names = {**input_renames, **dict([response_rename] if response_rename else [])}
+            row[1].value = json.dumps(rename_in_spec(json.loads(val), names))
         elif key == "response_name" and response_rename and val == response_rename[0]:
             row[1].value = response_rename[1]
         elif key == "responses" and val and response_rename:
@@ -958,6 +963,7 @@ def _sidebar_new() -> None:
     )
     try:
         target_spec = _target_inputs(st.sidebar, "new")
+        constraints = _constraint_inputs(st.sidebar, "new")
     except DoEError as e:
         # Never fall back to an all-parameter design the user did not ask for:
         # no Generate button until the target parses.
@@ -1007,6 +1013,7 @@ def _sidebar_new() -> None:
             degree=int(degree) if degree is not None else None,
             mixture_total=mixture_total,
             target=target_spec,
+            **constraints,
         )
         try:
             with st.spinner("Solving optimal design..."):
@@ -1374,6 +1381,7 @@ def _sidebar_new_optimize() -> None:
         ),
     )
 
+    constraints = _constraint_inputs(st.sidebar, "new_optimize")
     seed = st.sidebar.number_input("Random seed", value=42, step=1)
     output_dir, output_name = _output_path_picker()
     output_path = str(Path(output_dir) / output_name)
@@ -1406,13 +1414,16 @@ def _sidebar_new_optimize() -> None:
             optimize_criterion=criterion,
             optimize_surrogate=surrogate,
             optimize_acquisition=acquisition,
+            **constraints,
         )
         try:
             with st.spinner("Sobol-sampling the seed batch..."):
-                do_new(params)
+                out = do_new(params)
         except (DoEError, ValueError) as e:
             st.sidebar.error(str(e))
             return
+        for w in out.get("warnings") or []:
+            _flash(w, "warning")
         _set_workbook(out_path)
         st.rerun()
 
@@ -1590,6 +1601,7 @@ def _main_pane() -> None:
     else:
         _fit_panel(path, status)
         _target_panel(status)
+        _constraints_panel(status)
         _extend_panel(path, status)
         if template == "doehlert":
             _doehlert_panel(path, status)
@@ -1652,6 +1664,46 @@ def _target_inputs(
         help="Tolerances are fractions of each target's value (0.05 = 5 %).",
     )
     return target_spec_from_text(text, tol, rel)
+
+
+_CONSTRAINT_HELP = (
+    "Limits every new run keeps to, one per line:\n\n"
+    "- `3*A + 12*B <= 50`: a limit on the settings, for example a cost\n"
+    "- `cost: 10 <= 3*A + 12*B <= 50`: the same, with a name and both sides\n"
+    "- `3*A + 12*B <= 400 (batch)`: on the total of the runs designed together\n"
+    "- `y >= 200` or `y >= 200 (confidence 0.95)`: on a response\n"
+    "- `not together: A, B`: at most one of them above zero; "
+    "`(absent: up to 0.1)` allows a trace"
+)
+
+
+def _constraint_inputs(container: Any, key: str, stored: list[str] | None = None) -> dict[str, Any]:
+    """The constraints box, as the ``constraints`` / ``clear_constraints`` parameters.
+
+    ``stored`` is what the workbook holds: it is shown for editing, unchanged
+    text keeps it and an emptied box clears it.
+    """
+    from discopt.doe.cli import constraints_from_text
+
+    text = "\n".join(stored or [])
+    box = container.expander("Constraints on the runs (optional)", expanded=bool(stored))
+    # The stored text is part of the key: another workbook, or constraints
+    # changed elsewhere, must not be overridden by what this box held before.
+    given = constraints_from_text(
+        box.text_area(
+            "Constraints", value=text, key=f"{key}_constraints_{text}", help=_CONSTRAINT_HELP
+        )
+    )
+    if stored is None or given == stored:
+        return {"constraints": given if stored is None else None}
+    return {"constraints": given, "clear_constraints": given is None and bool(stored)}
+
+
+def _constraints_panel(status: dict[str, Any]) -> None:
+    """The constraints stored in the workbook."""
+    if status.get("constraints"):
+        st.markdown("### Constraints on the runs")
+        st.markdown("\n".join(f"- `{c}`" for c in status["constraints"]))
 
 
 def _describe_spec(spec: dict[str, Any]) -> str:
@@ -2234,6 +2286,7 @@ def _optimize_panel(path: str, status: dict[str, Any]) -> None:
     can_run = surrogate_choice != "custom (sklearn import)" or (
         custom_path and custom_kwargs is not None
     )
+    constraints = _constraint_inputs(st, "optimize", status.get("constraints") or [])
     if st.button(
         "Recommend next batch",
         type="primary",
@@ -2253,6 +2306,7 @@ def _optimize_panel(path: str, status: dict[str, Any]) -> None:
             acquisition_kwargs=acq_kwargs or None,
             custom_surrogate_path=custom_path,
             custom_surrogate_kwargs=custom_kwargs,
+            **constraints,
         )
         if surrogate_choice == "response-surface":
             params.surrogate = "response-surface"
@@ -2264,6 +2318,8 @@ def _optimize_panel(path: str, status: dict[str, Any]) -> None:
             st.error(str(e))
             return
         st.session_state["last_optimize_result"] = out
+        for w in out.get("warnings") or []:
+            _flash(w, "warning")
         _flash(f"Appended {len(out['next_designs'])} new pending runs.", "success")
         st.rerun()
 
@@ -2282,6 +2338,8 @@ def _optimize_panel(path: str, status: dict[str, Any]) -> None:
         inc_x = out.get("incumbent_x")
         if inc_x:
             st.caption("Incumbent x: " + ", ".join(f"{k}={v:.4g}" for k, v in inc_x.items()))
+        elif out.get("constraints"):
+            st.caption("No completed run satisfies the constraints yet.")
         next_df = pd.DataFrame(out.get("next_designs", []))
         if not next_df.empty:
             st.dataframe(next_df, width="stretch", hide_index=True)
@@ -2323,6 +2381,8 @@ def _optimize_history_plot(path: str, status: dict[str, Any], input_names: list[
     ax.set_title("Convergence so far")
     ax.legend()
     st.pyplot(fig, clear_figure=True)
+    if status.get("constraints"):
+        st.caption("The curve counts every run, also one that breaks a constraint.")
 
     if len(input_names) == 1 and len(completed) >= 3:
         _plot_surrogate_1d(completed, input_names[0], response, status)
@@ -2660,6 +2720,7 @@ def _extend_panel(path: str, status: dict[str, Any]) -> None:
             # An empty box must not quietly keep the old target.
             st.error("Enter the new target, or choose 'clear' to design for all parameters.")
             return
+    constraints = _constraint_inputs(st, "extend", status.get("constraints") or [])
     if st.button(f"Append {int(n)} run(s)", type="primary", key="extend_btn"):
         try:
             with st.spinner("Solving next-batch design..."):
@@ -2671,6 +2732,7 @@ def _extend_panel(path: str, status: dict[str, Any]) -> None:
                         batch_strategy=strategy,
                         target=target_spec,
                         clear_target=target_mode == "clear",
+                        **constraints,
                     )
                 )
         except (DoEError, ValueError, RuntimeError) as e:

@@ -357,3 +357,28 @@ def test_best_point_treats_non_finite_as_worst():
     )
     assert res.best_point("log_det_fim")["x"] == 2.0
     assert res.best_point("condition_number")["x"] == 3.0
+
+
+# ── 2b. model_based_optimize_round's pool folds in failures the same way ──
+
+
+def test_model_based_pool_pick_is_offset_invariant():
+    from discopt.doe.acquisition import expected_improvement, upper_confidence_bound
+    from discopt.doe.model_based import _Pool
+
+    X = np.linspace(0, 1, 5).reshape(-1, 1)
+    p_feasible = np.array([0.9, 0.6, 0.52, 0.3, 0.1])
+    ucb = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    picks = []
+    for off in (0.0, 100.0, -100.0):
+        pool = _Pool(X, ["x"], None, p_feasible, 1)
+        picks.append(pool.pick(ucb + off, lambda: ucb, upper_confidence_bound))
+    # The likely failures (P < 0.5) are dropped; the best of the rest wins, whatever the offset.
+    assert picks == [2, 2, 2]
+    # EI is weighted by P(feasible): 1.5 * 0.9 beats 2.0 * 0.52.
+    pool = _Pool(X, ["x"], None, p_feasible, 1)
+    ei = np.array([1.5, 0.1, 2.0, 4.0, 5.0])
+    assert pool.pick(ei, lambda: ucb, expected_improvement) == 0
+    # Everything likely to fail: take the most likely to work.
+    pool = _Pool(X, ["x"], None, np.array([0.1, 0.4, 0.2, 0.3, 0.05]), 1)
+    assert pool.pick(ucb, lambda: ucb, upper_confidence_bound) == 1

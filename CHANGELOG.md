@@ -7,11 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-An adversarial review of 0.9.1 found inputs and situations where the package gave a
-wrong answer that looked normal, or silently did something other than what the user
-asked. Every item below has a regression test.
+### Added
+- Constraints on the runs, stated as data (#97). `constraints=[...]` takes three kinds:
+  - `Limit("3*A + 12*B", upper=50)` bounds a known function of the settings, per run
+    or, with `over="batch"`, as a total over the runs designed together.
+  - `ResponseLimit("viscosity", lower=200, confidence=0.95)` bounds a response. With
+    `confidence`, a run is kept only if the prediction meets the limit with that
+    probability, given how well the data determine the parameters.
+  - `NotTogether("A", "B")` allows at most one of its factors per run, the others
+    being exactly zero (or within `tol=`). Runs of one batch may use different factors.
+
+  Results list `active_constraints` for each run and `batch_constraints`. Constraints
+  that no run can satisfy raise an error naming the ones that conflict.
+- `constraints=` works in optimal, batch, sequential, robust, linear, exchange and
+  trade-off designs, in model discrimination, in certificates, and in both optimize
+  rounds. In `optimize_round` a `ResponseLimit` names a measured column: a second
+  surrogate learns it, and runs that break a constraint never count as the best so far.
+- `discopt doe new`, `extend` and `optimize` take `--constraint TEXT` (repeatable),
+  e.g. `"cost: 3*A + 12*B <= 50"`, `"not together: A, B"` or
+  `"viscosity >= 200 (confidence 0.95)"`. The workbook stores the constraints, later
+  rounds reuse them, and `--clear-constraints` drops them. The GUI and the browser app
+  have a box for the same text. `parse_constraint`, `constraints_to_spec` and
+  `constraints_from_spec` convert them in Python.
+- A notebook, *Designing with constraints*, and a section in *Choosing a design*.
+- `experiment_region(constraints=)`, also used for the default region of the I and G
+  criteria when `constraints` is given, so that they only count predictions at
+  allowed runs.
 
 ### Fixed
+
+Most of these come from an adversarial review of 0.9.1, which looked for inputs where
+the package gave a wrong answer that looked normal, or silently did something other
+than what the user asked. Each of those fixes has a regression test.
+
+Constraints
+- `batch_optimal_experiment` with callable constraints could return runs that break
+  them: `strategy="penalized"` ignored them when choosing among the candidates, and
+  `strategy="joint"` could keep an infeasible starting batch.
+- An input fixed by equal lower and upper bounds could move off that value when a
+  constrained search projected its starting points, or in the final polish of the
+  E and ME criteria.
 
 Classical analysis
 - `effects_estimates` reports least-squares effects and standard errors, so missing
@@ -103,7 +138,8 @@ Sequential design, discrimination and surrogates
   replicates: the new `initial_runs=` attaches each run's design, and the response-keyed
   form warns.
 - `optimize_round` with infeasible runs gives the same recommendation when a constant
-  is added to the response (UCB, LCB, steepest ascent).
+  is added to the response (UCB, LCB, steepest ascent); so do its `ResponseLimit` screen and
+  `model_based_optimize_round`.
 - Expected improvement is never negative and no longer overflows at tiny sigma.
 - The "response-surface" surrogate's latent sigma no longer includes observation noise.
 - The "gp" preset fits inputs in any units (length-scale bounds are relative to each

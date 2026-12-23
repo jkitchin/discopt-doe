@@ -567,6 +567,16 @@ class Workbook:
         """Store (or with ``None`` clear) the design target that `extend` reuses."""
         self._set_metadata("target", json.dumps(dict(spec)) if spec else "")
 
+    def constraints_spec(self) -> list[dict[str, Any]]:
+        """The constraints on the runs (see :func:`discopt.doe.constraints_from_spec`)."""
+        raw = self.metadata().get("constraints")
+        spec: list[dict[str, Any]] = json.loads(raw) if raw else []
+        return spec
+
+    def set_constraints_spec(self, spec: Sequence[Mapping[str, Any]] | None) -> None:
+        """Store (or with ``None`` clear) the constraints `extend` and `optimize` keep to."""
+        self._set_metadata("constraints", json.dumps([dict(c) for c in spec]) if spec else "")
+
     def set_target_profile_cache(self, entry: Mapping[str, Any] | None) -> None:
         """Store the last ``status --profile`` result with the key it is valid for."""
         self._set_metadata("target_profile_cache", json.dumps(dict(entry)) if entry else "")

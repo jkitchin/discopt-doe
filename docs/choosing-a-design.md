@@ -479,6 +479,32 @@ there are parameters, and it can stop as soon as they meet a tolerance. See
 <notebooks/targeted-design-example>`. On the command line, use `--target`,
 `--target-expr`, `--target-response` and `--tolerance`.
 
+**Not every run is allowed.** A run may not cost too much, a viscosity has to
+stay in range, or two reagents must never meet. State these as constraints and the
+search keeps to them:
+
+- a limit on a function of the settings: `"cost: 3*A + 12*B <= 50"`, or
+  `"3*A + 12*B <= 400 (batch)"` for all runs together;
+- a limit on a response: `"viscosity >= 200"`, or, once there are data,
+  `"viscosity >= 200 (confidence 0.95)"` to keep a margin for what the model does
+  not know yet;
+- `"not together: A, B"`: at most one of them in a run, the other exactly zero.
+
+```bash
+discopt doe new linear -o runs.xlsx --n 8 --response y \
+    --input A:0:10 --input B:0:4 --error 0.1 \
+    --constraint "cost: 3*A + 12*B <= 50" --constraint "not together: A, B"
+```
+
+Two factors that are never together have no measurable interaction, so a model
+with an `A*B` term cannot be fitted then; `doe new` warns about it.
+
+The workbook remembers them for `extend` and `optimize`. Constraints need a design
+that is *searched for*: the optimal-design templates, your own model, or `optimize`.
+Fixed designs (factorial, Latin square, central composite, space-filling) choose their
+runs in advance and refuse them. For proportions that sum to a total, use a mixture
+template instead. See {doc}`notebooks/designing-with-constraints`.
+
 **Two rival models.** When the question is *which* model rather than *what
 parameters*, design for the condition where the models disagree most relative
 to their prediction uncertainty {cite:p}`hunter1965,buzzi-ferraris-1984`. See

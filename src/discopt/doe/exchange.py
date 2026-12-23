@@ -43,6 +43,13 @@ from discopt.doe.linear_design import (
     is_maximized,
     normalize_criterion,
 )
+from discopt.doe.constraints import (
+    LIMIT_TOL,
+    CompiledConstraints,
+    Constraint,
+    as_list,
+    compile_constraints,
+)
 from discopt.doe._seed import IntSeedLike, normalize_seed
 
 __all__ = [
@@ -79,6 +86,10 @@ class ExchangeDesignResult:
     n_sweeps : int
         Exchange sweeps used by the best restart.
     parameter_names : list of str
+    active_constraints : list of list of str, or None
+        For each run, the ``constraints`` that restrict it. None when none were given.
+    batch_constraints : list of str, or None
+        Each limit on the whole batch, with the total reached.
     """
 
     designs: list[Any]
@@ -89,6 +100,8 @@ class ExchangeDesignResult:
     model_rows: np.ndarray
     n_sweeps: int
     parameter_names: list[str] = field(default_factory=list)
+    active_constraints: list[list[str]] | None = None
+    batch_constraints: list[str] | None = None
 
     @property
     def n_experiments(self) -> int:
@@ -253,6 +266,7 @@ def candidate_exchange_design(
     n_starts: int = 10,
     max_sweeps: int = 100,
     seed: IntSeedLike = 0,
+    constraints: Constraint | Sequence[Constraint] | None = None,
 ) -> ExchangeDesignResult:
     """Choose ``n`` runs from a finite candidate list by point exchange.
 
@@ -288,6 +302,12 @@ def candidate_exchange_design(
         Whether a candidate may be chosen more than once (replication).
     n_starts, max_sweeps, seed
         Random restarts, a cap on sweeps per restart, and the seed.
+    constraints : Limit, NotTogether or a list of them, optional
+        Constraints given as data (see :mod:`discopt.doe.constraints`), on the
+        numeric factors of the candidates. Candidates that break one are left
+        out, also of the default region for I and G; ``indices`` still count in
+        the list you gave. A limit with ``over="batch"`` holds for the total of
+        the ``n`` runs chosen.
 
     Returns
     -------
@@ -311,8 +331,28 @@ def candidate_exchange_design(
     n = int(n)
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}")
+    kept = np.arange(m)
+    compiled: CompiledConstraints | None = None
+    if as_list(constraints):
+        settings = _numeric_settings(items, input_names)
+        compiled = compile_constraints(constraints, _ranges(settings), n_runs=n)
+        assert compiled is not None
+        kept = np.flatnonzero(compiled.per_run().mask(_matrix(settings, compiled.names)))
+        if not len(kept):
+            labels = "; ".join(str(c) for c in compiled.constraints)
+            raise ValueError(f"no candidate satisfies the constraints: [{labels}]")
+        items = [items[i] for i in kept]
+        if model_rows is not None:
+            if len(model_rows) != m:
+                raise ValueError(f"model_rows has {len(model_rows)} rows for {m} candidates")
+            model_rows = np.asarray(model_rows, dtype=np.float64)[kept]
+        m = len(items)
     if not allow_repeats and n > m:
-        raise ValueError(f"cannot choose {n} distinct runs from {m} candidates")
+        allowed = "" if compiled is None else " that satisfy the constraints"
+        raise ValueError(f"cannot choose {n} distinct runs from {m} candidates{allowed}")
+    budget: _Budget | None = None
+    if compiled is not None and compiled.batch_limits:
+        budget = _Budget(compiled, _matrix(_numeric_settings(items, input_names), compiled.names))
 
     if model_rows is not None:
         Fc = np.asarray(model_rows, dtype=np.float64)
@@ -362,6 +402,8 @@ def candidate_exchange_design(
     best: tuple[float, list[int], int] | None = None
     for _ in range(max(1, int(n_starts))):
         idx = list(rng.choice(m, size=n, replace=bool(allow_repeats) or n > m))
+        if budget is not None and not budget.repair(idx, rng, bool(allow_repeats)):
+            continue
         sweeps = 0
         for stage in dict.fromkeys([D_OPTIMAL if crit == G_OPTIMAL else crit, crit]):
             for _sweep in range(int(max_sweeps)):
@@ -383,6 +425,8 @@ def candidate_exchange_design(
                     if not allow_repeats:
                         taken = set(idx) - {idx[i]}
                         gains = np.where(np.isin(np.arange(m), list(taken)), -np.inf, gains)
+                    if budget is not None:
+                        gains = np.where(budget.excess(idx, i) <= LIMIT_TOL, gains, -np.inf)
                     j = int(np.argmax(gains))
                     if j != idx[i] and gains[j] > _min_gain(use, M, region_obj, W):
                         idx[i] = j
@@ -394,18 +438,30 @@ def candidate_exchange_design(
         if best is None or score > best[0]:
             best = (score, list(idx), sweeps)
 
-    assert best is not None
+    if best is None:
+        assert compiled is not None
+        labels = "; ".join(str(c) for c in compiled.batch_limits)
+        raise ValueError(f"found no {n} candidates that together satisfy [{labels}]")
     score, idx, sweeps = best
     M = prior + Fs[idx].T @ Fs[idx]
+    chosen = [items[i] for i in idx]
+    active = batch = None
+    if compiled is not None:
+        runs = _numeric_settings(chosen, input_names)
+        alone = compiled.per_run()
+        active = [alone.active(d) for d in runs]
+        batch = compiled.batch_report(runs) or None
     return ExchangeDesignResult(
-        designs=[items[i] for i in idx],
-        indices=[int(i) for i in idx],
+        designs=chosen,
+        indices=[int(kept[i]) for i in idx],
         joint_fim=M,
         criterion_value=evaluate_criterion(M, crit, region=region_obj),
         criterion=crit,
         model_rows=Fc[idx],
         n_sweeps=sweeps,
         parameter_names=list(parameter_names) if parameter_names is not None else [],
+        active_constraints=active,
+        batch_constraints=batch,
     )
 
 
@@ -433,6 +489,79 @@ def _min_gain(
     if not np.isfinite(current) or current <= 0:
         return 0.0
     return 1e-10 * current
+
+
+def _numeric_settings(
+    items: Sequence[Any], input_names: Sequence[str] | None
+) -> list[dict[str, float]]:
+    """The numeric factors of each candidate; a text level is not one."""
+    out = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            values = np.atleast_1d(np.asarray(item, dtype=np.float64))
+            if input_names is None or len(input_names) != len(values):
+                raise ValueError(
+                    "constraints need to know the factors: give the candidates as mappings, or "
+                    "input_names= with one name per column"
+                )
+            item = dict(zip(input_names, values))
+        out.append(
+            {
+                str(k): float(v)
+                for k, v in item.items()
+                if isinstance(v, (int, float, np.number)) and not isinstance(v, bool)
+            }
+        )
+    return out
+
+
+def _ranges(settings: Sequence[Mapping[str, float]]) -> dict[str, tuple[float, float]]:
+    """The range of every factor that all the candidates have."""
+    return {
+        k: (min(s[k] for s in settings), max(s[k] for s in settings))
+        for k in (settings[0] if settings else ())
+        if all(k in s for s in settings)
+    }
+
+
+def _matrix(settings: Sequence[Mapping[str, float]], names: Sequence[str]) -> np.ndarray:
+    return np.array([[s[k] for k in names] for s in settings], dtype=np.float64)
+
+
+class _Budget:
+    """The limits on the whole batch, for runs picked from a candidate list."""
+
+    def __init__(self, compiled: CompiledConstraints, X: np.ndarray) -> None:
+        totals = compiled.batch_totals()
+        self.values = np.stack([np.asarray(f(X), dtype=np.float64) for f, _ in totals], axis=1)
+        self.lower = np.array([-np.inf if c.lower is None else c.lower for _, c in totals])
+        self.upper = np.array([np.inf if c.upper is None else c.upper for _, c in totals])
+        ends = np.abs(np.stack([self.lower, self.upper]))
+        self.scale = np.maximum(np.max(np.where(np.isfinite(ends), ends, 0.0), axis=0), 1e-12)
+
+    def excess(self, idx: Sequence[int], i: int) -> np.ndarray:
+        """By how much the limits are broken, for each candidate in place of run ``i``."""
+        rest = self.values[[k for j, k in enumerate(idx) if j != i]].sum(axis=0)
+        total = rest + self.values
+        broken = np.maximum(self.lower - total, total - self.upper) / self.scale
+        out = np.sum(np.maximum(broken, 0.0), axis=1)
+        return np.where(np.isfinite(out), out, np.inf)
+
+    def repair(self, idx: list[int], rng: np.random.Generator, allow_repeats: bool) -> bool:
+        """Swap runs, in place, until the batch satisfies the limits; False if it never does."""
+        for _ in range(20 * len(idx)):
+            table = np.stack([self.excess(idx, i) for i in range(len(idx))])
+            now = table[0, idx[0]]
+            if now <= LIMIT_TOL:
+                return True
+            if not allow_repeats:
+                table[:, idx] = np.inf
+            least = float(table.min())
+            if not least < now:
+                return False
+            i, j = rng.choice(np.argwhere(table <= max(least, LIMIT_TOL)))
+            idx[int(i)] = int(j)
+        return False
 
 
 def _g_gains(

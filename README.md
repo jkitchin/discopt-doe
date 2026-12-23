@@ -181,6 +181,25 @@ GUI and the browser app take targets too. See
 [Targeted design](docs/targeted-design.md) and the
 [worked example](docs/notebooks/targeted-design-example.ipynb).
 
+Keep every run within limits: a cost, a viscosity, two reagents that must not meet:
+
+```python
+from discopt.doe import Limit, NotTogether, ResponseLimit
+
+batch = batch_optimal_experiment(
+    experiment, theta, {"A": (0, 10), "B": (0, 5)}, 4,
+    constraints=[
+        Limit("3*A + 12*B", upper=50, name="cost"),
+        ResponseLimit("viscosity", lower=40),
+        NotTogether("A", "B"),
+    ],
+)
+```
+
+On the command line the same is `--constraint "cost: 3*A + 12*B <= 50"`, and the
+workbook remembers it. See
+[Designing with constraints](docs/notebooks/designing-with-constraints.ipynb).
+
 Identifiability diagnostics before you spend beam time:
 
 ```python

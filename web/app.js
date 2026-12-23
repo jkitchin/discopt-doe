@@ -370,6 +370,11 @@ const OPTION_SPECS = {
   },
   tolerances: { label: "Target tolerances (name=SE, ...)", type: "text", value: "" },
   relative_precision: { label: "Tolerances relative to the value", type: "check", value: false },
+  constraints: {
+    label: "Constraints (optional): cost: 3*A + 12*B <= 50; not together: A, B",
+    type: "text",
+    value: "",
+  },
   reduction: { label: "Reduction (keep 1/R of the runs)", type: "number", value: 2, min: 2 },
   subsets: { label: "Subsets to run (e.g. 0 or 0, 1)", type: "text", value: "0" },
   array: { label: "Array (blank = smallest that fits, e.g. L9)", type: "text", value: "" },
@@ -729,6 +734,10 @@ async function generate() {
         ? ` · inner array <strong>${escapeHtml(out.inner_array)}</strong>` +
           (out.outer_array ? ` × outer <strong>${escapeHtml(out.outer_array)}</strong>` : "")
         : "") +
+      // How many runs sit on each constraint, and the totals over the batch.
+      constraintSummary(out)
+        .map((line) => `<br><span class="hint">${escapeHtml(line)}</span>`)
+        .join("") +
       (out.warnings ?? [])
         .map((w) => `<br><span class="hint">⚠ ${escapeHtml(w)}</span>`)
         .join("");
@@ -909,6 +918,21 @@ function showProblem(title, fixes = [], err = null) {
     pre.textContent = err.detail.trim().split("\n").slice(-4).join("\n");
     box.appendChild(pre);
   }
+}
+
+/** One line per constraint of a design: how many runs it restricts. */
+function constraintSummary(out) {
+  const active = out.active_constraints ?? [];
+  const batch = out.batch_constraints ?? [];
+  return (out.constraints ?? [])
+    .filter((c) => !batch.some((b) => b.startsWith(`${c}; `)))
+    .map((c) => {
+      const n = active.filter((run) =>
+        run.some((a) => a === c || a.startsWith(`${c}; `)),
+      ).length;
+      return `Constraint ${c}: ${n} of ${out.new_run_ids.length} runs restricted by it`;
+    })
+    .concat(batch.map((b) => `Constraint ${b}`));
 }
 
 /** The campaign's design target against its tolerances, after a fit. */

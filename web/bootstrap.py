@@ -91,13 +91,17 @@ TEMPLATE_GROUPS = [
 # wherever the design is optimized for a model.
 TARGET_OPTIONS = ["targets", "tolerances", "relative_precision"]
 
+# Limits on the runs (see discopt.doe.cli.constraints_from_text): offered
+# wherever the runs are searched for.
+CONSTRAINT_OPTIONS = ["constraints"]
+
 # Per-template UI metadata: which factor input style applies, and which extra
 # options to render. Kept here rather than in JS so the CLI stays the single
 # source of truth for what each template actually accepts.
 TEMPLATE_UI: dict[str, dict[str, Any]] = {
     "symbolic": {
         "factors": "bounds",
-        "options": ["n", "criterion", *TARGET_OPTIONS],
+        "options": ["n", "criterion", *TARGET_OPTIONS, *CONSTRAINT_OPTIONS],
         "min": 1,
         "max": 6,
         # Drives the model editor: an expression box plus a parameter table.
@@ -195,43 +199,43 @@ TEMPLATE_UI: dict[str, dict[str, Any]] = {
     },
     "linear": {
         "factors": "bounds",
-        "options": ["n", "criterion", *TARGET_OPTIONS],
+        "options": ["n", "criterion", *TARGET_OPTIONS, *CONSTRAINT_OPTIONS],
         "min": 1,
         "max": 8,
     },
     "polynomial-1d": {
         "factors": "bounds",
-        "options": ["n", "degree", "criterion", *TARGET_OPTIONS],
+        "options": ["n", "degree", "criterion", *TARGET_OPTIONS, *CONSTRAINT_OPTIONS],
         "min": 1,
         "max": 1,
     },
     "response-surface-2d": {
         "factors": "bounds",
-        "options": ["n", "criterion", *TARGET_OPTIONS],
+        "options": ["n", "criterion", *TARGET_OPTIONS, *CONSTRAINT_OPTIONS],
         "min": 2,
         "max": 2,
     },
     "response-surface-3d": {
         "factors": "bounds",
-        "options": ["n", "criterion", *TARGET_OPTIONS],
+        "options": ["n", "criterion", *TARGET_OPTIONS, *CONSTRAINT_OPTIONS],
         "min": 3,
         "max": 3,
     },
     "scheffe-linear": {
         "factors": "bounds",
-        "options": ["n", "mixture_total", "criterion"],
+        "options": ["n", "mixture_total", "criterion", *CONSTRAINT_OPTIONS],
         "min": 2,
         "max": 8,
     },
     "scheffe-quadratic": {
         "factors": "bounds",
-        "options": ["n", "mixture_total", "criterion"],
+        "options": ["n", "mixture_total", "criterion", *CONSTRAINT_OPTIONS],
         "min": 2,
         "max": 8,
     },
     "scheffe-special-cubic": {
         "factors": "bounds",
-        "options": ["n", "mixture_total", "criterion"],
+        "options": ["n", "mixture_total", "criterion", *CONSTRAINT_OPTIONS],
         "min": 3,
         "max": 8,
     },
@@ -321,7 +325,7 @@ def create_design(spec_json: str) -> str:
     ``spec_json`` carries the template name, the factor rows, and whatever
     template-specific options the UI collected.
     """
-    from discopt.doe.cli import NewParams, do_new, target_spec_from_text
+    from discopt.doe.cli import NewParams, constraints_from_text, do_new, target_spec_from_text
     from discopt.doe.linear_design import LINEAR_TEMPLATES
     from discopt.doe.templates import MIXED_LEVEL_TEMPLATES
 
@@ -416,6 +420,7 @@ def create_design(spec_json: str) -> str:
         target=target_spec_from_text(
             spec.get("targets"), spec.get("tolerances"), bool(spec.get("relative_precision"))
         ),
+        constraints=constraints_from_text(spec.get("constraints")),
         # Mixed-level design options.
         reduction=_int_option(spec, "reduction", 2),
         subsets=_parse_subsets(spec.get("subsets")),
@@ -652,6 +657,12 @@ def design_spec_from_workbook(path: str = str(UPLOAD_PATH)) -> str:
             criterion = wb.criterion()
             if criterion in CRITERIA:
                 options["criterion"] = criterion
+        elif key == "constraints":
+            from discopt.doe.constraints import constraints_from_spec
+
+            options["constraints"] = "; ".join(
+                str(c) for c in constraints_from_spec(wb.constraints_spec())
+            )
         elif key == "outside_bounds":
             options["outside_bounds"] = not args.get("within_bounds", True)
         elif key == "subsets":

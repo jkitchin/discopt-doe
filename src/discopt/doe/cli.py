@@ -652,6 +652,197 @@ def _basis_target_or_error(
 
 
 # ──────────────────────────────────────────────────────────────────
+# constraints on the runs (--constraint)
+# ──────────────────────────────────────────────────────────────────
+
+
+def constraints_from_text(text: str | Sequence[str] | None) -> list[str] | None:
+    """The constraints in free text, one per line or separated by semicolons.
+
+    For the GUI and the browser app; each item is read by
+    :func:`discopt.doe.parse_constraint`. Returns ``None`` when there are none.
+    """
+    if text is None:
+        return None
+    lines = [text] if isinstance(text, str) else list(text)
+    items = [c.strip() for line in lines for c in line.replace("\n", ";").split(";")]
+    return [c for c in items if c] or None
+
+
+def _read_constraints(
+    given: Any, response_names: Sequence[str], input_names: Sequence[str]
+) -> list[Any]:
+    """Constraint objects from texts, stored descriptions or objects."""
+    from discopt.doe.constraints import as_list, constraints_from_spec, parse_constraint
+
+    if isinstance(given, str):
+        given = constraints_from_text(given)
+    out: list[Any] = []
+    try:
+        for c in as_list(given):
+            if isinstance(c, str):
+                out.append(parse_constraint(c, response_names, input_names))
+            elif isinstance(c, Mapping):
+                out += constraints_from_spec([c])
+            else:
+                out.append(c)
+    except ValueError as e:
+        raise DoEError(str(e)) from e
+    return out
+
+
+def _campaign_constraints(
+    wb: Workbook,
+    params: ExtendParams | OptimizeParams,
+    response_names: Sequence[str],
+    input_names: Sequence[str],
+) -> list[Any]:
+    """The constraints for this batch: new ones (stored for next time) or the stored ones."""
+    from discopt.doe.constraints import constraints_to_spec
+
+    if params.constraints and params.clear_constraints:
+        raise DoEError("give new constraints or --clear-constraints, not both")
+    if params.clear_constraints:
+        wb.set_constraints_spec(None)
+        return []
+    if not params.constraints:
+        return _read_constraints(wb.constraints_spec(), response_names, input_names)
+    constraints = _read_constraints(params.constraints, response_names, input_names)
+    wb.set_constraints_spec(constraints_to_spec(constraints))
+    return constraints
+
+
+def _compiled(
+    constraints: Sequence[Any],
+    bounds: Mapping[str, tuple[float, float]],
+    n: int,
+    predictor: Any = None,
+) -> Any:
+    """The constraints ready for a search (None without any); errors as DoEError."""
+    from discopt.doe.constraints import compile_constraints
+
+    try:
+        return compile_constraints(constraints, bounds, n_runs=int(n), predictor=predictor)
+    except (ValueError, TypeError) as e:
+        raise DoEError(str(e)) from e
+
+
+def _check_response_limits(
+    constraints: Sequence[Any], *, has_estimates: bool, has_data: bool
+) -> None:
+    """Refuse a limit on a predicted response before there is something to predict with."""
+    from discopt.doe.constraints import ResponseLimit
+
+    for c in constraints:
+        if not isinstance(c, ResponseLimit):
+            continue
+        if not has_estimates:
+            raise DoEError(
+                f"constraint {str(c)!r} limits a predicted response, and the model has no "
+                "parameter values yet: design the first runs without it, `fit`, and give it "
+                "to `extend --constraint`"
+            )
+        if c.confidence is not None and not has_data:
+            raise DoEError(
+                f"constraint {str(c)!r}: a confidence needs data to estimate the uncertainty "
+                "from. Leave it out for the first runs and give it to `extend --constraint` "
+                "after they are measured"
+            )
+
+
+def _basis_predictor(
+    response: str,
+    input_names: Sequence[str],
+    basis: Any,
+    mean: Any,
+    information: np.ndarray | None,
+) -> Any:
+    """Predictions for a ResponseLimit on the jax-free path.
+
+    ``basis(x)`` is the gradient of the response in the parameters and
+    ``mean(design)`` its value; ``information`` is that of the data, without a
+    ridge.
+    """
+    from discopt.doe.constraints import ResponsePredictor, prior_covariance
+
+    covariance: list[np.ndarray] = []
+
+    def evaluate(design: dict[str, float], need_std: bool) -> list[dict[str, tuple[float, float]]]:
+        if need_std and not covariance:
+            covariance.append(prior_covariance(information))
+        try:
+            value, std = float(mean(design)), 0.0
+            if need_std:
+                row = np.asarray(basis(np.array([design[n] for n in input_names])), dtype=float)
+                std = float(np.sqrt(row @ covariance[0] @ row))
+        except (ArithmeticError, ValueError):
+            value = std = float("nan")  # undefined there: violated
+        return [{response: (value, std)}]
+
+    predictor = ResponsePredictor([response], evaluate)
+    predictor.n_probe = 512  # a formula: as cheap as a Limit
+    return predictor
+
+
+def _experiment_predictor(
+    constraints: Sequence[Any],
+    experiment: Any,
+    param_values: Mapping[str, float],
+    information: np.ndarray | None,
+) -> Any:
+    from discopt.doe.constraints import has_response_limit
+
+    if not has_response_limit(constraints):
+        return None
+    from discopt.doe.design import _response_predictor
+
+    return _response_predictor(experiment, param_values, information)
+
+
+def _constraints_out(constraints: Sequence[Any], result: Any = None) -> dict[str, Any]:
+    """The constraints, and what each new run and the batch come up against, for the output."""
+    active = getattr(result, "active_constraints", None)
+    if active and isinstance(active[0], str):  # a single run
+        active = [active]
+    elif active is not None and not active:
+        active = [[]]
+    return {
+        "constraints": [str(c) for c in constraints],
+        "active_constraints": active if constraints else None,
+        "batch_constraints": getattr(result, "batch_constraints", None) or None,
+    }
+
+
+def _lost_parameters(
+    constraints: Sequence[Any], rows: Any, names: Sequence[str], target: Any
+) -> dict[str, Any]:
+    """A ``warnings`` entry when the constraints leave parameters no run can estimate."""
+    from discopt.doe.constraints import lost_parameters_message
+
+    message = None if target is not None else lost_parameters_message(rows, names, constraints)
+    return {"warnings": [message]} if message else {}
+
+
+def _print_constraints(out: Mapping[str, Any], indent: str = "  ") -> None:
+    constraints = out.get("constraints")
+    if not constraints:
+        return
+    print(f"{indent}constraints:")
+    for c in constraints:
+        print(f"{indent}  {c}")
+    at: dict[str, list[int]] = {}
+    for run_id, active in zip(out.get("new_run_ids") or [], out.get("active_constraints") or []):
+        for c in active:
+            at.setdefault(c, []).append(run_id)
+    if at:
+        print(f"{indent}active (run_ids):")
+        for c, ids in at.items():
+            print(f"{indent}  {', '.join(map(str, ids))}: {c}")
+    for line in out.get("batch_constraints") or []:
+        print(f"{indent}  whole batch: {line}")
+
+
+# ──────────────────────────────────────────────────────────────────
 # Typed parameter / result records
 # ──────────────────────────────────────────────────────────────────
 
@@ -732,6 +923,10 @@ class NewParams:
     # for the precision of these parameters / formulas / predictions instead
     # of all parameters. Stored in the workbook so `extend` reuses it.
     target: dict[str, Any] | None = None
+    # Constraints on the runs: texts for discopt.doe.parse_constraint,
+    # descriptions (constraints_to_spec) or Limit / ResponseLimit / NotTogether
+    # objects. Stored in the workbook, for `extend` and `optimize`.
+    constraints: Sequence[Any] | None = None
     # Mixed-level templates (generalized-subset / orthogonal-array / taguchi).
     # `reduction` and `subsets` choose the GSD fraction; `array` names the
     # orthogonal array (the inner array for taguchi); `noise_levels`,
@@ -765,6 +960,11 @@ class OptimizeParams:
     acquisition_kwargs: dict[str, float] | None = None
     custom_surrogate_path: str | None = None
     custom_surrogate_kwargs: dict[str, Any] | None = None
+    # Constraints on the runs: texts for discopt.doe.parse_constraint,
+    # descriptions (constraints_to_spec) or Limit / ResponseLimit / NotTogether
+    # objects. They replace the stored ones (None: keep those).
+    constraints: Sequence[Any] | None = None
+    clear_constraints: bool = False
 
 
 @dataclass
@@ -778,6 +978,11 @@ class ExtendParams:
     # target, if any); clear_target drops it and designs for all parameters.
     target: dict[str, Any] | None = None
     clear_target: bool = False
+    # Constraints on the runs: texts for discopt.doe.parse_constraint,
+    # descriptions (constraints_to_spec) or Limit / ResponseLimit / NotTogether
+    # objects. They replace the stored ones (None: keep those).
+    constraints: Sequence[Any] | None = None
+    clear_constraints: bool = False
 
 
 @dataclass
@@ -1343,6 +1548,7 @@ def do_new(params: NewParams) -> dict[str, Any]:
     # reaches jax through discopt.doe.fim, and the combinatorial, classical, and
     # use_linear_design branches all return before needing it. Hoisting it would
     # make every template require jax.
+    from discopt.doe.constraints import constraints_to_spec
     from discopt.doe.templates import CLASSICAL_TEMPLATES, COMBINATORIAL_TEMPLATES
 
     # The campaign is an .xlsx file; openpyxl refuses to load any other
@@ -1377,6 +1583,18 @@ def do_new(params: NewParams) -> dict[str, Any]:
         raise _no_target_for(
             f"Template {params.template!r} is a fixed or model-free design (to target "
             "coefficients of a classical design, `extend` it with --target)."
+        )
+
+    if params.constraints and (
+        params.template in _TWO_LEVEL_TEMPLATE_NAMES
+        or params.template in COMBINATORIAL_TEMPLATES
+        or params.template in CLASSICAL_TEMPLATES
+    ):
+        raise DoEError(
+            f"template {params.template!r} fixes its runs in advance, so they cannot be made to "
+            "satisfy constraints (--constraint). Use a template whose runs are searched for: "
+            "linear, polynomial-1d, response-surface-2d/3d, scheffe-*, symbolic, --module or "
+            "optimize. (`extend` of a classical design does take --constraint.)"
         )
 
     if params.template in _TWO_LEVEL_TEMPLATE_NAMES:
@@ -1414,6 +1632,14 @@ def do_new(params: NewParams) -> dict[str, Any]:
         )
         target = _target_from_spec(target_spec)
 
+    response_names = [r.name for r in response_specs] if response_specs else [params.response_name]
+    constraints = _read_constraints(params.constraints, response_names, input_names)
+    _check_response_limits(
+        constraints,
+        has_estimates=set(parameter_names) <= set(params.param_initial_guess),
+        has_data=False,
+    )
+
     n_p = len(parameter_names)
 
     # For module-callable (likely nonlinear) experiments, use any
@@ -1430,6 +1656,12 @@ def do_new(params: NewParams) -> dict[str, Any]:
     )
 
     eq_cons, proj = _mixture_constraints(params.template, params.inputs, params.mixture_total)
+    compiled = _compiled(
+        constraints,
+        bounds,
+        params.n,
+        _experiment_predictor(constraints, experiment, param_values, None),
+    )
 
     if params.n == 1:
         from discopt.doe import optimal_experiment
@@ -1442,11 +1674,13 @@ def do_new(params: NewParams) -> dict[str, Any]:
             prior_fim=prior_fim,
             equality_constraints=eq_cons,
             feasible_projection=proj,
+            constraints=compiled,
             n_starts=params.n_starts,
             target=target,
             seed=params.seed,
         )
         designs = [single.design]
+        limits_out = _constraints_out(constraints, single)
         criterion_value = float(single.criterion_value)
         precision = _target_precision_without_ridge(single.target, single.fim, prior_fim)
     else:
@@ -1467,11 +1701,16 @@ def do_new(params: NewParams) -> dict[str, Any]:
             prior_fim=prior_fim,
             equality_constraints=eq_cons,
             feasible_projection=proj,
+            constraints=compiled,
             n_starts=params.n_starts,
             seed=params.seed,
             target=target,
         )
         designs = list(batch.designs)
+        limits_out = _constraints_out(constraints, batch)
+        if constraints:
+            rows = np.vstack([np.atleast_2d(r.jacobian) for r in batch.fim_results])
+            limits_out |= _lost_parameters(constraints, rows, parameter_names, target)
         criterion_value = float(batch.criterion_value)
         precision = _target_precision_without_ridge(batch.target, batch.joint_fim, prior_fim)
 
@@ -1497,6 +1736,8 @@ def do_new(params: NewParams) -> dict[str, Any]:
     )
     if target_spec:
         wb.set_target_spec(target_spec)
+    if constraints:
+        wb.set_constraints_spec(constraints_to_spec(constraints))
     new_ids = wb.append_runs(1, designs)
     wb.log(
         "new",
@@ -1506,6 +1747,7 @@ def do_new(params: NewParams) -> dict[str, Any]:
             "n": params.n,
             "criterion": params.criterion,
             "target": target_spec,
+            "constraints": limits_out["constraints"],
         },
     )
     wb.save()
@@ -1527,6 +1769,7 @@ def do_new(params: NewParams) -> dict[str, Any]:
         "response_names": wb.response_names(),
         "target": target_spec,
         "target_precision": _precision_out(precision) if precision is not None else None,
+        **limits_out,
         "next_command": f"discopt doe status {wb.path}",
     }
 
@@ -2015,6 +2258,7 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
         ridge = _scaled_ridge(collected, n_p)
         prior = collected + ridge
     else:
+        collected = None
         ridge = _scaled_ridge(
             _basis_reference_fim(
                 basis_evaluator(model, theta),
@@ -2029,11 +2273,25 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
     target_spec = _extend_target_spec(
         wb, params, list(model.parameter_names), [model.response_name], list(model.input_names)
     )
+    constraints = _campaign_constraints(wb, params, [model.response_name], list(model.input_names))
+    _check_response_limits(constraints, has_estimates=True, has_data=collected is not None)
+    compiled = _compiled(
+        constraints,
+        bounds,
+        params.n,
+        _basis_predictor(
+            model.response_name,
+            model.input_names,
+            basis_evaluator(model, theta),
+            lambda d: model.predict(theta, d),
+            collected,
+        ),
+    )
     criterion = wb.criterion() or _DEFAULT_CRITERION
     precision = None
     try:
         if target_spec:
-            designs, criterion_value, precision = _symbolic_target_design(
+            designs, criterion_value, precision, batch = _symbolic_target_design(
                 model,
                 theta,
                 bounds,
@@ -2045,6 +2303,7 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
                 n_starts=params.n_starts,
                 seed=wb.seed() + batch_idx,
                 strategy=str(params.batch_strategy or "greedy"),
+                constraints=compiled,
             )
         else:
             batch = batch_design_from_basis(
@@ -2058,6 +2317,7 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
                 prior_fim=prior,
                 n_starts=params.n_starts,
                 seed=wb.seed() + batch_idx,
+                constraints=compiled,
             )
             designs, criterion_value = list(batch.designs), float(batch.criterion_value)
             criterion = batch.criterion
@@ -2073,6 +2333,7 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
             "batch": batch_idx,
             "theta": theta,
             "target": target_spec,
+            "constraints": [str(c) for c in constraints],
         },
     )
     wb.save()
@@ -2091,6 +2352,7 @@ def _do_extend_symbolic(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
         "design_parameters": theta,
         "target": target_spec,
         "target_precision": _precision_out(precision) if precision is not None else None,
+        **_constraints_out(constraints, batch),
         "warnings": warnings_out,
         "next_command": f"discopt doe status {wb.path}",
     }
@@ -2137,8 +2399,9 @@ def _symbolic_target_design(
     seed: int,
     strategy: str = "joint",
     use_jax: bool | None = None,
-) -> tuple[list[dict[str, float]], float, Any]:
-    """A targeted design for a symbolic model.
+    constraints: Any = None,
+) -> tuple[list[dict[str, float]], float, Any, Any]:
+    """A targeted design for a symbolic model: designs, criterion, precision, search result.
 
     Through its jax Experiment (:func:`symbolic_experiment`) where jax and the
     base discopt package are available: every batch strategy, and replicate
@@ -2180,9 +2443,10 @@ def _symbolic_target_design(
             n_starts=n_starts,
             seed=seed,
             target=target,
+            constraints=constraints,
         )
         precision = _target_precision_without_ridge(target, batch.joint_fim, ridge)
-        return list(batch.designs), float(batch.criterion_value), precision
+        return list(batch.designs), float(batch.criterion_value), precision, batch
 
     from discopt.doe.design import batch_optimal_experiment, optimal_experiment
     from discopt.doe.runs import symbolic_experiment
@@ -2200,9 +2464,10 @@ def _symbolic_target_design(
             n_starts=n_starts,
             seed=seed,
             target=target,
+            constraints=constraints,
         )
         precision = _target_precision_without_ridge(res.target, res.fim, ridge)
-        return [res.design], float(res.criterion_value), precision
+        return [res.design], float(res.criterion_value), precision, res
     batch = batch_optimal_experiment(
         exp,
         theta,
@@ -2214,9 +2479,10 @@ def _symbolic_target_design(
         n_starts=n_starts,
         seed=seed,
         target=target,
+        constraints=constraints,
     )
     precision = _target_precision_without_ridge(batch.target, batch.joint_fim, ridge)
-    return list(batch.designs), float(batch.criterion_value), precision
+    return list(batch.designs), float(batch.criterion_value), precision, batch
 
 
 def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
@@ -2228,6 +2494,7 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
     required and why the natural workflow is design, fit, then `extend` around
     the improved estimates.
     """
+    from discopt.doe.constraints import constraints_to_spec
     from discopt.doe.linear_design import batch_design_from_basis
     from discopt.doe.symbolic import basis_evaluator
 
@@ -2253,11 +2520,21 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
         )
 
     basis = basis_evaluator(model, nominal)
+    constraints = _read_constraints(params.constraints, [model.response_name], input_names)
+    _check_response_limits(constraints, has_estimates=True, has_data=False)
+    compiled = _compiled(
+        constraints,
+        _design_bounds(params.inputs),
+        params.n,
+        _basis_predictor(
+            model.response_name, input_names, basis, lambda d: model.predict(nominal, d), None
+        ),
+    )
     prior = _scaled_ridge(_basis_reference_fim(basis, params.inputs, params.measurement_error), n_p)
     precision = None
     try:
         if target_spec is not None:
-            designs, criterion_value, precision = _symbolic_target_design(
+            designs, criterion_value, precision, batch = _symbolic_target_design(
                 model,
                 nominal,
                 _design_bounds(params.inputs),
@@ -2268,6 +2545,7 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
                 ridge=prior,
                 n_starts=params.n_starts,
                 seed=params.seed,
+                constraints=compiled,
             )
         else:
             batch = batch_design_from_basis(
@@ -2281,6 +2559,7 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
                 prior_fim=prior,
                 n_starts=params.n_starts,
                 seed=params.seed,
+                constraints=compiled,
             )
             designs, criterion_value = list(batch.designs), float(batch.criterion_value)
     except (ValueError, RuntimeError) as e:
@@ -2301,6 +2580,9 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
     )
     if target_spec:
         wb.set_target_spec(target_spec)
+    limits_out = _constraints_out(constraints, batch)
+    if constraints:
+        wb.set_constraints_spec(constraints_to_spec(constraints))
     new_ids = wb.append_runs(1, designs)
     wb.log(
         "new",
@@ -2311,6 +2593,7 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
             "criterion": params.criterion,
             "nominal": nominal,
             "target": target_spec,
+            "constraints": limits_out["constraints"],
         },
     )
     wb.save()
@@ -2333,6 +2616,10 @@ def _do_new_symbolic(params: NewParams) -> dict[str, Any]:
         "nominal_parameters": nominal,
         "target": target_spec,
         "target_precision": _precision_out(precision) if precision is not None else None,
+        **limits_out,
+        **_lost_parameters(
+            constraints, model.design_matrix(nominal, designs), model.parameter_names, target_spec
+        ),
         "next_command": f"discopt doe status {wb.path}",
     }
 
@@ -2346,6 +2633,7 @@ def _do_new_linear(params: NewParams) -> dict[str, Any]:
     because it exists for environments where jax cannot be installed at all;
     the desktop CLI keeps the autodiff path as its default.
     """
+    from discopt.doe.constraints import constraints_to_spec
     from discopt.doe.linear_design import LINEAR_TEMPLATES, linear_batch_design
     from discopt.doe.templates import template_parameter_names
 
@@ -2383,6 +2671,8 @@ def _do_new_linear(params: NewParams) -> dict[str, Any]:
         ),
         len(parameter_names),
     )
+    constraints = _read_constraints(params.constraints, [params.response_name], input_names)
+    _check_response_limits(constraints, has_estimates=False, has_data=False)
     target_spec, target = None, None
     if params.target:
         from discopt.doe.linear_design import _basis_evaluator
@@ -2420,6 +2710,9 @@ def _do_new_linear(params: NewParams) -> dict[str, Any]:
             n_starts=params.n_starts,
             seed=params.seed,
             target=target,
+            constraints=_compiled(
+                constraints, _design_bounds(params.inputs), max(int(params.n), 1)
+            ),
         )
     except (ValueError, RuntimeError) as e:
         raise DoEError(str(e)) from e
@@ -2440,6 +2733,9 @@ def _do_new_linear(params: NewParams) -> dict[str, Any]:
     )
     if target_spec:
         wb.set_target_spec(target_spec)
+    limits_out = _constraints_out(constraints, batch)
+    if constraints:
+        wb.set_constraints_spec(constraints_to_spec(constraints))
     new_ids = wb.append_runs(1, designs)
     wb.log(
         "new",
@@ -2449,6 +2745,7 @@ def _do_new_linear(params: NewParams) -> dict[str, Any]:
             "criterion": params.criterion,
             "fim": "linear",
             "target": target_spec,
+            "constraints": limits_out["constraints"],
         },
     )
     wb.save()
@@ -2470,6 +2767,13 @@ def _do_new_linear(params: NewParams) -> dict[str, Any]:
         "n_parameters": len(parameter_names),
         "target": target_spec,
         "target_precision": _precision_out(precision) if precision is not None else None,
+        **limits_out,
+        **_lost_parameters(
+            constraints,
+            [design_row(template, template_args, parameter_names, input_names, d) for d in designs],
+            parameter_names,
+            target_spec,
+        ),
         "next_command": f"discopt doe status {wb.path}",
     }
 
@@ -2715,6 +3019,8 @@ def _do_new_optimize(params: NewParams) -> dict[str, Any]:
     The seed batch is generated by Sobol sampling and gives the
     surrogate something to fit against.
     """
+    from discopt.doe.constraints import constraints_to_spec
+
     if not params.inputs:
         raise DoEError("optimize template requires --input NAME:LB:UB (at least one)")
     if int(params.n) < 2:
@@ -2723,18 +3029,39 @@ def _do_new_optimize(params: NewParams) -> dict[str, Any]:
     bounds = np.array([(lb, ub) for _, lb, ub in params.inputs], dtype=float)
     input_names = [n_ for n_, _, _ in params.inputs]
 
-    try:
-        from scipy.stats import qmc
+    drawn = 0
 
-        engine = qmc.Sobol(d=len(input_names), scramble=True, seed=int(params.seed))
-        m = max(1, int(math.ceil(math.log2(int(params.n)))))
-        unit = engine.random_base2(m=m)[: int(params.n)]
-    except ImportError:
-        rng = np.random.default_rng(int(params.seed))
-        unit = rng.uniform(size=(int(params.n), len(input_names)))
+    def draw(box: np.ndarray, k: int) -> np.ndarray:
+        """``k`` space-filling points in an ``(d, 2)`` box, new ones on every call."""
+        nonlocal drawn
+        seed = int(params.seed) + drawn
+        drawn += 1
+        try:
+            from scipy.stats import qmc
 
-    lo, hi = bounds[:, 0], bounds[:, 1]
-    seed_points = lo + (hi - lo) * unit
+            engine = qmc.Sobol(d=len(box), scramble=True, seed=seed)
+            unit = engine.random_base2(m=max(1, int(math.ceil(math.log2(max(k, 2))))))[:k]
+        except ImportError:
+            unit = np.random.default_rng(seed).uniform(size=(k, len(box)))
+        return np.asarray(box[:, 0] + (box[:, 1] - box[:, 0]) * unit)
+
+    constraints = _optimize_constraints(params)
+    compiled = _setting_limits(constraints, params.inputs, int(params.n))
+    warnings_out: list[str] = []
+    if compiled is None:
+        seed_points = draw(bounds, int(params.n))
+    else:
+        seed_points = _constrained_seed_runs(compiled, int(params.n), draw)
+        if len(seed_points) < int(params.n):
+            raise DoEError(
+                f"only {len(seed_points)} different run(s) satisfy the constraints; "
+                f"got --n {params.n}"
+            )
+    if len(_setting_only(constraints)) < len(constraints):
+        warnings_out.append(
+            "the limits on measured columns cannot be judged before there are data; these "
+            "first runs may break them, and `optimize` takes them into account"
+        )
     designs = [
         {nm: float(seed_points[i, j]) for j, nm in enumerate(input_names)}
         for i in range(int(params.n))
@@ -2760,6 +3087,8 @@ def _do_new_optimize(params: NewParams) -> dict[str, Any]:
         param_initial_guess=None,
         extra_columns=_extra_columns(params),
     )
+    if constraints:
+        wb.set_constraints_spec(constraints_to_spec(constraints))
     new_ids = wb.append_runs(1, designs)
     wb.log(
         "new",
@@ -2769,6 +3098,7 @@ def _do_new_optimize(params: NewParams) -> dict[str, Any]:
             "criterion": params.optimize_criterion,
             "surrogate": params.optimize_surrogate,
             "acquisition": params.optimize_acquisition,
+            "constraints": [str(c) for c in constraints],
         },
     )
     wb.save()
@@ -2784,8 +3114,76 @@ def _do_new_optimize(params: NewParams) -> dict[str, Any]:
         "criterion_value": float("nan"),
         "parameter_names": [],
         "n_parameters": 0,
+        **_settings_out(constraints, compiled, designs),
+        "warnings": warnings_out,
         "next_command": f"discopt doe optimize {wb.path}",
     }
+
+
+def _optimize_constraints(params: NewParams) -> list[Any]:
+    """The constraints of a new optimize campaign; response limits name a measured column."""
+    from discopt.doe.constraints import ResponseLimit
+
+    columns = [params.response_name, *_extra_columns(params)]
+    constraints = _read_constraints(params.constraints, columns, [n for n, _, _ in params.inputs])
+    for c in constraints:
+        if isinstance(c, ResponseLimit) and c.response not in columns:
+            raise DoEError(
+                f"constraint {str(c)!r}: {c.response!r} is not a column that will be measured; "
+                f"add it with --extra-column {c.response}"
+            )
+    return constraints
+
+
+def _setting_only(constraints: Sequence[Any]) -> list[Any]:
+    """The constraints that a run's settings decide, without data."""
+    from discopt.doe.constraints import ResponseLimit
+
+    return [c for c in constraints if not isinstance(c, ResponseLimit)]
+
+
+def _setting_limits(
+    constraints: Sequence[Any], inputs: Sequence[tuple[str, float, float]], n: int
+) -> Any:
+    try:
+        return _compiled(_setting_only(constraints), _design_bounds(list(inputs)), n)
+    except DoEError as e:
+        if "unknown name" not in str(e):
+            raise
+        raise DoEError(
+            f"{e}. (To limit a measured column, add the column with --extra-column)"
+        ) from e
+
+
+def _constrained_seed_runs(compiled: Any, n: int, draw: Any) -> np.ndarray:
+    """At most ``n`` runs that satisfy the constraints, taken in turn from each branch."""
+    k = len(compiled.branches)
+    if compiled.batch_limits:
+        # Each run may use an even share of what the earlier ones left.
+        chosen: list[dict[str, float]] = []
+        for i in range(n):
+            x = compiled.next_run(chosen, n - i).sample_branch(i % k, 1, draw)[0]
+            chosen.append({name: float(v) for name, v in zip(compiled.names, x)})
+        return np.array([[d[name] for name in compiled.names] for d in chosen])
+    pools = [compiled.sample_branch(b, n, draw) for b in range(k)]
+    rows: list[np.ndarray] = []
+    for i in range(n):
+        for pool in pools:
+            if i < len(pool) and not any(np.allclose(pool[i], r, atol=0.0) for r in rows):
+                rows.append(pool[i])
+    return np.array(rows[:n]).reshape(-1, len(compiled.names))
+
+
+def _settings_out(
+    constraints: Sequence[Any], compiled: Any, designs: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """:func:`_constraints_out` for the optimize template."""
+    out = _constraints_out(constraints)
+    if compiled is not None:
+        rows = [{n: float(d[n]) for n in compiled.names} for d in designs]
+        out["active_constraints"] = [compiled.active(d) for d in rows]
+        out["batch_constraints"] = compiled.batch_report(rows) or None
+    return out
 
 
 def do_optimize(params: OptimizeParams) -> dict[str, Any]:
@@ -2795,6 +3193,8 @@ def do_optimize(params: OptimizeParams) -> dict[str, Any]:
     surrogate, scores Sobol candidates with the chosen acquisition,
     and appends the recommended batch as pending runs.
     """
+    import warnings as python_warnings
+
     from discopt.doe import (
         OptimizationCriterion,
     )
@@ -2837,15 +3237,31 @@ def do_optimize(params: OptimizeParams) -> dict[str, Any]:
             params.custom_surrogate_path, params.custom_surrogate_kwargs or {}
         )
 
-    result = _optimize_round(
-        workbook=wb,
-        criterion=OptimizationCriterion(criterion),
-        surrogate=surrogate_obj,
-        acquisition=acquisition,
-        batch_size=int(params.batch_size),
-        n_candidates=int(params.n_candidates),
-        seed=params.seed,
-        acquisition_kwargs=params.acquisition_kwargs,
+    specs = wb.input_specs()
+    names = [s.name for s in specs]
+    columns = [c for c in (wb.all_runs() or [{}])[0] if c not in names]
+    constraints = _campaign_constraints(wb, params, columns, names)
+
+    with python_warnings.catch_warnings(record=True) as caught:
+        python_warnings.simplefilter("always")
+        result = _optimize_round(
+            workbook=wb,
+            criterion=OptimizationCriterion(criterion),
+            surrogate=surrogate_obj,
+            acquisition=acquisition,
+            batch_size=int(params.batch_size),
+            n_candidates=int(params.n_candidates),
+            seed=params.seed,
+            acquisition_kwargs=params.acquisition_kwargs,
+            constraints=constraints or None,
+        )
+    # What the round has to say goes in the output; a library's warnings do not.
+    warnings += [str(w.message) for w in caught if w.category is UserWarning]
+    for w in caught:
+        if w.category is not UserWarning:
+            python_warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+    compiled = _setting_limits(
+        constraints, [(s.name, s.lb, s.ub) for s in specs], max(len(result.next_designs), 1)
     )
 
     return {
@@ -2864,6 +3280,7 @@ def do_optimize(params: OptimizeParams) -> dict[str, Any]:
             {"run_id": rid, **d} for rid, d in zip(result.new_run_ids, result.next_designs)
         ],
         "acquisition_scores": result.acquisition_scores,
+        **_settings_out(constraints, compiled, result.next_designs),
     }
 
 
@@ -3317,6 +3734,7 @@ def _cmd_new(args) -> int:
     )
     try:
         params.target = _target_spec_from_args(args)
+        params.constraints = getattr(args, "constraint", None)
         out = do_new(params)
     except (DoEError, ValueError, TypeError, FileNotFoundError, ImportError, RuntimeError) as e:
         # RuntimeError: the optimal-design search can fail to find a non-singular
@@ -3368,6 +3786,7 @@ def _print_new_human(out: dict[str, Any]) -> None:
                 else:
                     cells.append(f"{str(v):>10s}")
             print(f"    {row['run_id']:>6d}  " + "  ".join(cells))
+    _print_constraints(out)
     print(f"  next:          {out['next_command']}")
 
 
@@ -3474,6 +3893,14 @@ def do_status(params: dict[str, Any]) -> dict[str, Any]:
         "parameters": fitted,
         "has_fim": fim_data is not None,
         "fim_size": fim_data[0].shape[0] if fim_data is not None else 0,
+        "constraints": [
+            str(c)
+            for c in _read_constraints(
+                wb.constraints_spec(),
+                [r.name for r in response_specs],
+                [s.name for s in wb.input_specs()],
+            )
+        ],
         "target": target_spec,
         "target_precision": target_out,
         "target_precision_error": target_error,
@@ -3691,6 +4118,7 @@ def _cmd_status(args) -> int:
             f"  runs:        {out['n_completed']} completed / "
             f"{out['n_pending']} pending / {out['n_total']} total"
         )
+        _print_constraints(out)
         if out["parameters"]:
             print("  parameters:")
             for p in out["parameters"]:
@@ -5352,12 +5780,21 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
             {n: float(r[n]) for n in input_names} for r in completed if _all_inputs(r, input_names)
         ] or None
 
+    constraints = _campaign_constraints(wb, params, wb.response_names(), input_names)
+    guessed = wb.param_initial_guess() or {}
+    _check_response_limits(
+        constraints,
+        has_estimates=bool(wb.read_parameters()) or set(parameter_names) <= set(guessed),
+        has_data=bool(completed),
+    )
+
     cached = wb.read_fim()
     ridge: np.ndarray | None = None
     if cached is not None and cached[1] == parameter_names:
         # Written by `fit` at the estimates the design below is centred on --
         # the information the data carry, with no ridge. Add it here, and
         # remember it, so the predicted target precision can leave it out.
+        info = cached[0]
         ridge = _scaled_ridge(cached[0], len(parameter_names))
         prior_fim = cached[0] + ridge
     elif not template and completed and _any_blank_response(wb, completed):
@@ -5384,6 +5821,13 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
         [(s.name, s.lb, s.ub) for s in input_specs],
         float(mixture_total) if mixture_total is not None else None,
     )
+    # The uncertainty behind a confidence is that of the data, without the ridge.
+    compiled = _compiled(
+        constraints,
+        bounds,
+        params.n,
+        _experiment_predictor(constraints, experiment, param_values, info),
+    )
     if params.n == 1:
         from discopt.doe import optimal_experiment
 
@@ -5395,12 +5839,14 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
             prior_fim=prior_fim,
             equality_constraints=eq_cons,
             feasible_projection=proj,
+            constraints=compiled,
             n_starts=params.n_starts,
             seed=design_seed,
             target=target,
             initial_designs=replicates,
         )
         designs = [single.design]
+        limits_out = _constraints_out(constraints, single)
         criterion_value = float(single.criterion_value)
         precision = _target_precision_without_ridge(single.target, single.fim, ridge)
     else:
@@ -5414,19 +5860,27 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
             prior_fim=prior_fim,
             equality_constraints=eq_cons,
             feasible_projection=proj,
+            constraints=compiled,
             n_starts=params.n_starts,
             seed=design_seed,
             target=target,
             initial_designs=replicates,
         )
         designs = list(batch.designs)
+        limits_out = _constraints_out(constraints, batch)
         criterion_value = float(batch.criterion_value)
         precision = _target_precision_without_ridge(batch.target, batch.joint_fim, ridge)
 
     new_ids = wb.append_runs(batch_idx, designs)
     wb.log(
         "extend",
-        {"n": params.n, "batch": batch_idx, "batch_strategy": strategy, "target": target_spec},
+        {
+            "n": params.n,
+            "batch": batch_idx,
+            "batch_strategy": strategy,
+            "target": target_spec,
+            "constraints": limits_out["constraints"],
+        },
     )
     wb.save()
 
@@ -5445,6 +5899,7 @@ def do_extend(params: ExtendParams) -> dict[str, Any]:
         "design_parameters": param_values,
         "target": target_spec,
         "target_precision": _precision_out(precision) if precision is not None else None,
+        **limits_out,
         "warnings": warnings_out,
         "next_command": f"discopt doe status {wb.path}",
     }
@@ -5496,7 +5951,7 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
     measured or still pending -- counts as prior information, and the new runs
     go where the existing design leaves the coefficients least certain.
     """
-    from discopt.doe.linear_design import design_row, linear_batch_design
+    from discopt.doe.linear_design import _basis_evaluator, design_row, linear_batch_design
 
     template = wb.template_name() or ""
     args = wb.template_args()
@@ -5516,8 +5971,6 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
     target_spec = _extend_target_spec(wb, params, names, wb.response_names(), input_names)
     target = None
     if target_spec:
-        from discopt.doe.linear_design import _basis_evaluator
-
         target = _basis_target_or_error(
             target_spec,
             names,
@@ -5530,12 +5983,36 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
             # workbook names a criterion.
             criterion = "trace"
 
+    constraints = _campaign_constraints(wb, params, [wb.response_name()], input_names)
+    done = np.array(
+        [design_row(template, args, names, input_names, r) for r in wb.completed_runs()]
+    )
+    _check_response_limits(
+        constraints, has_estimates=bool(wb.read_parameters()), has_data=bool(len(done))
+    )
+    beta = np.array([_param_values_for_design(names, wb)[n] for n in names])
+    basis = _basis_evaluator(template, args, names, input_names)
+    bounds = {s.name: (s.lb, s.ub) for s in specs}
+    compiled = _compiled(
+        constraints,
+        bounds,
+        params.n,
+        _basis_predictor(
+            wb.response_name(),
+            input_names,
+            basis,
+            lambda d: basis(np.array([d[n] for n in input_names])) @ beta,
+            # Only measured runs tell anything about the response.
+            (done.T @ done) / sigma**2 if len(done) else None,
+        ),
+    )
+
     result = linear_batch_design(
         template,
         int(params.n),
         parameter_names=names,
         input_names=input_names,
-        design_bounds={s.name: (s.lb, s.ub) for s in specs},
+        design_bounds=bounds,
         template_args=args,
         measurement_error=sigma,
         criterion=criterion,
@@ -5543,12 +6020,19 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
         n_starts=int(params.n_starts),
         seed=wb.seed() + batch_idx,
         target=target,
+        constraints=compiled,
     )
     designs = [{nm: float(d[nm]) for nm in input_names} for d in result.designs]
     new_ids = wb.append_runs(batch_idx, designs)
     wb.log(
         "extend",
-        {"n": params.n, "batch": batch_idx, "mode": "classical-augment", "target": target_spec},
+        {
+            "n": params.n,
+            "batch": batch_idx,
+            "mode": "classical-augment",
+            "target": target_spec,
+            "constraints": [str(c) for c in constraints],
+        },
     )
     wb.save()
 
@@ -5576,6 +6060,7 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
             if target is not None
             else None
         ),
+        **_constraints_out(constraints, result),
         "warnings": [],
         "next_command": f"discopt doe status {wb.path}",
     }
@@ -6215,6 +6700,8 @@ def _cmd_extend(args) -> int:
                 batch_strategy=str(getattr(args, "batch_strategy", "greedy") or "greedy"),
                 target=_target_spec_from_args(args),
                 clear_target=bool(getattr(args, "clear_target", False)),
+                constraints=args.constraint,
+                clear_constraints=bool(args.clear_constraints),
             )
         )
     except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, RuntimeError) as e:
@@ -6243,6 +6730,7 @@ def _cmd_extend(args) -> int:
             for row in out["designs"]:
                 cells = [f"{row[k]:>10.4f}" for k in keys]
                 print(f"    {row['run_id']:>6d}  " + "  ".join(cells))
+        _print_constraints(out)
         print(f"  next:         {out['next_command']}")
     return 0
 
@@ -6283,6 +6771,8 @@ def _cmd_optimize(args) -> int:
                 acquisition_kwargs=acq_kwargs,
                 custom_surrogate_path=args.custom_surrogate,
                 custom_surrogate_kwargs=custom_kwargs,
+                constraints=args.constraint,
+                clear_constraints=bool(args.clear_constraints),
             )
         )
     except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, RuntimeError) as e:
@@ -6301,6 +6791,8 @@ def _cmd_optimize(args) -> int:
         if out["incumbent_x"] is not None:
             x_str = ", ".join(f"{k}={v:.4g}" for k, v in out["incumbent_x"].items())
             print(f"  incumbent:    y={out['incumbent_y']:.6g} at ({x_str})")
+        elif out["constraints"]:
+            print("  incumbent:    none: no completed run satisfies the constraints yet")
         new_ids = out["new_run_ids"]
         if new_ids:
             print(f"  batch:        {len(new_ids)}  (run_ids {min(new_ids)}-{max(new_ids)})")
@@ -6313,6 +6805,7 @@ def _cmd_optimize(args) -> int:
                     for k in keys
                 ]
                 print(f"    {row['run_id']:>6d}  " + "  ".join(cells))
+        _print_constraints(out)
     return 0
 
 
@@ -6732,6 +7225,8 @@ def add_subparser(subparsers) -> None:
             and tmpl != "optimize"
         ):
             _add_design_search_options(sp)
+        if tmpl == "optimize":
+            _add_constraint_options(sp)
         sp.set_defaults(doe_func=_cmd_new, _is_module=False, bounds=None, params=None, module=None)
 
     # Escape-hatch: --module
@@ -6947,6 +7442,7 @@ def add_subparser(subparsers) -> None:
         default=None,
         help="Reproducible candidate-sampling seed.",
     )
+    _add_constraint_options(p_opt, stored=True)
     _add_json(p_opt)
     p_opt.set_defaults(doe_func=_cmd_optimize)
 
@@ -6979,6 +7475,7 @@ def add_subparser(subparsers) -> None:
         action="store_true",
         help="Drop the stored design target and design for all parameters again.",
     )
+    _add_constraint_options(p_ext, stored=True)
     _add_json(p_ext)
     p_ext.set_defaults(doe_func=_cmd_extend)
 
@@ -7154,6 +7651,35 @@ def _add_design_search_options(sp) -> None:
         help="Multi-start budget for each single-design search (default 10).",
     )
     _add_target_options(sp)
+    _add_constraint_options(sp)
+
+
+def _add_constraint_options(sp, *, stored: bool = False) -> None:
+    """Constraints on the runs; with ``stored``, on a workbook that may hold some."""
+    kept = (
+        " They replace the ones stored in the workbook, which are used when none is given."
+        if stored
+        else " They are stored in the workbook and used again by `extend` and `optimize`."
+    )
+    g = sp.add_argument_group("constraints on the runs", "Limits every new run keeps to." + kept)
+    g.add_argument(
+        "--constraint",
+        action="append",
+        default=None,
+        metavar="TEXT",
+        help=(
+            "One constraint (repeatable; quote it): '3*A + 12*B <= 50'; "
+            "'cost: 10 <= 3*A + 12*B <= 50' (named); '3*A + 12*B <= 400 (batch)' (total of the "
+            "runs designed together); 'y >= 200' or 'y >= 200 (confidence 0.95)' (a response); "
+            "'not together: A, B' or 'not together: A, B (absent: up to 0.1)'."
+        ),
+    )
+    if stored:
+        g.add_argument(
+            "--clear-constraints",
+            action="store_true",
+            help="Drop the stored constraints.",
+        )
 
 
 def _add_target_options(sp) -> None:
