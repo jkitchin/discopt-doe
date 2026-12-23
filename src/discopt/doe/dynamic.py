@@ -152,12 +152,28 @@ class ODEExperiment(Experiment):
 
     def __post_init__(self) -> None:
         names, times = [], {}
+        # Short labels ("A@2", not "A@2.0"); a time whose short label it shares
+        # with a *different* time (100000.0 and 100000.4 both print as 1e+05
+        # under %g) gets its full repr, so distinct times always get distinct
+        # names and only genuine duplicates are refused.
+        short: dict[str, set[float]] = {}
         for t in self.sample_times:
-            label = t if isinstance(t, str) else f"{float(t):g}"
+            if not isinstance(t, str):
+                short.setdefault(f"{float(t):g}", set()).add(float(t))
+        for t in self.sample_times:
+            if isinstance(t, str):
+                label = t
+            else:
+                label = f"{float(t):g}"
+                if len(short[label]) > 1:
+                    label = repr(float(t))
             for m in self.measured:
                 rn = f"{m}@{label}"
                 if rn in times:
-                    raise ValueError(f"duplicate response {rn!r}: sampling times must be distinct")
+                    raise ValueError(
+                        f"duplicate response {rn!r}: sampling time {t!r} is listed more "
+                        "than once (sampling times must be distinct)"
+                    )
                 names.append(rn)
                 times[rn] = t
         self.response_names = names
@@ -411,7 +427,7 @@ class ODEExperiment(Experiment):
         jax, jnp = _jax()
         key = _experiment_fingerprint(self)
         store = self.__dict__.setdefault("_ode_compiled", {})
-        if key not in store:
+        if key is None or key not in store:  # None: state not fingerprintable
             store.clear()
 
             def resp(theta_vec, u_vec):
@@ -529,7 +545,7 @@ class ODEExperiment(Experiment):
         jax, jnp = _jax()
         key = _experiment_fingerprint(self)
         store = self.__dict__.setdefault("_ode_design_compiled", {})
-        if key not in store:
+        if key is None or key not in store:  # None: state not fingerprintable
             store.clear()
 
             def jac(u_vec, theta_vec):

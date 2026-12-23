@@ -165,7 +165,12 @@ function fillForm(t, random) {
     else if (key === "center_points") {
       // Centre points are the midpoint of the factor box, which a design made
       // of text levels has no way to express; the CLI rejects the pair.
-      el.value = style === "levels2" ? 0 : Math.floor(random() * 3);
+      // Designs built around a centre run (CCD, Box-Behnken, Doehlert) need at
+      // least one; blank asks for the design's default.
+      const needsCenter = ["central-composite", "box-behnken", "doehlert"].includes(t.name);
+      if (style === "levels2") el.value = 0;
+      else if (random() < 0.25) el.value = "";
+      else el.value = (needsCenter ? 1 : 0) + Math.floor(random() * 3);
     } else if (key === "replicates") el.value = 1 + Math.floor(random() * 2);
     else if (key === "degree") el.value = 1 + Math.floor(random() * 3);
     else if (key === "seed") el.value = Math.floor(random() * 1000);

@@ -220,3 +220,44 @@ def test_discrimination_goes_on_after_a_failure():
     assert failed[: len(seen)] == [a > 6 for a in seen] and failed[0]
     assert history[0].collected_data is None
     assert all(a < 9.6 for a in seen[1:])
+
+
+def test_discrimination_over_runs_leaves_a_failed_one_out():
+    pytest.importorskip("discopt.estimate")
+    pytest.importorskip("sklearn")
+    import discopt.modeling as dm
+    from discopt.doe import sequential_discrimination
+    from discopt.estimate import Experiment, ExperimentModel
+
+    class Power(Experiment):
+        def __init__(self, p):
+            self.p = p
+
+        def create_model(self, **kw):
+            m = dm.Model(f"power{self.p}")
+            b, A = m.continuous("b", lb=-20, ub=20), m.continuous("A", lb=0, ub=10)
+            return ExperimentModel(m, {"b": b}, {"A": A}, {"y": b * (A / 5) ** self.p}, {"y": 3.0})
+
+    start = [{"A": a, "y": a / 5} for a in (1.0, 2.0, 3.0, 4.0)]
+    seen = []
+
+    def run(design):
+        seen.append(design["A"])
+        return {} if design["A"] > 6 else {"y": design["A"] / 5}
+
+    history = sequential_discrimination(
+        {"line": Power(1), "parabola": Power(2)},
+        None,
+        ABOX,
+        initial_runs=start,
+        initial_guesses={"line": {"b": 1.0}, "parabola": {"b": 1.0}},
+        n_rounds=3,
+        run_experiment=run,
+        stop_when_dominant=1.0,
+        seed=0,
+    )
+    assert seen[0] > 6 and history[0].failed and history[0].collected_data is None
+    assert history[1].runs == start  # the failed run is in no fit
+    # The classifier has the initial runs to learn from, not only the failure.
+    assert seen[1] < 9
+    assert len(history[2].runs) == len(start) + (seen[1] <= 6)

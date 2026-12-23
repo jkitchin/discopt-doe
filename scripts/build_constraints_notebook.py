@@ -498,8 +498,8 @@ md(
 
 To find the *best* settings there may be no model at all. `optimize_round` takes the
 same constraints. A `ResponseLimit` then names a **measured column** of the workbook.
-A second surrogate learns that column, and proposals are weighted by the
-probability that they meet the limit.
+A second surrogate learns that column. Proposals are weighted by the probability that
+they meet the limit, and one that would probably break it is left out.
 
 Here is a coating whose gloss we want to maximize, with a viscosity that must stay
 below 90 to be sprayable. Neither function is known to the optimizer.

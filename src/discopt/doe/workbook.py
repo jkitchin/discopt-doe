@@ -77,6 +77,15 @@ SHEET_HISTORY = "history"
 SHEET_INSTRUCTIONS = "instructions"
 SHEET_ANOVA = "anova"
 
+# Columns the workbook itself owns on the runs sheet. A factor, input, response
+# or extra column with one of these names would share a column with the
+# bookkeeping (dict(zip(headers, row)) keeps only the last duplicate) and read
+# or write the wrong cells. ``replicate`` is written by the factorial/Latin
+# templates as an extra column, so it is reserved for factors and responses but
+# may be passed as an ``extra_columns`` entry.
+BOOKKEEPING_COLUMNS: frozenset[str] = frozenset({"run_id", "batch", "measured_at", "run_order"})
+RESERVED_COLUMN_NAMES: frozenset[str] = BOOKKEEPING_COLUMNS | {"replicate"}
+
 # Instructions sheet layout: a list of (style, text) blocks rendered top-to-bottom.
 # Styles: "title" (large bold), "h2" (bold section header), "body" (wrapped prose),
 # "code" (monospace, no wrap). Each block becomes one cell in column A.
@@ -286,18 +295,30 @@ class Workbook:
         # reserved/bookkeeping columns silently corrupt the runs sheet
         # (dict(zip(headers, row)) keeps only the last duplicate, so reads pick
         # the wrong column).
-        reserved = {"run_id", "batch", "measured_at", *response_names}
+        for name in response_names:
+            if name in RESERVED_COLUMN_NAMES:
+                raise ValueError(
+                    f"response name {name!r} is reserved for the workbook's own "
+                    f"columns ({sorted(RESERVED_COLUMN_NAMES)}); choose another name."
+                )
         input_names = [s.name for s in input_specs]
         seen: set[str] = set()
         for name in [*input_names, *extra_columns]:
-            if name in reserved:
+            if name in BOOKKEEPING_COLUMNS or name in response_names:
                 raise ValueError(
-                    f"column name {name!r} is reserved (responses are "
-                    f"{response_names}); rename the input/factor."
+                    f"column name {name!r} is reserved (the workbook's own columns are "
+                    f"{sorted(BOOKKEEPING_COLUMNS)}; responses are {response_names}); "
+                    "rename the input/factor."
                 )
             if name in seen:
                 raise ValueError(f"duplicate column name {name!r}; names must be unique.")
             seen.add(name)
+        for name in input_names:
+            if name in RESERVED_COLUMN_NAMES:
+                raise ValueError(
+                    f"column name {name!r} is reserved (the workbook's own columns are "
+                    f"{sorted(RESERVED_COLUMN_NAMES)}); rename the input/factor."
+                )
 
         path = Path(path)
         wb = _OpenpyxlWorkbook()
@@ -335,7 +356,9 @@ class Workbook:
             ("input_specs", json.dumps([s.to_dict() for s in input_specs], sort_keys=True)),
             ("criterion", criterion),
             ("measurement_error", float(measurement_error)),
-            ("seed", int(seed)),
+            # Excel stores numbers as doubles, so an integer seed beyond 2**53
+            # would come back as a different seed; store those as text.
+            ("seed", int(seed) if abs(int(seed)) < 2**53 else str(int(seed))),
             ("response_name", response_name),
             ("responses", json.dumps([r.to_dict() for r in specs])),
             ("module_callable", module_callable or ""),
@@ -401,7 +424,19 @@ class Workbook:
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"workbook not found: {path}")
-        wb = load_workbook(path)
+        try:
+            wb = load_workbook(path)
+        except Exception as exc:  # openpyxl raises InvalidFileException, BadZipFile, KeyError...
+            from zipfile import BadZipFile
+
+            from openpyxl.utils.exceptions import InvalidFileException
+
+            if isinstance(exc, (InvalidFileException, BadZipFile, KeyError)):
+                raise ValueError(
+                    f"cannot open {path} as an Excel workbook ({exc}). Campaign "
+                    "workbooks are .xlsx files written by `discopt doe new`."
+                ) from exc
+            raise
         required = {
             SHEET_RUNS,
             SHEET_METADATA,
@@ -413,6 +448,7 @@ class Workbook:
         if missing:
             raise ValueError(f"workbook {path} is missing required sheets: {sorted(missing)}")
         obj = cls(path, wb)
+        obj._check_runs_headers()
         if obj._has_embedded_objects():
             import warnings
 
@@ -586,9 +622,37 @@ class Workbook:
     # ------------------------------------------------------------------
 
     def _runs_headers(self) -> list[str]:
+        # Surrounding whitespace is stripped: a header typed as "y " in Excel
+        # would otherwise not match the response "y" and every run would look
+        # pending. Cell positions are unaffected (one entry per column).
         sheet = self._wb[SHEET_RUNS]
         first = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), None)
-        return [str(c) for c in (first or [])]
+        return [str(c).strip() if c is not None else "None" for c in (first or [])]
+
+    def _check_runs_headers(self) -> None:
+        """Refuse a runs sheet whose header row names a column twice.
+
+        Rows are read as ``dict(zip(headers, row))``, so with two columns named
+        ``y`` the last one would silently win -- and a partly filled re-measure
+        column would replace the real responses.
+        """
+        sheet = self._wb[SHEET_RUNS]
+        first = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), None) or ()
+        from openpyxl.utils import get_column_letter
+
+        where: dict[str, list[str]] = {}
+        for i, c in enumerate(first, start=1):
+            if c is None or not str(c).strip():
+                continue
+            where.setdefault(str(c).strip(), []).append(get_column_letter(i))
+        dups = {k: v for k, v in where.items() if len(v) > 1}
+        if dups:
+            listed = "; ".join(f"{k!r} in columns {', '.join(v)}" for k, v in dups.items())
+            raise ValueError(
+                f"the 'runs' sheet of {self.path} has duplicate column header(s): {listed}. "
+                "Each column needs its own name (header whitespace is ignored); rename "
+                "or delete the extra column."
+            )
 
     def _input_column_names(self) -> list[str]:
         return [s.name for s in self.input_specs()]
@@ -701,6 +765,7 @@ class Workbook:
     def run_order(self) -> dict[int, int]:
         """The order the runs were executed in, ``{run_id: position}``.
 
+        Read from the runs sheet's ``run_order`` column (after ``measured_at``).
         A blank ``run_order`` cell means that run went in ``run_id`` order,
         which is the randomized order the design was written in. A number
         overrides it, so a bench that ran #7 before #3 can say so and the drift
@@ -709,9 +774,10 @@ class Workbook:
         Raises
         ------
         ValueError
-            If the filled-in positions repeat, which would make the order
-            ambiguous. Partial completion is fine: the runs left blank keep
-            their ``run_id`` position.
+            If the filled-in positions repeat, or a filled-in position equals
+            the ``run_id`` position of a run left blank, which would make the
+            order ambiguous. Partial completion is fine otherwise: the runs left
+            blank keep their ``run_id`` position.
         """
         headers = self._runs_headers()
         if "run_order" not in headers:  # written before the column existed
@@ -737,6 +803,25 @@ class Workbook:
                 )
             stated[position] = run_id
             out[run_id] = position
+        # A stated position can also collide with the default position of a run
+        # left blank (run 6 says 3 while run 3 is blank, so also 3): the order
+        # is just as ambiguous, so say which runs to fill in.
+        defaults = {pos: rid for rid, pos in out.items() if rid not in stated.values()}
+        clashes = sorted(
+            (pos, rid, defaults[pos])
+            for pos, rid in stated.items()
+            if pos in defaults and defaults[pos] != rid
+        )
+        if clashes:
+            listed = "; ".join(
+                f"run {rid} claims run_order {pos}, which is also run {other}'s position "
+                "(its run_order is blank, so it keeps its run_id)"
+                for pos, rid, other in clashes
+            )
+            raise ValueError(
+                f"{listed}. The executed order has to be unambiguous: fill in run_order "
+                "for the runs whose position changed as well."
+            )
         return out
 
     def _cached_runs_rows(self) -> list[list[Any]]:
@@ -900,8 +985,11 @@ class Workbook:
             for r_i, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), start=2)
             if row and row[0] is not None
         ]
+        failed = set(self.failed_runs())
         out: list[dict[str, Any]] = []
         for r_i, run in zip(sheet_rows, self.all_runs()):
+            if run.get("run_id") in failed:
+                continue
             for n in names:
                 if n not in headers:
                     continue
@@ -921,12 +1009,54 @@ class Workbook:
                     )
         return out
 
+    def _checked_runs(self) -> list[dict[str, Any]]:
+        """:meth:`all_runs`, refusing response cells that are not measurements.
+
+        A response cell holding ``TRUE``/``FALSE`` (read by Python as 1/0) or a
+        non-finite number (``"nan"``, ``"inf"`` typed as text) would otherwise
+        count the run as completed and feed a NaN or a fake 1.0 into the fit.
+        Text that is not a number at all (``"n/a"``) is still read as blank;
+        see :meth:`unreadable_responses`. The cells of a run marked as failed
+        are not checked, since that run is left out whatever they hold.
+        """
+        from openpyxl.utils import get_column_letter
+
+        runs = self.all_runs()
+        headers = self._runs_headers()
+        failed = set(self.failed_runs())
+        bad: list[str] = []
+        for run in runs:
+            if run.get("run_id") in failed:
+                continue
+            for n in self.response_names():
+                if n not in headers:
+                    continue
+                raw = run.get(n)
+                if isinstance(raw, (bool, np.bool_)):
+                    why = "a TRUE/FALSE value, not a measurement"
+                else:
+                    v = _coerce_float(raw)
+                    if v is None or np.isfinite(v):
+                        continue
+                    why = "not a finite number"
+                cell = f"{get_column_letter(headers.index(n) + 1)}"
+                bad.append(f"run {run.get('run_id')} ({n!r}, column {cell}) = {raw!r} is {why}")
+        if bad:
+            raise ValueError(
+                f"invalid response cell(s) in {self.path}: {'; '.join(bad)}. Enter the "
+                "measured number, or clear the cell to mark the run pending."
+            )
+        return runs
+
     def pending_runs(self) -> list[dict[str, Any]]:
-        """Runs with every response blank, except those marked as failed."""
+        """Runs with every response blank, except those marked as failed.
+
+        Raises ``ValueError`` for a response cell that is boolean or not finite.
+        """
         names, failed = self.response_names(), set(self.failed_runs())
         return [
             r
-            for r in self.all_runs()
+            for r in self._checked_runs()
             if not self._has_response(r, names) and r.get("run_id") not in failed
         ]
 
@@ -941,7 +1071,7 @@ class Workbook:
         names, failed = self.response_names(), set(self.failed_runs())
         return [
             r
-            for r in self.all_runs()
+            for r in self._checked_runs()
             if self._has_response(r, names) and r.get("run_id") not in failed
         ]
 

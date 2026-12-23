@@ -28,6 +28,7 @@ Vuong (1989) non-nested LRT.
 
 from __future__ import annotations
 
+import warnings as _warnings
 from dataclasses import dataclass
 from typing import Literal
 
@@ -52,7 +53,9 @@ class ModelSelectionResult:
     scores : dict[str, float]
         Per-model score (lower is better for AIC/BIC).
     weights : dict[str, float] or None
-        Softmax weights of ``-0.5 * Δscore`` (None for LRT / Vuong).
+        Softmax weights of ``-0.5 * Δscore`` (None for LRT / Vuong, and for
+        AICc when some candidate has ``n - p - 1 <= 0``: its AICc is
+        undefined, scored ``+inf``, so Akaike weights are not defined).
     best_model : str
         Name of the top-ranked model.
     p_value : float or None
@@ -105,7 +108,10 @@ def model_selection(
     estimation_results : dict[str, EstimationResult]
         Per-model fitted results keyed by user-chosen names.
     method : {"aic", "aicc", "bic"}, default "aic"
-        Information criterion used to score models.
+        Information criterion used to score models. AICc needs
+        ``n - p - 1 > 0``; a candidate that violates it scores ``+inf`` (it
+        cannot be selected), a ``UserWarning`` names it, and ``weights`` is
+        ``None``. If every candidate violates it a ``ValueError`` is raised.
 
     Returns
     -------
@@ -132,11 +138,16 @@ def model_selection(
         elif method == "aicc":
             # Hurvich & Tsai small-sample correction.
             if n - p - 1 <= 0:
-                warnings_out.append(
-                    f"model {name!r}: n - p - 1 = {n - p - 1} <= 0; "
-                    "AICc undefined, falling back to AIC."
+                # The correction diverges as p -> n - 1: the model is not
+                # estimable at this sample size and must not be selected.
+                msg = (
+                    f"model {name!r}: n - p - 1 = {n - p - 1} <= 0 (n = {n}, p = {p}); "
+                    "AICc is undefined (infinite penalty), so its score is +inf and it "
+                    "cannot be selected. Collect more observations or drop parameters."
                 )
-                scores[name] = 2.0 * p + dev
+                warnings_out.append(msg)
+                _warnings.warn(msg, UserWarning, stacklevel=2)
+                scores[name] = float("inf")
             else:
                 scores[name] = 2.0 * p + dev + (2.0 * p * (p + 1)) / (n - p - 1)
         elif method == "bic":
@@ -144,12 +155,24 @@ def model_selection(
         else:
             raise ValueError(f"Unknown method: {method!r}")
 
+    if all(np.isinf(v) for v in scores.values()):
+        raise ValueError(
+            f"AICc is undefined for every candidate (n = {n} needs n - p - 1 > 0, i.e. "
+            f"p <= {n - 2} parameters). Collect more observations, fit smaller models, "
+            "or use method='aic' / 'bic'."
+        )
     best_model = min(scores, key=lambda name: scores[name])
-    # Softmax weights on -Δscore/2.
-    min_score = min(scores.values())
-    unnormalised = {name: np.exp(-0.5 * (s - min_score)) for name, s in scores.items()}
-    total = sum(unnormalised.values())
-    weights = {name: float(v / total) for name, v in unnormalised.items()}
+    weights: dict[str, float] | None
+    if any(np.isinf(v) for v in scores.values()):
+        # Akaike weights need every candidate's criterion; giving an unscorable
+        # model weight 0 would make the others look dominant by default.
+        weights = None
+    else:
+        # Softmax weights on -Δscore/2.
+        min_score = min(scores.values())
+        unnormalised = {name: np.exp(-0.5 * (s - min_score)) for name, s in scores.items()}
+        total = sum(unnormalised.values())
+        weights = {name: float(v / total) for name, v in unnormalised.items()}
 
     return ModelSelectionResult(
         method=method,

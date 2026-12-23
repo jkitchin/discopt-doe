@@ -51,6 +51,8 @@ from typing import Iterable, Mapping, Sequence, cast
 
 import numpy as np
 
+from discopt.doe._columns import is_bookkeeping_column, parse_flag
+
 
 @dataclass(frozen=True)
 class AnovaEffect:
@@ -122,10 +124,35 @@ def _is_bookkeeping_column(name: str) -> bool:
     ``is_center`` marks center-point rows in factorial/fractional designs; if
     treated as a factor it perfectly confounds with the mid-level of every
     real factor and produces a wrong table. ``replicate``/``run_order`` are
-    likewise bookkeeping, not factors. ``effects_estimates`` excludes the same
-    set, so the two modules agree.
+    likewise bookkeeping, not factors, and so are ``block`` (the point type of
+    a central composite design, or the block of a blocked factorial: name it
+    in ``factors`` to model it) and the split-plot ``whole_plot`` /
+    ``sub_replicate`` indices. ``effects_estimates`` and
+    :mod:`discopt.doe.aliasing` exclude the same set, so the modules agree.
     """
-    return name in {"replicate", "run_order", "is_center"} or name.startswith("_")
+    return is_bookkeeping_column(name)
+
+
+_CCD_POINT_TYPES = {"factorial", "axial", "center"}
+
+
+def _warn_ignored_block(rows: Sequence[Mapping[str, object]], func: str, how: str) -> None:
+    """Warn when an inferred analysis leaves out a ``block`` column that varies.
+
+    The point-type labels of a central composite design are pure bookkeeping
+    and stay silent; real blocks (a blocked factorial) are worth modelling.
+    """
+    if not rows or "block" not in rows[0]:
+        return
+    values = {r.get("block") for r in rows}
+    if len(values) < 2 or values <= _CCD_POINT_TYPES:
+        return
+    warnings.warn(
+        f"{func}: the 'block' column was not treated as a factor (it is a design "
+        f"bookkeeping column); {how} to remove the block-to-block shift from the residual",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def anova_report(
@@ -147,7 +174,10 @@ def anova_report(
     factors : sequence of str, optional
         Which columns to treat as factors. Defaults to every column
         except ``response`` and the bookkeeping columns
-        (``replicate``, ``run_order``, anything starting with ``_``).
+        (``replicate``, ``run_order``, ``is_center``, ``block``,
+        ``whole_plot``, ``sub_replicate``, anything starting with ``_``). A
+        ``block`` column that varies is left out with a warning: list it here
+        to model the blocks.
     interactions : sequence of tuple of str, optional
         Interaction terms to include, e.g. ``[("A", "B"), ("A", "B", "C")]``.
         Each tuple lists the factor names involved.
@@ -177,6 +207,7 @@ def anova_report(
 
     if factors is None:
         factors = [k for k in rows[0].keys() if k != response and not _is_bookkeeping_column(k)]
+        _warn_ignored_block(rows, "anova_report", "list it in factors=")
     factors = list(factors)
     # ``replicate`` is a bookkeeping column, so automatic detection skips it and
     # a caller naming its factors has no reason to list it -- which is exactly
@@ -188,12 +219,20 @@ def anova_report(
         factors.append("replicate")
     if not factors:
         raise ValueError("no factor columns identified")
+    if interactions:
+        colon = [f for f in factors if ":" in str(f)]
+        if colon:
+            raise ValueError(
+                f"factor name(s) {colon} contain ':', which labels interactions (A:B), so "
+                "a main effect could not be told from an interaction in the table; rename them"
+            )
     missing = sorted({c for c in [response, *factors] for r in rows if c not in r})
     if missing:
         raise ValueError(
             f"column(s) {missing} missing from some rows; every row must carry the "
             "response and every factor"
         )
+    rows = _normalize_numeric_text(rows, factors)
 
     y = []
     for r in rows:
@@ -345,7 +384,7 @@ def anova_report(
                 "a requested term is aliased with others (for example an interaction "
                 "in a Latin square, which is confounded with a block), no analysis can "
                 "separate them: drop the term, or replicate the design and leave one "
-                "block out of the model."
+                "block out of the model." + _rsm_hint(rows, factors)
             )
         coef, *_ = np.linalg.lstsq(X_new, y_vec, rcond=None)
         rss_new = float(np.sum((y_vec - X_new @ coef) ** 2))
@@ -406,6 +445,45 @@ def anova_report(
     )
 
 
+def _rsm_hint(rows: Sequence[Mapping[str, object]], factors: Sequence[str]) -> str:
+    """A pointer to the RSM tools when numeric factors have 4+ levels (CCD axial runs)."""
+    many = [
+        f for f in factors if len({r[f] for r in rows}) >= 4 and all(_is_number(r[f]) for r in rows)
+    ]
+    if not many:
+        return ""
+    return (
+        f" Factor(s) {many} are numeric with four or more levels, as in a central "
+        "composite design: ANOVA treats every level as a separate category, which such "
+        "designs cannot support; fit a response-surface model (discopt.doe.rsm) instead."
+    )
+
+
+def _normalize_numeric_text(
+    rows: Sequence[Mapping[str, object]], factors: Sequence[str]
+) -> list[Mapping[str, object]]:
+    """Read numeric text levels (``"80"`` from a CSV) as numbers.
+
+    A factor whose values all read as numbers but some arrive as text would
+    otherwise split one level into two (``80`` and ``"80"``).
+    """
+    convert = [
+        f
+        for f in factors
+        if any(isinstance(r.get(f), str) for r in rows)
+        and all(r.get(f) is not None and _is_number(r.get(f)) for r in rows)
+    ]
+    if not convert:
+        return list(rows)
+    out: list[Mapping[str, object]] = []
+    for r in rows:
+        d = dict(r)
+        for f in convert:
+            d[f] = float(cast(float, d[f]))
+        out.append(d)
+    return out
+
+
 def _is_number(v: object) -> bool:
     if isinstance(v, bool):
         return False
@@ -434,7 +512,7 @@ def _center_rows(rows: Sequence[Mapping[str, object]], factors: Sequence[str]) -
     design = [f for f in factors if f != "replicate"]
     if not design:
         return set()
-    flagged = {i for i, r in enumerate(rows) if bool(r.get("is_center"))}
+    flagged = {i for i, r in enumerate(rows) if parse_flag(r.get("is_center"))}
     if flagged:
         candidates = flagged
     else:
@@ -596,6 +674,9 @@ class LevelMeansTable:
     response: str
     kind: str
     factors: tuple[FactorLevelMeans, ...]
+    #: Centre-point runs of a 2-level design left out of the table (they sit at
+    #: no level of any factor; their information is the curvature check).
+    n_center_excluded: int = 0
 
     def __getitem__(self, factor: str) -> FactorLevelMeans:
         for e in self.factors:
@@ -628,6 +709,11 @@ class LevelMeansTable:
                 for lvl, m in zip(e.levels, e.means)
             )
             lines.append(f"  {e.factor:<12s} {cells}   (delta {e.delta:.4g}, rank {e.rank})")
+        if self.n_center_excluded:
+            lines.append(
+                f"Note: {self.n_center_excluded} centre-point run(s) excluded "
+                "(they are at no factor level)."
+            )
         return "\n".join(lines)
 
     def __str__(self) -> str:
@@ -679,6 +765,11 @@ def level_means(
         levels are sorted and others listed in order of appearance. Levels
         with no run are left out.
 
+    Centre-point runs of a 2-level design (flagged ``is_center``, or at the
+    midpoint of every numeric factor, as :func:`anova_report` detects them)
+    sit at no level of any factor, so they are left out of the table; the
+    count is in ``n_center_excluded`` and noted in the summary.
+
     Returns
     -------
     LevelMeansTable
@@ -714,6 +805,13 @@ def level_means(
     if not factors:
         raise ValueError("no factor columns identified")
     missing = sorted({c for c in [response, *factors] for r in rows if r.get(c) is None})
+    if not missing:
+        rows = _normalize_numeric_text(rows, factors)
+        center = _center_rows(rows, factors)
+        if center:
+            rows = [r for i, r in enumerate(rows) if i not in center]
+    else:
+        center = set()
     if missing:
         raise ValueError(
             f"column(s) {missing} missing or blank in some rows; every row must carry the "
@@ -734,7 +832,12 @@ def level_means(
     table, kind = _level_means_table(rows, np.asarray(y), factors, declared)
     if table is None:
         raise ValueError("the runs cannot separate every main effect, so there are no level means")
-    return LevelMeansTable(response=response, kind=cast(str, kind), factors=tuple(table))
+    return LevelMeansTable(
+        response=response,
+        kind=cast(str, kind),
+        factors=tuple(table),
+        n_center_excluded=len(center),
+    )
 
 
 def _level_means_table(

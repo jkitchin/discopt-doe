@@ -426,3 +426,18 @@ def test_a_module_experiment_with_setups(tmp_path, monkeypatch):
     np.testing.assert_allclose(fim[np.ix_(order, order)], information(theta), rtol=1e-6)
     out = do_extend(ExtendParams(workbook=path, n=1, n_starts=2))
     assert out["setups"] == [4]
+
+
+def test_cells_of_a_failed_run_are_not_checked(tmp_path):
+    path = tmp_path / "w.xlsx"
+    _new(path, constraints=())
+    _fill(path)
+    wb = Workbook.open(path)
+    column = [c.value for c in wb._wb["runs"][1]].index(wb.response_name()) + 1
+    wb._wb["runs"].cell(row=2, column=column).value = "nan"
+    with pytest.raises(ValueError, match="not a finite number"):
+        wb.completed_runs()
+    first = int(wb.all_runs()[0]["run_id"])
+    wb.set_failed_runs([first])
+    assert first not in [int(r["run_id"]) for r in wb.completed_runs() + wb.pending_runs()]
+    assert wb.unreadable_responses() == []

@@ -103,10 +103,12 @@ class TestBuzziFerraris:
         assert r.design["x"] == pytest.approx(2.0, abs=1e-4)
 
     def test_bf_closed_form_value(self):
-        """Scalar 2-model case: T = Δ²/S + 2σ²/S with S = 2σ² + V_i + V_j.
+        """Scalar 2-model case: T = Δ²/S with S = 2σ² + V_i + V_j.
 
-        Regression: the old code used S = σ² + V_i + V_j and dropped the
-        trace term, so it was not the Buzzi-Ferraris-Forzatti statistic.
+        Regression: an early version used S = σ² + V_i + V_j; a later one added
+        a tr(2Σ S⁻¹) term that does not depend on the models' disagreement and
+        rewarded runs where they agree. Neither is the Buzzi-Ferraris-Forzatti
+        statistic.
         """
         from discopt.doe.discrimination import _ModelPrediction, _criterion_buzzi_ferraris
 
@@ -131,7 +133,7 @@ class TestBuzziFerraris:
         }
         total, pw = _criterion_buzzi_ferraris(preds, {"i": 0.5, "j": 0.5})
         S = 2 * sigma2 + vi + vj
-        expected_T = (yi - yj) ** 2 / S + 2 * sigma2 / S
+        expected_T = (yi - yj) ** 2 / S
         assert pw[0, 1] == pytest.approx(expected_T)
         assert total == pytest.approx(0.5 * 0.5 * expected_T)
 

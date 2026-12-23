@@ -66,9 +66,19 @@ def test_a_partly_filled_column_still_reads(tmp_path) -> None:
     path = tmp_path / "w.xlsx"
     _campaign(tmp_path)
     _set(path, 4, "run_order", 1)
+    _set(path, 1, "run_order", 4)
     order = Workbook.open(path).run_order()
-    assert order[4] == 1
+    assert order[4] == 1 and order[1] == 4
     assert order[2] == 2
+
+
+def test_a_stated_position_taken_by_a_blank_run_is_refused(tmp_path) -> None:
+    """Run 4 says 1 while run 1 is blank (so also 1): the order is ambiguous."""
+    path = tmp_path / "w.xlsx"
+    _campaign(tmp_path)
+    _set(path, 4, "run_order", 1)
+    with pytest.raises(ValueError, match="run 4 claims run_order 1, which is also run 1"):
+        Workbook.open(path).run_order()
 
 
 def test_two_runs_claiming_the_same_position_is_refused(tmp_path) -> None:

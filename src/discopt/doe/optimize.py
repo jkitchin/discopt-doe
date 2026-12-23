@@ -190,7 +190,7 @@ from discopt.doe.constraints import (
     compile_constraints,
 )
 from discopt.doe.failures import _success_classifier
-from discopt.doe.surrogate import Surrogate, coerce_surrogate
+from discopt.doe.surrogate import GPSurrogate, Surrogate, coerce_surrogate
 from discopt.doe.workbook import Workbook
 from discopt.doe._seed import SeedLike, normalize_seed
 
@@ -409,6 +409,7 @@ class _MeasuredLimits:
         surrogate: object,
         seed: int | None,
         batch_size: int = 1,
+        standardized: bool = True,
     ) -> None:
         self.limits = list(limits)
         self.batch_size = int(batch_size)
@@ -431,7 +432,7 @@ class _MeasuredLimits:
             # A surrogate object belongs to the response (and may hold a model of
             # it), so the limited column gets a preset.
             preset = surrogate if isinstance(surrogate, str) else "gp"
-            model = coerce_surrogate(preset, random_state=seed)
+            model = _surrogate_on_encoded(preset, seed, standardized)
             model.fit(encoder.encode(known), np.array([_measured(r, column) for r in known]))
             self._surrogates[column] = model
 
@@ -463,6 +464,20 @@ class _MeasuredLimits:
                 margin, _ = c.margin_for(self.batch_size)
                 allowed &= np.maximum(below, above) <= norm.sf(margin) * (1 + 1e-9)
         return p, allowed
+
+
+def _surrogate_on_encoded(surrogate: Any, seed: int | None, standardized: bool) -> Surrogate:
+    """The surrogate for features the encoder produced.
+
+    With standardized inputs the encoder already put every feature on its
+    intended scale (standardized continuous inputs, unit-distance indicators,
+    scaled descriptors), so a preset's length-scale bounds are meant in those
+    units.
+    """
+    made = coerce_surrogate(surrogate, random_state=seed)
+    if isinstance(surrogate, str) and standardized and isinstance(made, GPSurrogate):
+        made.relative_length_scales = False
+    return made
 
 
 def _rows_from_candidates(candidates: Any, names: Sequence[str]) -> list[dict[str, Any]]:
@@ -772,7 +787,13 @@ def optimize_round(
     infeasible_runs : sequence of int, optional
         run_ids of runs that failed (no usable response). With
         ``feasibility_column`` they train a classifier whose probability of
-        feasibility weights the acquisition; they never enter the surrogate.
+        feasibility enters the acquisition; they never enter the surrogate.
+        Candidates with P(feasible) < 0.5 are dropped; among the rest,
+        expected-improvement and max-variance scores are multiplied by
+        P(feasible), while every other acquisition (confidence bounds,
+        steepest ascent, custom callables), whose scores are on the response's
+        own scale, keeps its scores, so the recommendation does not change
+        when a constant is added to the response.
     objectives : sequence of column names, or mapping name -> sense, optional
         Optimize several responses at once (ParEGO; Knowles 2006). Each round
         draws a random weight vector, scalarizes the objectives with an
@@ -837,8 +858,9 @@ def optimize_round(
         ``ResponseLimit("viscosity", lower=200)`` limits a *measured* column of
         the workbook. The threshold is known but where it is crossed is not, so a
         surrogate of that column is fitted to the runs where it was measured, and
-        the probability of meeting the limit weights the acquisition. The
-        incumbent is the best run measured to meet every such limit; until there is one,
+        the probability of meeting the limit weights the acquisition. A run more
+        likely to break a limit than to meet it is left out while there is any
+        other. The incumbent is the best run measured to meet every such limit; until there is one,
         the search looks for the first. With ``confidence=0.95`` only runs with
         at least that probability (for each side of the limit) are proposed; if
         there are none, the most probable one is, with a warning.
@@ -917,6 +939,10 @@ def optimize_round(
         )
 
     encoder = _InputEncoder(names, categorical, standardize_inputs, descriptors, level_effects)
+
+    def _make_surrogate() -> Surrogate:
+        return _surrogate_on_encoded(surrogate, seed, standardize_inputs)
+
     encoder.fit(completed)
     X = encoder.encode(completed)
     if objective_senses:
@@ -926,13 +952,19 @@ def optimize_round(
         Y = None
         y = np.array([float(r[response]) for r in completed], dtype=float)
 
-    s = coerce_surrogate(surrogate, random_state=seed)
+    s = _make_surrogate()
     s.fit(X, y)
     outcome = None
     if outcome_limits:
         measured = [r for r in all_rows if int(r["run_id"]) not in failed_ids]
         outcome = _MeasuredLimits(
-            outcome_limits, measured, encoder, surrogate, seed, int(batch_size)
+            outcome_limits,
+            measured,
+            encoder,
+            surrogate,
+            seed,
+            int(batch_size),
+            standardized=standardize_inputs,
         )
 
     rng = np.random.default_rng(seed)
@@ -1054,7 +1086,7 @@ def optimize_round(
             w = rng.dirichlet(np.ones(Y.shape[1]))
             weights_used.append([float(v) for v in w])
             y_round = _chebyshev_scalarization(Y, w)
-            s = coerce_surrogate(surrogate, random_state=seed)
+            s = _make_surrogate()
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", message="the fitted GP noise sits on its floor")
                 s.fit(X, y_round)
@@ -1080,24 +1112,32 @@ def optimize_round(
             )
             scores = np.asarray(scores, dtype=float).ravel()
         if p_feasible is not None:
-            if np.all(scores >= 0.0):  # EI, max_variance: weight by P(feasible)
-                scores = scores * p_feasible
-            else:  # signed scores (UCB, steepest ascent): drop likely failures
-                scores = np.where(p_feasible >= 0.5, scores, -np.inf)
+            scores = _apply_feasibility(acq_fn, scores, p_feasible)
         if p_limit is not None:
+            # As for P(feasible): by which acquisition is used, never by the sign
+            # of this round's scores (that made the pick depend on an arbitrary
+            # offset of the response), and a run more likely to break a limit
+            # than to meet it is proposed only when no other is left.
             if not allowed.any():
                 scores = p_limit
-            elif np.all((scores >= 0.0) | np.isneginf(scores)):
-                scores = np.where(p_limit > 0, scores, 0.0) * np.where(p_limit > 0, p_limit, 1.0)
             else:
-                scores = np.where(p_limit >= 0.5, scores, -np.inf)
+                likely_met = p_limit >= 0.5
+                if searching or _is_nonnegative_acquisition(acq_fn):
+                    scores = np.where(p_limit > 0, scores, 0.0) * p_limit
+                    if not likely_met[available & now].any():
+                        likely_met = np.ones(len(scores), dtype=bool)
+                scores = np.where(likely_met, scores, -np.inf)
         # Choose among the rows not yet picked, rather than masking with -inf: the
         # feasibility screen may already have put every remaining score at -inf.
         open_idx = np.flatnonzero(available & now)
         if allowed is not None and allowed[open_idx].any():
             open_idx = open_idx[allowed[open_idx]]
         rank = scores
-        if np.unique(scores[open_idx]).size == 1:
+        if p_feasible is not None and not np.isfinite(scores[open_idx]).any():
+            # Every remaining candidate is more likely to fail than not: take
+            # the one most likely to work rather than an arbitrary first row.
+            rank = p_feasible
+        elif np.unique(scores[open_idx]).size == 1:
             # No run promises an improvement: at least meet the limits, or come close.
             if p_limit is not None:
                 rank = p_limit
@@ -1121,7 +1161,7 @@ def optimize_round(
         likely = p_limit is None or p_limit[pick] >= 0.5
         if likely and direction * float(mu_pick[0]) > direction * incumbent_for_acq:
             incumbent_for_acq = float(mu_pick[0])
-        s = coerce_surrogate(surrogate, random_state=seed)
+        s = _make_surrogate()
         # The fantasy points are noiseless by construction, so a noise estimate
         # on its floor says nothing here; the real fit above already warned.
         with warnings.catch_warnings():
@@ -1197,6 +1237,32 @@ def _as_matrix(pool: Any, names: Sequence[str]) -> np.ndarray:
     if arr.size and arr.shape[1] != len(names):
         raise ValueError(f"candidates have {arr.shape[1]} columns; expected {len(names)}")
     return arr
+
+
+def _apply_feasibility(acq_fn: Callable, scores: np.ndarray, p_feasible: np.ndarray) -> np.ndarray:
+    """Fold the probability of feasibility into the acquisition scores.
+
+    Candidates with ``P(feasible) < 0.5`` are dropped for every acquisition.
+    The rest are then weighted by *which* acquisition is used, never by the
+    sign of this round's scores. Expected improvement and max-variance are
+    non-negative by construction and zero for a worthless candidate, so the
+    constrained-EI product ``score * P(feasible)`` (Gardner et al. 2014) is
+    meaningful for them. A confidence bound, steepest ascent or any custom
+    callable is on the scale of the response, so multiplying it by a
+    probability would make the pick depend on an arbitrary offset of the
+    response (``y`` and ``y + 100`` would get different recommendations);
+    those keep their scores.
+    """
+    if _is_nonnegative_acquisition(acq_fn):
+        scores = scores * p_feasible
+    return np.where(p_feasible >= 0.5, scores, -np.inf)
+
+
+def _is_nonnegative_acquisition(acq_fn: Callable) -> bool:
+    """Whether ``acq_fn`` is non-negative by construction (EI, max-variance)."""
+    from discopt.doe.acquisition import expected_improvement, max_variance
+
+    return acq_fn in (expected_improvement, max_variance)
 
 
 _INFEASIBLE_MARKS = {"0", "false", "no", "n", "fail", "failed", "infeasible"}

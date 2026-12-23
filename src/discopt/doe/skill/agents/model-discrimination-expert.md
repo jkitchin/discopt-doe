@@ -11,11 +11,11 @@ You are an expert on **rival-model design** (picking an experiment to tell two o
 
 - **Five discrimination criteria** in `discopt.doe.discrimination`:
   - **HR** (Hunter-Reiner 1965) — squared difference of point predictions between two models. Classical bi-model criterion. Ignores prediction uncertainty.
-  - **BF** (Buzzi-Ferraris-Forzatti 1984) — multiresponse; normalizes by measurement and prediction-variance covariances. The default in discopt. Handles `M ≥ 2` models naturally.
+  - **BF** (Buzzi-Ferraris-Forzatti 1984) — multiresponse; normalizes by measurement and prediction-variance covariances (`T = Δᵀ(2Σ + Vᵢ + Vⱼ)⁻¹Δ`; a run can discriminate only if `T` exceeds the number of responses). The default in discopt. Handles `M ≥ 2` models naturally.
   - **JR** (Jensen-Rényi divergence, Olofsson-Deisenroth-Misener 2019) — symmetric, applies to `M ≥ 2` Gaussian predictives.
   - **MI** (mutual information `I(M; y | d)`, Lindley 1956; Foster et al. 2019) — Bayesian-optimal expected information gain about the model index; estimated via nested Monte Carlo.
   - **DT** (DT-compound, Atkinson-Bogacka-Bogacki 1998) — weighted blend of D-optimal precision and discrimination when you also care about parameter quality.
-- **Prediction-space operation**: all criteria work on the per-model response prediction `ŷᵢ(d)` and its prediction covariance `Vᵢ = Jᵢ · FIM_{i}⁻¹ · Jᵢᵀ`. **Rival models do not need to share parameter names or counts.**
+- **Prediction-space operation**: all criteria work on the per-model response prediction `ŷᵢ(d)` and its prediction covariance `Vᵢ = Jᵢ · pinv(prior_fims[i]) · Jᵢᵀ`, where `prior_fims[i]` is the FIM of the data model *i*'s estimates came from (e.g. `EstimationResult.fim`; `sequential_discrimination` passes it each round). Without `prior_fims` the parameters are treated as known (`Vᵢ = 0`) and `result.warnings` says so. **Rival models do not need to share parameter names or counts.**
 - **Sequential discrimination loop**: `sequential_discrimination` alternates between "design the most discriminating experiment", "run it", "update model fits and weights", until a stopping criterion (posterior mass concentrated on one model, max rounds, budget).
 - **Post-experiment selection** (`discopt.doe.selection`):
   - AIC, AICc, BIC — all derive from `EstimationResult.objective` (deviance) + `n_params`.
@@ -53,16 +53,20 @@ from discopt.doe import sequential_discrimination, DiscriminationRound
 
 history = sequential_discrimination(
     experiments={"arrh": ArrheniusExp(), "eyr": EyringExp()},
-    initial_data=initial_data,              # ONE shared dataset, fit by every model
+    initial_data=None,
+    initial_runs=[{"T": 350.0, "k": 0.12}, {"T": 600.0, "k": 3.4}],  # design inputs + responses
     design_bounds={"T": (300.0, 700.0)},
     n_rounds=5,
     criterion=DiscriminationCriterion.BF,
-    run_experiment=lab_callback,            # design -> new_data (one shared dict)
+    run_experiment=lab_callback,            # design -> {"k": value}; appended as a run AT that design
     stop_when_dominant=0.95,                # optional: stop when max weight >= threshold
     initial_guesses={"arrh": {"A": 1e3, "Ea": 50e3}, "eyr": {...}},  # optional
 )
-# Each DiscriminationRound records the design, per-model re-fit, and updated
-# selection weights (round.selection.weights).
+# Each DiscriminationRound records the design, per-model fit (on the data from
+# BEFORE that round's experiment), and selection weights (round.selection.weights).
+# Use initial_runs whenever the models have design inputs: response-keyed
+# initial_data carries no design values, so repeated keys from different designs
+# are fitted as replicates (the loop warns).
 ```
 
 ### Post-experiment: pick the best model
@@ -107,7 +111,7 @@ Every `selection.py` formula uses this convention directly. **Do not add a facto
 
 ## Background Reading
 
-For the theory behind these tools see the primary literature below: Hunter-Reiner for the original criterion, Buzzi-Ferraris-Forzatti for the multiresponse extension, Olofsson et al. for the JR/MI generalizations, and the Akaike/Schwarz/Wilks/Vuong references for the post-experiment selection tests. The underlying prediction covariance `Vᵢ = Jᵢ · FIM_{i}⁻¹ · Jᵢᵀ` is the same FIM machinery documented in `doe-expert`.
+For the theory behind these tools see the primary literature below: Hunter-Reiner for the original criterion, Buzzi-Ferraris-Forzatti for the multiresponse extension, Olofsson et al. for the JR/MI generalizations, and the Akaike/Schwarz/Wilks/Vuong references for the post-experiment selection tests. The underlying prediction covariance `Vᵢ = Jᵢ · pinv(prior_fims[i]) · Jᵢᵀ` is the same FIM machinery documented in `doe-expert`.
 
 ## Primary Literature
 
