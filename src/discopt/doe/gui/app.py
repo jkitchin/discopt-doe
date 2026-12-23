@@ -39,7 +39,13 @@ from discopt.doe.cli import (
     do_status,
 )
 from discopt.doe.templates import COMBINATORIAL_TEMPLATES
-from discopt.doe.workbook import SHEET_ANOVA, SHEET_HISTORY, SHEET_RUNS, Workbook
+from discopt.doe.workbook import (
+    RESERVED_COLUMN_NAMES,
+    SHEET_ANOVA,
+    SHEET_HISTORY,
+    SHEET_RUNS,
+    Workbook,
+)
 
 _WORKBOOK_ENV = "DISCOPT_DOE_WORKBOOK"
 _LOGO_PATH = Path(__file__).with_name("discopt-logo.png")
@@ -112,12 +118,13 @@ def _runs_df(path: str) -> pd.DataFrame:
     rows = list(sheet.iter_rows(values_only=True))
     if not rows:
         return pd.DataFrame()
-    headers = [str(c) for c in rows[0]]
+    headers = [str(c).strip() if c is not None else "None" for c in rows[0]]
     data = [r for r in rows[1:] if r and r[0] is not None]
     return pd.DataFrame(data, columns=headers)
 
 
-_RESERVED_COLUMN_NAMES = frozenset({"run_id", "batch", "measured_at"})
+# One reserved set for the CLI, Workbook.create and the GUI rename dialog.
+_RESERVED_COLUMN_NAMES = RESERVED_COLUMN_NAMES
 # Templates whose `extend` augments a regression basis greedily (no strategy).
 _CLASSICAL_FOR_EXTEND = frozenset(
     {
@@ -152,8 +159,28 @@ def _rename_columns(
 
     runs = wb[SHEET_RUNS]
     header_row = next(iter(runs.iter_rows(min_row=1, max_row=1)), ())
+    # Refuse a new name that is reserved or already names another column:
+    # either would leave two columns with one header, and reads keep only one.
+    renames = dict(input_renames)
+    if response_rename:
+        renames[response_rename[0]] = response_rename[1]
+    renamed_from = set(renames)
+    kept = {
+        str(c.value).strip()
+        for c in header_row
+        if c.value is not None and str(c.value).strip() not in renamed_from
+    }
+    new_names = list(renames.values())
+    for new in new_names:
+        if new in _RESERVED_COLUMN_NAMES:
+            raise ValueError(
+                f"{new!r} is reserved for the workbook's own columns "
+                f"({', '.join(sorted(_RESERVED_COLUMN_NAMES))}); choose another name."
+            )
+        if new in kept or new_names.count(new) > 1:
+            raise ValueError(f"{new!r} would name two columns of the runs sheet")
     for cell in header_row:
-        val = cell.value
+        val = str(cell.value).strip() if cell.value is not None else None
         if val in input_renames:
             cell.value = input_renames[val]
         elif response_rename and val == response_rename[0]:
@@ -180,8 +207,23 @@ def _rename_columns(
         elif key == "template_args" and val:
             args = json.loads(val)
             levels = args.get("levels")
+            changed = False
             if isinstance(levels, dict):
                 args["levels"] = {input_renames.get(k, k): v for k, v in levels.items()}
+                changed = True
+            noise = args.get("noise_levels")
+            if isinstance(noise, dict):
+                args["noise_levels"] = {input_renames.get(k, k): v for k, v in noise.items()}
+                changed = True
+            if args.get("generators") and input_renames:
+                # 'D=ABC' names factors by letter; rewrite it in the new names
+                # (joined with '*', which parses whatever the names look like).
+                old_names = list(levels) if isinstance(levels, dict) else []
+                args["generators"] = [
+                    _rename_generator(g, old_names, input_renames) for g in args["generators"]
+                ]
+                changed = True
+            if changed:
                 row[1].value = json.dumps(args, sort_keys=True)
 
     # Wipe fit artifacts. parameters keeps its header row; fim/anova are rewritten
@@ -200,6 +242,31 @@ def _rename_columns(
     wb.save(path)
 
 
+def _rename_generator(gen: str, names: list[str], renames: dict[str, str]) -> str:
+    """Rewrite a fractional-factorial generator like ``'D=ABC'`` after renames.
+
+    Parsed with the old factor names, exactly as the design builder parses it
+    (single-letter names concatenate, longer names are separated by ``*``), and
+    written back with the new names joined by ``*``.
+    """
+    import re
+
+    if "=" not in gen:
+        return gen
+    lhs, rhs = (part.strip() for part in gen.split("=", 1))
+    sign = ""
+    if rhs.startswith(("-", "+")):
+        sign, rhs = ("-" if rhs[0] == "-" else ""), rhs[1:].strip()
+    if re.search(r"[*:\s]", rhs):
+        tokens = [t for t in re.split(r"[*:\s]+", rhs) if t]
+    elif names and all(len(n) == 1 for n in names):
+        tokens = list(rhs)
+    else:
+        tokens = [rhs]
+    new_rhs = "*".join(renames.get(t, t) for t in tokens)
+    return f"{renames.get(lhs, lhs)}={sign}{new_rhs}"
+
+
 def _save_responses(path: str, edited: pd.DataFrame, responses: str | list[str]) -> int:
     """Write edited response values back. Returns count of cells updated.
 
@@ -210,7 +277,7 @@ def _save_responses(path: str, edited: pd.DataFrame, responses: str | list[str])
     names = [responses] if isinstance(responses, str) else list(responses)
     wb = openpyxl.load_workbook(path)
     sheet = wb[SHEET_RUNS]
-    headers = [c.value for c in sheet[1]]
+    headers = [str(c.value).strip() if c.value is not None else None for c in sheet[1]]
     id_idx = headers.index("run_id")
     n_updates = 0
     for response in names:
@@ -224,6 +291,10 @@ def _save_responses(path: str, edited: pd.DataFrame, responses: str | list[str])
             if row[id_idx].value is None:
                 continue
             rid = int(row[id_idx].value)
+            if rid not in edits_by_id:
+                # A filtered or partial frame says nothing about the runs it
+                # leaves out; keep their responses as they are.
+                continue
             new_val = edits_by_id.get(rid)
             old_val = row[resp_idx].value
             if pd.isna(new_val) if new_val is not None else True:
@@ -1748,7 +1819,7 @@ def _rename_panel(path: str, status: dict[str, Any]) -> None:
             return
         for c in stripped:
             if c in _RESERVED_COLUMN_NAMES:
-                st.error(f"`{c}` is reserved (run_id / batch / measured_at).")
+                st.error(f"`{c}` is reserved ({' / '.join(sorted(_RESERVED_COLUMN_NAMES))}).")
                 return
 
         new_response_s = stripped[0]
