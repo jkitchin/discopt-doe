@@ -47,7 +47,11 @@ from typing import Mapping, Sequence, cast
 import numpy as np
 
 from discopt.doe.latin import _find_irreducible, _prime_power
-from discopt.doe.screening_designs import GeneralFactorialDesign, _pb_matrix
+from discopt.doe.screening_designs import (
+    GeneralFactorialDesign,
+    _pb_matrix,
+    _regular_two_level_columns,
+)
 from discopt.doe._seed import SeedLike, normalize_seed
 from discopt.doe.anova import _format_level
 
@@ -303,12 +307,14 @@ def orthogonal_array_design(
     columns : mapping name -> column, or sequence of columns, optional
         Needs ``array``. The **1-based** column of each factor, as numbered in
         Taguchi's tables, or a tuple ``(a, b, c)`` of three columns of a
-        two-level array to merge into a four-level factor. By default the
-        basic (independent) columns are filled first and then the
-        highest-order interaction columns, which for two-level arrays gives
-        the classical high-resolution assignment for a few factors (three
-        factors in L8 make a full factorial, four a resolution IV half
-        fraction). An explicit assignment that puts a factor on the interaction
+        two-level array to merge into a four-level factor. By default, for
+        two-level factors in a two-level array (L4, L8, L16, L32, L64), the
+        columns form the maximum-resolution regular fraction
+        (minimum-aberration where the standard tables apply): three factors in
+        L8 make a full factorial, four a resolution IV half fraction, five in
+        L16 resolution V, six to eight in L16 and seven to sixteen in L32
+        resolution IV. Otherwise the basic (independent) columns are filled
+        first and then the highest-order interaction columns. An explicit assignment that puts a factor on the interaction
         column of two other assigned factors (``columns=[1, 2, 3]`` in L8:
         column 3 is 1 x 2) is allowed, as in Taguchi practice, but raises a
         ``UserWarning`` naming the aliased interaction (regular arrays only).
@@ -1134,7 +1140,7 @@ def _plan(
     columns of a two-level array); then dummy-level columns, the fewest
     surplus levels first.
     """
-    order = _default_order(info)
+    order = _default_order(info, sizes)
     free = list(order)
     slots: list[_Slot | None] = [None] * len(sizes)
     k = len(sizes)
@@ -1206,10 +1212,23 @@ def _smallest_array(sizes: Sequence[int]) -> tuple[OrthogonalArrayInfo, list[_Sl
     )
 
 
-def _default_order(info: OrthogonalArrayInfo) -> list[int]:
-    """Column preference: basic columns, then highest-order interactions first."""
+def _default_order(info: OrthogonalArrayInfo, sizes: Sequence[int] = ()) -> list[int]:
+    """Column preference for the automatic assignment.
+
+    For ``k`` two-level factors in a two-level Rao-Hamming array (L4 ... L64),
+    the first ``k`` columns are the maximum-resolution regular fraction
+    (minimum aberration where tabulated; see
+    :func:`~discopt.doe.screening_designs._regular_two_level_columns`).
+    Otherwise: basic columns, then highest-order interactions first.
+    """
     if info.generators is None:
         return list(range(len(info.levels)))
+    if _is_two_level_rh(info) and sizes and all(s == 2 for s in sizes):
+        k = len(sizes)
+        if k < len(info.levels):
+            m = info.runs.bit_length() - 1
+            first = [c - 1 for c in _regular_two_level_columns(m, k)]
+            return first + [j for j in range(len(info.levels)) if j not in first]
 
     def weight(g: str) -> int:
         return sum(ch.isalpha() for ch in g)

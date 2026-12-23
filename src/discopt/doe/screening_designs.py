@@ -28,6 +28,7 @@ apply unchanged.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import random
 import warnings
@@ -130,8 +131,16 @@ def plackett_burman_design(
     Returns
     -------
     FactorialDesign
-        The first ``k`` columns of the ``n_runs``-run design; unused columns
-        are left out (they remain available as error or "dummy" contrasts).
+        ``k`` columns of the ``n_runs``-run design; unused columns are left out
+        (they remain available as error or "dummy" contrasts). For 12, 20 and
+        24 runs these are the first ``k`` cyclic columns. For a power of two
+        the columns form the maximum-resolution (minimum-aberration where the
+        standard tables apply) regular fraction: basic columns first, so
+        ``k <= log2(n_runs)`` factors give a replicated full factorial, then
+        generators such as ``D = ABC`` in 8 runs (resolution IV) or
+        ``E = ABCD`` in 16 (resolution V). Earlier versions took the first
+        ``k`` Sylvester columns, which put the third factor on the ``A x B``
+        interaction column.
     """
     seed = normalize_seed(seed)
     names, lows, highs, numeric = _two_level_factors(factors, center_points)
@@ -146,7 +155,12 @@ def plackett_burman_design(
         raise ValueError(f"n_runs must be one of {supported}, got {n_runs}")
     if n_runs <= k:
         raise ValueError(f"n_runs ({n_runs}) must exceed the number of factors ({k})")
-    H = _pb_matrix(n_runs)[:, :k]
+    H = _pb_matrix(n_runs)
+    if n_runs not in _PB_GENERATORS:  # Sylvester: pick a maximum-resolution regular fraction
+        m = n_runs.bit_length() - 1
+        H = H[:, [c - 1 for c in _regular_two_level_columns(m, k)]]
+    else:
+        H = H[:, :k]
     return _two_level_from_matrix(names, lows, highs, H, center_points, replicates, seed)
 
 
@@ -547,6 +561,87 @@ def generalized_subset_design(
 # --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------
+
+
+# Minimum-aberration generators of regular 2^(k-p) fractions in 2^m runs, as
+# bit patterns over the basic columns (bit i = basic factor i; 7 = ABC), found
+# by exhaustive search over word-length patterns (ties broken toward
+# higher-weight generators). Keys are (m, k); the basic columns 1, 2, 4, ...
+# always come first. Agrees with Chen, Sun & Wu (1993) / Montgomery Table 8.14.
+_MA_GENERATORS: dict[tuple[int, int], tuple[int, ...]] = {
+    (2, 3): (3,),
+    (3, 4): (7,),
+    (3, 5): (7, 3),
+    (3, 6): (7, 3, 5),
+    (3, 7): (7, 3, 5, 6),
+    (4, 5): (15,),
+    (4, 6): (7, 11),
+    (4, 7): (7, 11, 13),
+    (4, 8): (7, 11, 13, 14),
+    (4, 9): (15, 7, 11, 13, 14),
+    (4, 10): (15, 7, 11, 13, 14, 3),
+    (4, 11): (15, 7, 11, 13, 14, 3, 5),
+    (4, 12): (15, 7, 11, 13, 14, 3, 5, 9),
+    (4, 13): (15, 7, 11, 13, 14, 3, 5, 6, 9),
+    (4, 14): (15, 7, 11, 13, 14, 3, 5, 6, 9, 10),
+    (4, 15): (15, 7, 11, 13, 14, 3, 5, 6, 9, 10, 12),
+    (5, 6): (31,),
+    (5, 7): (15, 23),
+    (5, 8): (15, 23, 27),
+    (5, 9): (15, 23, 27, 29),
+    (5, 10): (15, 23, 27, 29, 30),
+    (5, 11): (31, 7, 11, 13, 19, 21),
+    (6, 7): (63,),
+    (6, 8): (31, 39),
+    (6, 9): (31, 47, 51),
+}
+
+
+def _popcount(x: int) -> int:
+    return bin(x).count("1")
+
+
+@functools.lru_cache(maxsize=None)
+def _regular_two_level_columns(m: int, k: int) -> tuple[int, ...]:
+    """Bit patterns (``1 .. 2**m - 1``) of ``k`` columns of a ``2**m``-run array.
+
+    Pattern ``c`` is the Sylvester / Yates-order column whose entry in run
+    ``r`` is ``(-1) ** popcount(r & c)``. The choice has maximum resolution:
+    the basic columns for ``k <= m``; the tabulated minimum-aberration
+    fraction where available; otherwise, while ``k <= 2**(m-1)``, odd-weight
+    columns only (no word of length 3, so resolution IV, which is the maximum
+    there), added greedily to keep the fewest length-4 words; beyond that every
+    odd-weight column plus even-weight columns chosen greedily to keep the
+    fewest length-3 then length-4 words (resolution III is then the maximum).
+    """
+    n = 2**m
+    if not 1 <= k < n:
+        raise ValueError(f"need 1 <= k < {n} columns in a {n}-run array, got {k}")
+    basics = tuple(1 << i for i in range(m))
+    if k <= m:
+        return basics[:k]
+    if (m, k) in _MA_GENERATORS:
+        return basics + _MA_GENERATORS[(m, k)]
+    chosen = list(basics)
+    if k > n // 2:
+        chosen += sorted(
+            (c for c in range(1, n) if _popcount(c) % 2 and c not in basics),
+            key=lambda c: (-_popcount(c), c),
+        )
+    pool = [c for c in range(1, n) if c not in chosen and (k > n // 2 or _popcount(c) % 2)]
+    pool.sort(key=lambda c: (-_popcount(c), c))
+    while len(chosen) < k:
+        have = set(chosen)
+        pairs = [a ^ b for a, b in itertools.combinations(chosen, 2)]
+
+        def cost(c: int) -> tuple[int, int]:
+            # New words through column c: length 3 (c = a b), length 4 (c = a b d).
+            return (pairs.count(c), sum(1 for x in pairs if (x ^ c) in have))
+
+        best = min(pool, key=cost)
+        pool.remove(best)
+        chosen.append(best)
+    return tuple(chosen)
 
 
 def _pb_matrix(n: int) -> np.ndarray:
