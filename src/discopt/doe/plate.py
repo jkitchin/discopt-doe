@@ -90,6 +90,8 @@ _POSITION = ("row", "column", "edge", "surface")
 # Cost of two touching wells with the same content, over the number of wells. One
 # misplaced replicate costs the balance criterion a few tenths of the same unit.
 _APART = 0.4
+# Largest (conditions^2 x wells) for which the layout is refined on the exact variance.
+_REFINE_LIMIT = 3e7
 
 Well = tuple[int, int]
 
@@ -325,6 +327,119 @@ def _balance(
     score = 0.0
     for m, N, S in zip(sizes, counts, sums):
         score += float(((N**2) @ weight / m).sum() + ((S**2).sum(axis=1) / m).sum())
+    if near is not None and apart is not None:
+        score += float(apart[t] @ touching[np.arange(n), t]) / 2
+    return order, score
+
+
+def _refine(
+    order: np.ndarray,
+    treatment: np.ndarray,
+    residual_makers: Sequence[np.ndarray],
+    blocks: np.ndarray,
+    rng: np.random.Generator,
+    near: np.ndarray | None,
+    apart: np.ndarray | None,
+    max_sweeps: int = 20,
+) -> tuple[np.ndarray, float]:
+    """Swap contents to minimize the variance of the differences between treatments.
+
+    ``residual_makers`` are the projections that remove the position effects, one per
+    position model; the criterion adds up the average variances they lead to, relative to
+    the variance without position effects, and the cost ``apart`` of touching replicates.
+    A swap changes the information matrix of a model by a matrix of rank two, so its effect
+    on the trace of the inverse is known in closed form. Slots with a negative block stay.
+    Returns the order unchanged, with an infinite criterion, if treatments are confounded.
+    """
+    t = treatment[order]
+    v, n = int(treatment.max()) + 1, len(t)
+    if v < 2:
+        return order, math.inf
+    T = np.eye(v)[t]
+    r = T.sum(axis=0)
+    plain = float((1 / np.linalg.eigvalsh(np.diag(r) - np.outer(r, r) / n)[1:]).sum())
+    ones = np.full((v, v), n / v**2)
+
+    def start(A: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        G = T.T @ A
+        C = G @ T
+        if np.linalg.eigvalsh((C + C.T) / 2)[1] < 1e-8:
+            return None
+        return G, np.linalg.inv(C + ones)
+
+    order = order.copy()
+    state = [start(A) for A in residual_makers]
+    if any(x is None for x in state):
+        return order, math.inf
+    G = [x[0] for x in state if x is not None]
+    M = [x[1] for x in state if x is not None]
+    MG = [m @ g for m, g in zip(M, G)]
+    MMG = [m @ x for m, x in zip(M, MG)]
+    M2 = [m @ m for m in M]
+    touching = np.zeros((n + 1, v))
+    if near is not None and apart is not None:
+        for i in range(n):
+            touching[near[i], t[i]] += 1.0
+        touching[-1] = 0.0
+    slots = {int(b): np.flatnonzero(blocks == b) for b in np.unique(blocks) if b >= 0}
+    for _ in range(max_sweeps):
+        moved = False
+        for i in rng.permutation(np.flatnonzero(blocks >= 0)):
+            s = slots[int(blocks[i])]
+            a, b = t[i], t[s]  # slot i goes from a to b
+            gain = np.zeros(len(s))
+            for A, g, m, mg, mmg, m2 in zip(residual_makers, G, M, MG, MMG, M2):
+                step = A[i, i] + A[s, s] - 2 * A[i, s]
+                dd = m[b, b] + m[a, a] - 2 * m[a, b]
+                dg = mg[b, i] - mg[b, s] - mg[a, i] + mg[a, s]
+                gg = g[:, i] @ mg[:, i] - 2 * g[:, i] @ mg[:, s]
+                gg = gg + np.einsum("ij,ij->j", g[:, s], mg[:, s])
+                dd2 = m2[b, b] + m2[a, a] - 2 * m2[a, b]
+                dg2 = mmg[b, i] - mmg[b, s] - mmg[a, i] + mmg[a, s]
+                gg2 = mg[:, i] @ mg[:, i] - 2 * mg[:, i] @ mg[:, s]
+                gg2 = gg2 + np.einsum("ij,ij->j", mg[:, s], mg[:, s])
+                k12, k22 = 1 + dg, gg - step
+                det = dd * k22 - k12**2
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    change = -(k22 * dd2 - 2 * k12 * dg2 + dd * gg2) / det
+                gain += np.where(-det > 1e-9, change, math.inf) / plain
+            if near is not None and apart is not None:
+                adjacent = np.isin(s, near[i])
+                gain += apart[a] * (touching[s, a] - adjacent - touching[i, a])
+                gain += apart[b] * (touching[i, b] - adjacent - touching[s, b])
+            gain[b == a] = 0.0
+            k = int(np.argmin(gain))
+            if gain[k] >= -1e-9:
+                continue
+            j, b = s[k], b[k]
+            for q, A in enumerate(residual_makers):
+                row = A[i] - A[j]
+                # C + d g' + g d' + step d d', with d = e_b - e_a and g = G (e_i - e_j)
+                step = row[i] - row[j]
+                gij = G[q][:, i] - G[q][:, j]
+                U = np.zeros((v, 2))
+                U[b, 0], U[a, 0] = 1.0, -1.0
+                U[:, 1] = gij
+                MU = M[q] @ U
+                K = np.array([[0.0, 1.0], [1.0, -step]]) + U.T @ MU
+                M[q] = M[q] - MU @ np.linalg.solve(K, MU.T)
+                M[q] = (M[q] + M[q].T) / 2
+                G[q][b] += row
+                G[q][a] -= row
+                MG[q] = M[q] @ G[q]
+                MMG[q] = M[q] @ MG[q]
+                M2[q] = M[q] @ M[q]
+            if near is not None:
+                for x, y in ((i, j), (j, i)):
+                    touching[near[x], t[x]] -= 1.0
+                    touching[near[x], t[y]] += 1.0
+                touching[-1] = 0.0
+            order[[i, j]] = order[[j, i]]
+            t[[i, j]] = t[[j, i]]
+            moved = True
+        if not moved:
+            break
+    score = sum(float(np.trace(m)) - v / n for m in M) / plain
     if near is not None and apart is not None:
         score += float(apart[t] @ touching[np.arange(n), t]) / 2
     return order, score
@@ -812,7 +927,9 @@ def plate_layout(
     Notes
     -----
     Balancing minimizes how much of the conditions and of the factors' main effects
-    plate, row, column and edge can explain (the (M, S) idea for block designs). Wells
+    plate, row, column and edge can explain (the (M, S) idea for block designs). If the
+    conditions can then be compared with each other, more swaps minimize the average variance
+    of their differences, with rows and columns and with a smooth surface adjusted for. Wells
     of one plate are treated as interchangeable: the layout does not know that a
     dispenser fills a whole column at once.
 
@@ -964,7 +1081,37 @@ def plate_layout(
             if None in entries:  # empty wells may touch
                 apart[problem[0][entries.index(None)]] = 0.0
         starts = 8 if len(slots) <= 200 else 2 if len(slots) <= 400 else 1
-        filled = _best_balance(starts, *problem, groupings, s_plate, rng, near, apart)
+        found = [_balance(*problem, groupings, s_plate, rng, near, apart) for _ in range(starts)]
+        filled = min(found, key=lambda x: x[1])[0]
+        # Balance is a proxy. When the conditions can be compared at all, go on with the
+        # variance of their differences itself. Controls in fixed wells take part, unmoved.
+        v = len(problem[1]) + len(set(fixed.values()))
+        if None not in entries and v**2 * len(slots) <= _REFINE_LIMIT:
+            extra = [(p, w) for p in range(P) for w in fixed]
+            role = {x: k for k, x in enumerate(dict.fromkeys(fixed.values()), len(problem[1]))}
+            treatment = np.concatenate([problem[0], [role[fixed[w]] for _, w in extra]]).astype(int)
+            every = [*slots, *extra]
+            block = np.concatenate([s_plate, np.full(len(extra), -1)]).astype(int)
+            wells_ = [{"plate": p + 1, "row": _row_name(a), "column": b + 1} for p, (a, b) in every]
+            frame = PlateLayout([], factors, shape, P)
+            makers = []
+            models = [(("row", "column"), True), (("surface",), True)]
+            if P > 1:  # also a pattern common to all plates, such as a bad dispenser channel
+                models.append((("row", "column"), False))
+            for terms, per_plate in models:
+                Q = _orthonormal(_position_matrix(frame, wells_, terms, per_plate)[0])
+                makers.append(np.eye(len(every)) - Q @ Q.T)
+            if separate:
+                near = _neighbours(every)
+                apart = np.full(v, _APART / len(slots))
+            tail = np.arange(len(slots), len(every))
+            refined = [
+                _refine(np.concatenate([o, tail]), treatment, makers, block, rng, near, apart)
+                for o, _ in found
+            ]
+            best, value = min(refined, key=lambda x: x[1])
+            if math.isfinite(value):
+                filled = best[: len(slots)]
     else:
         filled = np.arange(len(slots))
         for p in range(P):

@@ -539,3 +539,52 @@ def test_plot():
     lay = plate_layout(EIGHT, wells=24, replicates=2, seed=0)
     assert "plate 1" in lay.plot().get_title()
     assert lay.with_response(np.ones((4, 6))).plot("y").figure is not None
+
+
+def test_refinement_is_optimal_under_swaps():
+    from discopt.doe.plate import _neighbours, _orthonormal, _position_matrix, _refine
+
+    n, rng = 24, np.random.default_rng(0)
+    slots = [(0, (r, c)) for r in range(4) for c in range(6)]
+    wells = [{"plate": 1, "row": "ABCD"[r], "column": c + 1} for _, (r, c) in slots]
+    frame = PlateLayout([], ("t",), (4, 6), 1)
+    makers = []
+    for terms in (("row", "column"), ("surface",)):
+        Q = _orthonormal(_position_matrix(frame, wells, terms, True)[0])
+        makers.append(np.eye(n) - Q @ Q.T)
+    treatment = np.repeat(np.arange(5), [8, 4, 4, 4, 4])
+    near = _neighbours(slots)
+    blocks = np.zeros(n, dtype=int)
+    blocks[0] = -1
+    start = rng.permutation(n)
+    order, score = _refine(start, treatment, makers, blocks, rng, near, np.full(5, 0.4 / n))
+    assert order[0] == start[0] and sorted(order) == list(range(n))
+
+    def direct(order):
+        t = treatment[order]
+        T = np.eye(5)[t]
+        var = [
+            (1 / np.linalg.eigvalsh(T.T @ A @ T)[1:]).sum() for A in (np.eye(n) - 1 / n, *makers)
+        ]
+        touch = sum(t[i] == t[j] for i in range(n) for j in near[i] if 0 <= j < n) / 2
+        return sum(var[1:]) / var[0] + 0.4 / n * touch
+
+    assert score == pytest.approx(direct(order))
+    for i in range(1, n):
+        for j in range(i + 1, n):
+            swapped = order.copy()
+            swapped[[i, j]] = order[[j, i]]
+            assert direct(swapped) >= score - 1e-8
+
+
+def test_refinement_keeps_every_constraint():
+    fixed = {"A1": "neg", "H12": "neg", "D6": "pos", "E7": "pos"}
+    controls = {"neg": ["A1", "H12"], "pos": ["D6", "E7"]}
+    lay = plate_layout(
+        EIGHT, replicates=11, controls=controls, wells=96, exclude=["A2", "A3", "B1", "C1"], seed=0
+    )
+    at = {r["well"]: r["role"] for r in lay.rows}
+    assert {w: at[w] for w in fixed} == fixed and not {"A2", "A3", "B1", "C1"} & set(at)
+    assert Counter(r["trt"] for r in lay.rows if r["role"] == "sample") == dict.fromkeys(
+        "abcdefgh", 11
+    )
