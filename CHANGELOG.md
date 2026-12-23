@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Well plates. `plate_layout` assigns the runs of any design to wells (6 to 1536, or
+  any shape), balancing conditions and factor settings over plates, rows, columns and
+  the edge. It handles controls (spread or in fixed wells), excluded wells, replicates,
+  several plates, and factors that are constant on a plate (`plate_by`). The layout
+  draws plate maps, writes CSV files and liquid-handler worklists, and takes readings
+  back with `with_response`.
+- `plate_analysis` fits plate, row, column or edge effects together with the conditions
+  or a polynomial model, and returns adjusted means, comparisons and corrected
+  readings. Factors that are constant on a plate are tested between plates.
+  `z_prime` gives the Z'-factor of each plate from two controls.
+- A notebook, *Designs on well plates*.
 - Constraints on the runs, stated as data (#97). `constraints=[...]` takes three kinds:
   - `Limit("3*A + 12*B", upper=50)` bounds a known function of the settings, per run
     or, with `over="batch"`, as a total over the runs designed together.

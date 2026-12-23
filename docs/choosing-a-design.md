@@ -20,6 +20,7 @@ the CLI takes as `discopt doe new --template NAME`.
 | …and there are more of them than runs I can afford | Supersaturated | `supersaturated` |
 | …and they have three or more levels (catalysts, solvents, …) | Generalized subset, orthogonal array | `generalized-subset`, `orthogonal-array` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
+| …and the runs go in a 96- or 384-well plate | Any design, then a plate layout | Python: `plate_layout`, `plate_analysis` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
 | Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | `taguchi` |
 | Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken, Doehlert | `central-composite`, `box-behnken`, `doehlert` |
@@ -222,6 +223,12 @@ the other factors vary within it. `split_plot_design` builds that structure and
 `split_plot_anova` tests each effect against the right error term
 {cite:p}`Jones2009-splitplot`. Analysing a split-plot as if it were fully
 randomized makes whole-plot effects look far more significant than they are.
+
+**Well plates.** Wells differ by row, column and distance to the edge, so which
+well a run goes in matters as much as which runs you choose. `plate_layout`
+takes any design on this page and spreads its conditions evenly over the plate,
+and `plate_analysis` removes the position effects from the readings. See
+{doc}`notebooks/well-plates`.
 
 ## Where is the optimum? — response surfaces
 

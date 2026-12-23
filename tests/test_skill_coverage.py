@@ -55,6 +55,8 @@ ALLOWLIST = {
     "LatinDesign",  # latin_square_design
     "BlockedFactorialDesign",  # blocked_factorial_design
     "SplitPlotDesign",  # split_plot_design
+    "PlateLayout",  # plate_layout
+    "PlateAnalysis",  # plate_analysis
     "SplitPlotAnovaTable",  # split_plot_anova
     "AliasStructure",  # alias_structure
     "MixtureBoundsCheck",  # check_mixture_bounds
