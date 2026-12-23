@@ -187,3 +187,60 @@ def test_sequential_discrimination_rejects_both_data_forms():
         sequential_discrimination(
             SHARP, {"y": 1.0}, {"x": (0.0, 2.0)}, initial_runs=[{"x": 1.0, "y": 1.0}]
         )
+
+
+# ── 2. feasibility weighting must not depend on a response offset ────────
+
+
+def _feas_workbook(tmp_path, offset):
+    from openpyxl import load_workbook
+
+    from discopt.doe.workbook import InputSpec, Workbook
+
+    path = tmp_path / f"w{offset}.xlsx"
+    Workbook.create(
+        path,
+        template=None,
+        template_args={},
+        input_specs=[InputSpec("x", -5.0, 5.0)],
+        criterion="custom",
+        measurement_error=0.05,
+        seed=0,
+        response_name="y",
+    )
+    wb = Workbook.open(path)
+    xs = [-4, -2, 0, 1.5, 2.5, 4.5]
+    ids = wb.append_runs(0, [{"x": float(x)} for x in xs])
+    wb.save()
+    book = load_workbook(path)
+    sh = book["runs"]
+    col = [c.value for c in sh[1]].index("y") + 1
+    for i, x in enumerate(xs, start=2):
+        if x != 4.5:
+            sh.cell(row=i, column=col, value=float(-((x - 2) ** 2) + offset))
+    book.save(path)
+    return path, ids[-1]
+
+
+@pytest.mark.parametrize(
+    "criterion,acq", [("maximize", "ucb"), ("minimize", "lcb"), ("maximize", "steepest_ascent")]
+)
+def test_feasibility_pick_is_offset_invariant(tmp_path, criterion, acq):
+    from discopt.doe import optimize_round
+
+    cands = np.linspace(-5, 5, 101).reshape(-1, 1)
+    picks = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for off in (0.0, 100.0, -100.0):
+            path, bad = _feas_workbook(tmp_path, off)
+            r = optimize_round(
+                path,
+                criterion=criterion,
+                acquisition=acq,
+                candidates=cands,
+                infeasible_runs=[bad],
+                seed=0,
+            )
+            picks.append(r.next_designs[0]["x"])
+    assert picks[0] == pytest.approx(picks[1]) == pytest.approx(picks[2])

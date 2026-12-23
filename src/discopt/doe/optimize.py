@@ -579,7 +579,13 @@ def optimize_round(
     infeasible_runs : sequence of int, optional
         run_ids of runs that failed (no usable response). With
         ``feasibility_column`` they train a classifier whose probability of
-        feasibility weights the acquisition; they never enter the surrogate.
+        feasibility enters the acquisition; they never enter the surrogate.
+        Expected improvement and max-variance scores are multiplied by
+        P(feasible); every other acquisition (confidence bounds, steepest
+        ascent, custom callables), whose scores are on the response's own
+        scale, instead drops candidates with P(feasible) < 0.5, so the
+        recommendation does not change when a constant is added to the
+        response.
     objectives : sequence of column names, or mapping name -> sense, optional
         Optimize several responses at once (ParEGO; Knowles 2006). Each round
         draws a random weight vector, scalarizes the objectives with an
@@ -786,10 +792,7 @@ def optimize_round(
         )
         scores = np.asarray(scores, dtype=float).ravel()
         if p_feasible is not None:
-            if np.all(scores >= 0.0):  # EI, max_variance: weight by P(feasible)
-                scores = scores * p_feasible
-            else:  # signed scores (UCB, steepest ascent): drop likely failures
-                scores = np.where(p_feasible >= 0.5, scores, -np.inf)
+            scores = _apply_feasibility(acq_fn, scores, p_feasible)
         # Choose among the rows not yet picked, rather than masking with -inf: the
         # feasibility screen may already have put every remaining score at -inf.
         open_idx = np.flatnonzero(available)
@@ -883,6 +886,26 @@ def _as_matrix(pool: Any, names: Sequence[str]) -> np.ndarray:
     if arr.size and arr.shape[1] != len(names):
         raise ValueError(f"candidates have {arr.shape[1]} columns; expected {len(names)}")
     return arr
+
+
+def _apply_feasibility(acq_fn: Callable, scores: np.ndarray, p_feasible: np.ndarray) -> np.ndarray:
+    """Fold the probability of feasibility into the acquisition scores.
+
+    The rule depends on *which* acquisition is used, never on the sign of this
+    round's scores. Expected improvement and max-variance are non-negative by
+    construction and zero for a worthless candidate, so the constrained-EI
+    product ``score * P(feasible)`` (Gardner et al. 2014) is meaningful. A
+    confidence bound, steepest ascent or any custom callable is on the scale of
+    the response, so multiplying it by a probability would make the pick depend
+    on an arbitrary offset of the response (``y`` and ``y + 100`` would get
+    different recommendations); those keep their scores and drop candidates
+    with ``P(feasible) < 0.5`` instead.
+    """
+    from discopt.doe.acquisition import expected_improvement, max_variance
+
+    if acq_fn in (expected_improvement, max_variance):
+        return scores * p_feasible
+    return np.where(p_feasible >= 0.5, scores, -np.inf)
 
 
 _INFEASIBLE_MARKS = {"0", "false", "no", "n", "fail", "failed", "infeasible"}
