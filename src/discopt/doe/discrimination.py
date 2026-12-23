@@ -49,12 +49,13 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from discopt.doe.constraints import (
+    Branch,
     CompiledConstraints,
     Constraint,
     ResponsePredictor,
-    _nearest,
     compile_constraints,
     has_response_limit,
+    visit_branches,
 )
 from discopt.doe.design import DesignCriterion, _response_predictor
 from discopt.doe._fd import adaptive_fd_step, minimize_in_box
@@ -228,7 +229,7 @@ def discriminate_design(
         result. If False, the best sampled point is returned as-is.
     mi_samples : int, default 2000
         Outer sample count for the MI nested Monte Carlo estimator.
-    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+    constraints : a constraint or a list of them, optional
         Rules the run must satisfy; see :mod:`discopt.doe.constraints`. A
         :class:`ResponseLimit` must hold for *every* candidate model, because it is
         not known which one is right; with ``confidence`` it needs ``prior_fims``
@@ -383,7 +384,7 @@ def discriminate_compound(
         discrimination term uses the prediction covariances of
         :func:`discriminate_design`, so ``λ = 1`` reproduces its design.
         Without it both terms treat the candidate run as the only data.
-    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+    constraints : a constraint or a list of them, optional
         As in :func:`discriminate_design`. With ``normalize=True`` each term's own
         optimum is the best one the constraints allow.
     \*\*kwargs : dict
@@ -1142,7 +1143,29 @@ def _compile_for_models(
                     raise ValueError(f"model {name!r}: {e} (here: prior_fims[{name!r}])") from None
             return out
 
-        predictor = ResponsePredictor(next(iter(each.values())).responses, evaluate)
+        def evaluate_path(design: dict[str, float], need_std: bool) -> list:
+            out: list = []
+            for one in each.values():
+                assert one._evaluate_path is not None
+                out += one._evaluate_path(design, need_std)
+            return out
+
+        models = list(each.values())
+        # Every model has to say how a run goes in time, or a limit throughout it
+        # would hold only for those that do.
+        paths = (
+            [n for one in models for n in one.path_names]
+            if (all(one.path_names for one in models))
+            else []
+        )
+        predictor = ResponsePredictor(
+            models[0].responses,
+            evaluate,
+            noise=[(one.noise or [{}])[0] for one in models],
+            n_parameters=max(one.n_parameters or 0 for one in models) or None,
+            path_names=list(dict.fromkeys(paths)),
+            evaluate_path=evaluate_path,
+        )
     return compile_constraints(constraints, design_bounds, predictor=predictor)
 
 
@@ -1182,32 +1205,53 @@ def _optimize_over_design(
         found = _search_box(objective, design_bounds, starts, local_refine, fd_eps)
         return None if found is None else found[1]
 
+    allowed = compiled
+    compiled = compiled.relaxed()
     best: tuple[float, dict[str, float]] | None = None
     undefined: list[dict[str, float]] = []
-    for branch, witness in zip(compiled.branches, compiled.witnesses):
-        box = np.array([branch[n] for n in compiled.names], dtype=float)
+
+    def visit(k: int) -> float | None:
+        nonlocal best
+        branch, witness = compiled.branches[k], compiled.witnesses[k]
         rows = [[witness[n] for n in compiled.names]]
         for start in _starting_points(branch, n_starts, rng):
             x = np.array([start[n] for n in compiled.names])
             if not compiled.mask(x[None, :])[0]:
-                x = _nearest(x, box, compiled.equality, compiled.inequality)
+                x = compiled.nearest(k, x)
             if x is not None:
                 rows.append([float(v) for v in x])
         unique = [dict(zip(compiled.names, row)) for row in dict.fromkeys(map(tuple, rows))]
         found = _search_box(objective, branch, unique, local_refine, fd_eps, compiled)
         if found is None:
             undefined.append(witness)
-        elif best is None or found[0] < best[0]:
+            return None
+        if best is None or found[0] < best[0]:
             best = found
+        return found[0]
+
+    def guess(k: int) -> float:
+        """The best of a few random runs."""
+        X = compiled.sample_branch(
+            k, 4, lambda box, n: rng.uniform(box[:, 0], box[:, 1], (n, len(box)))
+        )
+        values = []
+        for run in [compiled.witnesses[k], *(dict(zip(compiled.names, map(float, x))) for x in X)]:
+            try:
+                values.append(float(objective(run)))
+            except Exception:  # noqa: BLE001 - the criterion may be undefined there
+                continue
+        return min((v for v in values if np.isfinite(v)), default=np.inf)
+
+    visit_branches(compiled, visit, guess)
     if best is None:
         return None
     if undefined:
         warnings.warn(
-            "a combination that NotTogether allows was skipped, because the criterion "
+            "a combination that the constraints allow was skipped, because the criterion "
             f"could not be evaluated there (for example at {undefined[0]})",
             stacklevel=3,
         )
-    return best[1]
+    return allowed.settle([best[1]], lambda runs: float(objective(runs[0])))[0]
 
 
 def _constrained_descent(
@@ -1216,6 +1260,7 @@ def _constrained_descent(
     bounds: Sequence[tuple[float, float]],
     names: Sequence[str],
     compiled: CompiledConstraints,
+    branch: Branch,
     fd_eps: float | None,
 ) -> tuple[float, np.ndarray]:
     """SLSQP over the unit box, so that neither the units nor the scale of ``fun`` matter."""
@@ -1234,8 +1279,8 @@ def _constrained_descent(
         (x0 - lo) / np.where(span > 0, span, 1.0),
         method="SLSQP",
         bounds=[(0.0, 1.0 if width > 0 else 0.0) for width in span],
-        constraints=[limit("eq", r) for r in compiled.equality]
-        + [limit("ineq", r) for r in compiled.inequality],
+        constraints=[limit("eq", r) for r in branch.equality]
+        + [limit("ineq", r) for r in branch.inequality],
         fd_eps=fd_eps or 1e-6,
         options={"ftol": 1e-10, "maxiter": 200},
     )
@@ -1303,7 +1348,7 @@ def _search_box(
             try:
                 if compiled is not None:
                     value, x = _constrained_descent(
-                        _wrapped, x0, bounds, design_names, compiled, fd_eps
+                        _wrapped, x0, bounds, design_names, compiled, design_bounds, fd_eps
                     )
                 else:
                     res = minimize_in_box(

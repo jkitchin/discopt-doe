@@ -267,7 +267,7 @@ def candidate_exchange_design(
         Whether a candidate may be chosen more than once (replication).
     n_starts, max_sweeps, seed
         Random restarts, a cap on sweeps per restart, and the seed.
-    constraints : Limit, NotTogether or a list of them, optional
+    constraints : Constraint or a list of them, optional
         Constraints given as data (see :mod:`discopt.doe.constraints`), on the
         numeric factors of the candidates. Candidates that break one are left
         out, also of the default region for I and G; ``indices`` still count in

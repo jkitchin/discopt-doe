@@ -158,6 +158,25 @@ def test_response_limit_with_confidence_after_a_fit(tmp_path):
     assert fitted(sure["designs"][0]) < 6 - 1e-3  # a margin for the uncertainty
 
 
+def test_a_confidence_for_the_batch_and_for_measured_values(tmp_path):
+    path = tmp_path / "l.xlsx"
+    _new(path, "linear", AB[:1], n=6)
+    _fill(path, lambda r: 1 + r["A"], 0.3)
+    do_fit({"workbook": path})
+    widest = []
+    for form in ("(confidence 0.95)", "(confidence 0.95 for the batch)"):
+        for measured in ("", ", measured"):
+            text = "3 <= y <= 9 " + form.replace(")", measured + ")")
+            out = _extend(path, n=4, constraints=[text])
+            widest.append(max(abs(d["A"] - 5) for d in out["designs"]))
+            said = " ".join(out["batch_constraints"])
+            assert ("Bonferroni" in said or "Scheffe" in said) == ("batch" in form)
+    one, one_measured, batch, batch_measured = widest
+    assert batch < one and one_measured < one and batch_measured < batch
+    with pytest.raises((DoEError, ValueError), match="ODEExperiment"):
+        _extend(path, constraints=["y <= 6 (throughout)"])
+
+
 def test_response_limit_on_a_linear_model_needs_a_fit(tmp_path):
     path = tmp_path / "l.xlsx"
     with pytest.raises(DoEError, match="no parameter values yet"):
@@ -414,3 +433,27 @@ def test_a_lost_interaction_is_reported(tmp_path):
     )
     with pytest.warns(UserWarning, match="cannot estimate b12:"):
         linear_batch_design("response-surface-2d", 8, constraints=[NotTogether("A", "B")], **args)
+
+
+@pytest.mark.parametrize("command", ["extend", "optimize"])
+def test_a_campaign_budget_counts_the_runs_in_the_workbook(tmp_path, command):
+    path = tmp_path / "c.xlsx"
+    budget = "A + B <= 60 (campaign)"
+    template = "optimize" if command == "optimize" else "linear"
+    _new(path, template, AB, [budget, "A absent or 4 <= A <= 10"], n=4)
+
+    def total():
+        return sum(r["A"] + r["B"] for r in Workbook.open(path).all_runs())
+
+    first = total()
+    assert first <= 60 + 1e-3
+    _fill(path, lambda r: 1 + r["A"] + 2 * r["B"], 0.1)
+    if command == "optimize":
+        do_optimize(OptimizeParams(workbook=path, batch_size=3))
+    else:
+        _extend(path, 3)
+    assert first < total() <= 60 + 1e-3
+    assert not any(1e-6 < r["A"] < 4 - 1e-6 for r in Workbook.open(path).all_runs())
+    # The workbook keeps the budget itself, and status says what is left of it.
+    assert Workbook.open(path).constraints_spec()[0]["upper"] == 60
+    assert "campaign" in do_status({"workbook": path})["constraints"][0]

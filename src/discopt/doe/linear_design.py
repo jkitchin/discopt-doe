@@ -44,12 +44,15 @@ import numpy as np
 from scipy.optimize import minimize
 from discopt.doe._design_gradient import SOFT_MAX_POWER
 from discopt.doe._seed import IntSeedLike, normalize_seed
+from discopt.doe.batch_rules import BatchSearch, criterion_score, hard_to_change
 from discopt.doe.constraints import (
     CompiledConstraints,
     Constraint,
     compile_constraints,
     lost_parameters_message,
+    visit_branches,
 )
+from discopt.doe.setups import grouped_information
 
 # Criterion names. These are the same string values as
 # ``discopt.doe.design.DesignCriterion`` — deliberately duplicated rather than
@@ -783,6 +786,8 @@ class LinearBatchDesignResult:
     active_constraints: list[list[str]] | None = None
     #: The limits on the batch as a whole, each with the total reached.
     batch_constraints: list[str] | None = None
+    #: The setup of each run, numbered from 1, under a ``HardToChange`` rule.
+    setups: list[int] | None = None
 
     @property
     def n_experiments(self) -> int:
@@ -821,6 +826,11 @@ def _basis_evaluator(
     return basis
 
 
+def _setup_ratio(compiled: CompiledConstraints | None) -> float:
+    rule = hard_to_change(compiled)
+    return 0.0 if rule is None else rule.variance_ratio
+
+
 def _uniform_draw(rng: np.random.Generator) -> Callable[[np.ndarray, int], np.ndarray]:
     return lambda box, k: rng.uniform(box[:, 0], box[:, 1], (k, len(box)))
 
@@ -831,19 +841,58 @@ def _on_vector(residual: Any) -> Callable[[np.ndarray], float]:
 
 
 def _search_branches(
-    *args: Any, compiled: CompiledConstraints | None, criterion: str, **kwargs: Any
+    basis: Callable[[np.ndarray], np.ndarray],
+    accumulated: np.ndarray,
+    sigma: float,
+    *args: Any,
+    compiled: CompiledConstraints | None,
+    criterion: str,
+    **kwargs: Any,
 ) -> tuple[np.ndarray, float] | None:
-    """:func:`_search_one_point`, on each branch of the constraints when there are any."""
+    """:func:`_search_one_point`, on the branches of the constraints when there are any."""
     if compiled is None:
-        return _search_one_point(*args, criterion=criterion, **kwargs)
-    found = [
-        _search_one_point(*args, criterion=criterion, compiled=compiled, branch=k, **kwargs)
-        for k in range(len(compiled.branches))
-    ]
-    values = [f for f in found if f is not None]
-    if not values:
-        return None
-    return (max if is_maximized(criterion) else min)(values, key=lambda f: f[1])
+        return _search_one_point(basis, accumulated, sigma, *args, criterion=criterion, **kwargs)
+    sign = -1.0 if is_maximized(criterion) else 1.0
+    best: tuple[np.ndarray, float] | None = None
+
+    def visit(k: int) -> float | None:
+        nonlocal best
+        found = _search_one_point(
+            basis,
+            accumulated,
+            sigma,
+            *args,
+            criterion=criterion,
+            compiled=compiled,
+            branch=k,
+            **kwargs,
+        )
+        if found is None:
+            return None
+        if best is None or sign * found[1] < sign * best[1]:
+            best = found
+        return sign * found[1]
+
+    rng = np.random.default_rng(0)
+    n_p = accumulated.shape[0]
+    ridge = np.asarray(kwargs.get("regularization", 0.0), dtype=np.float64)
+    start = accumulated + (ridge if ridge.ndim == 2 else ridge * np.eye(n_p))
+
+    def guess(k: int) -> float:
+        """The best of a few random runs."""
+        value = np.inf
+        for x in compiled.sample_branch(k, 16, _uniform_draw(rng)):
+            f = basis(x)
+            trial = start + np.outer(f, f) / sigma**2
+            try:
+                v = sign * evaluate_criterion(trial, criterion, region=kwargs.get("region"))
+            except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+                continue
+            value = min(value, v) if np.isfinite(v) else value
+        return value
+
+    visit_branches(compiled, visit, guess)
+    return best
 
 
 def _search_one_point(
@@ -925,12 +974,13 @@ def _search_one_point(
     starts = max(1, int(n_starts))
     drawn: np.ndarray | None = None
     if compiled is not None:
-        box = np.array([compiled.branches[branch][n] for n in input_names], dtype=np.float64)
+        here = compiled.branches[branch]
+        box = np.array([here[n] for n in input_names], dtype=np.float64)
         if feasible_projection is not None and not np.array_equal(box, np.c_[lbs, ubs]):
             feasible_projection = None  # it knows nothing of the factors left out here
         lbs, ubs = box[:, 0], box[:, 1]
-        constraints += [{"type": "eq", "fun": _on_vector(r)} for r in compiled.equality]
-        constraints += [{"type": "ineq", "fun": _on_vector(r)} for r in compiled.inequality]
+        constraints += [{"type": "eq", "fun": _on_vector(r)} for r in here.equality]
+        constraints += [{"type": "ineq", "fun": _on_vector(r)} for r in here.inequality]
         drawn = compiled.sample_branch(branch, starts, _uniform_draw(rng))
         starts = len(drawn)
 
@@ -991,6 +1041,36 @@ def _search_one_point(
     return best_x, (-best_obj if maximize else best_obj)
 
 
+def _settle(
+    compiled: CompiledConstraints,
+    points: Sequence[np.ndarray],
+    basis: Callable[[np.ndarray], np.ndarray],
+    before: np.ndarray,
+    sigma: float,
+    criterion: str,
+    region: Any,
+    equality: Sequence[Callable[[dict[str, float]], float]],
+    inequality: Sequence[Callable[[dict[str, float]], float]],
+    ridge: Any = 0.0,
+) -> tuple[list[np.ndarray], float]:
+    """``points`` moved to the allowed values, and the criterion there."""
+    names = compiled.names
+    sign = -1.0 if is_maximized(criterion) else 1.0
+
+    def value(designs: Sequence[Mapping[str, float]]) -> float:
+        F = np.array([basis(np.array([d[n] for n in names])) for d in designs])
+        fim = before + F.T @ F / float(sigma) ** 2 + ridge
+        return float(evaluate_criterion(fim, criterion, region=region))
+
+    settled = compiled.settle(
+        [dict(zip(names, map(float, x))) for x in points],
+        lambda designs: sign * value(designs),
+        equality=equality,
+        inequality=inequality,
+    )
+    return [np.array([d[n] for n in names]) for d in settled], value(settled)
+
+
 def _resolve_region(
     region: DesignRegion | Sequence[Mapping[str, float]] | np.ndarray | None,
     criterion: str,
@@ -1013,7 +1093,7 @@ def _resolve_region(
     if compiled is not None:
         # Predictions matter where runs are allowed, whatever a batch may total.
         box = design_bounds if region_bounds is None else region_bounds
-        here = compile_constraints(compiled.per_run(), {n: box[n] for n in names})
+        here = compile_constraints(compiled.per_run().relaxed(), {n: box[n] for n in names})
         assert here is not None
         X = here.sample(4096, _uniform_draw(np.random.default_rng(seed)))
         rows = [dict(zip(names, map(float, x))) for x in X]
@@ -1089,6 +1169,14 @@ def _joint_polish(
             for r in residuals:
                 constraints.append(
                     {"type": kind, "fun": lambda zz, r=r: r.values(zz.reshape(n, k))}
+                )
+        for i, b in enumerate(boxes):
+            for is_eq, r in b.own:  # what a rule asks of a run in this branch
+                constraints.append(
+                    {
+                        "type": "eq" if is_eq else "ineq",
+                        "fun": lambda zz, r=r, i=i: r.values(zz.reshape(n, k)[i : i + 1]),
+                    }
                 )
         for kind, g in compiled.batch_residuals():
             constraints.append({"type": kind, "fun": lambda zz, g=g: g(rows_of(zz))})
@@ -1289,7 +1377,7 @@ def linear_optimal_design(
         measurement_error,
         lbs,
         ubs,
-        compiled=compiled,
+        compiled=None if compiled is None else compiled.relaxed(),
         criterion=criterion,
         n_starts=n_starts,
         rng=np.random.default_rng(seed),
@@ -1306,6 +1394,18 @@ def linear_optimal_design(
         )
 
     x, value = found
+    if compiled is not None and compiled.stepped:
+        [x], value = _settle(
+            compiled,
+            [x],
+            basis,
+            accumulated,
+            measurement_error,
+            criterion,
+            region_obj,
+            tuple(equality_constraints or ()),
+            tuple(inequality_constraints or ()),
+        )
     f = basis(x)
     total = accumulated + np.outer(f, f) / (float(measurement_error) ** 2)
     design = {n: float(v) for n, v in zip(names, x)}
@@ -1531,8 +1631,14 @@ def batch_design_from_basis(
         )
 
     compiled = compile_constraints(
-        constraints, {n: design_bounds[n] for n in names}, n_runs=int(n_experiments)
+        constraints,
+        {n: design_bounds[n] for n in names},
+        n_runs=int(n_experiments),
+        batch_rules=True,
     )
+    ruled = compiled is not None and bool(compiled.batch_rules)
+    if ruled and feasible_projection is not None:
+        raise ValueError("rules about the runs together cannot be combined with a projection")
     region_obj = (
         target
         if target is not None
@@ -1553,6 +1659,9 @@ def batch_design_from_basis(
     inv_var = 1.0 / (float(measurement_error) ** 2)
     eq_cons = tuple(equality_constraints or ())
     ineq_cons = tuple(inequality_constraints or ())
+
+    # Gradients cannot follow allowed values: search between them, then settle on them.
+    search = None if compiled is None else compiled.relaxed()
 
     # Scale for the rank-deficiency ridge: the typical information in one run.
     if compiled is None:
@@ -1628,9 +1737,9 @@ def batch_design_from_basis(
             active, reg = build, eps
         else:
             active, reg = D_OPTIMAL, eps
-        here = compiled
-        if compiled is not None and compiled.batch_limits:
-            here = compiled.next_run([dict(zip(names, x)) for x in previous], n_left)
+        here = search
+        if search is not None and search.batch_limits:
+            here = search.next_run([dict(zip(names, x)) for x in previous], n_left)
         return _search_branches(
             basis,
             base,
@@ -1651,7 +1760,47 @@ def batch_design_from_basis(
         )
 
     points: list[np.ndarray] = []
-    for _ in range(int(n_experiments)):
+    plan = None
+    if ruled:
+
+        def without_rules(m: int, known: np.ndarray) -> np.ndarray:
+            free = batch_design_from_basis(
+                basis,
+                m,
+                parameter_names=parameter_names,
+                input_names=names,
+                design_bounds=design_bounds,
+                measurement_error=measurement_error,
+                criterion=criterion,
+                prior_fim=known,
+                equality_constraints=eq_cons,
+                inequality_constraints=ineq_cons,
+                n_starts=n_starts,
+                seed=seed,
+                exchange_passes=exchange_passes,
+                region=None if target is not None else region_obj,
+                target=target,
+                constraints=compiled.without_rules(),
+            )
+            return np.array([[d[n] for n in names] for d in free.designs])
+
+        plan = BatchSearch(
+            compiled,
+            int(n_experiments),
+            lambda x: np.asarray(basis(x), dtype=float)[None, :] / float(measurement_error),
+            accumulated,
+            criterion_score(
+                lambda m: evaluate_criterion(m, criterion, region=region_obj),
+                criterion,
+                n_p if target is None else len(target.names),
+            ),
+            eps,
+            equality=eq_cons,
+            inequality=ineq_cons,
+            seed=seed,
+        ).run(without_rules)
+        points, accumulated = list(plan.X), plan.fim
+    for _ in range(int(n_experiments) - len(points)):
         found = pick(accumulated, rng, previous=points, n_left=int(n_experiments) - len(points))
         if found is None:
             raise RuntimeError(
@@ -1665,7 +1814,7 @@ def batch_design_from_basis(
 
     # Exchange refinement: greedy never revisits an early pick, which leaves
     # runs stranded where they were only useful before the FIM was full rank.
-    if full_rank(accumulated):
+    if plan is None and full_rank(accumulated):
         for stage in stages:
             maximize = is_maximized(stage)
             current = evaluate_criterion(accumulated, stage, region=region_obj)
@@ -1713,6 +1862,7 @@ def batch_design_from_basis(
             or target is not None
             or (compiled is not None and compiled.batch_limits)
         )
+        and plan is None
         and full_rank(accumulated)
         and not eq_cons
         and not ineq_cons
@@ -1729,8 +1879,24 @@ def batch_design_from_basis(
             region_obj,
             lbs,
             ubs,
-            compiled,
+            search,
         )
+
+    if compiled is not None and compiled.stepped and plan is None:
+        before = np.zeros((n_p, n_p)) if prior_fim is None else np.asarray(prior_fim, dtype=float)
+        points, _ = _settle(
+            compiled,
+            points,
+            basis,
+            before,
+            measurement_error,
+            criterion if full_rank(accumulated) else build if target is not None else D_OPTIMAL,
+            region_obj,
+            eq_cons,
+            ineq_cons,
+            ridge=0.0 if full_rank(accumulated) else np.diag(eps),
+        )
+        accumulated = before + sum(np.outer(f, f) for f in map(basis, points)) * inv_var
 
     designs: list[dict[str, float]] = [{n: float(v) for n, v in zip(names, x)} for x in points]
     if compiled is not None and target is None and not full_rank(accumulated):
@@ -1751,9 +1917,14 @@ def batch_design_from_basis(
         if prior_fim is None
         else np.asarray(prior_fim, dtype=np.float64).copy()
     )
-    for x in points:
-        f = basis(x)
-        running = running + np.outer(f, f) * inv_var
+    known = running
+    for k, x in enumerate(points, start=1):
+        if plan is not None and plan.setups is not None:
+            J = np.array([basis(u) for u in points[:k]]) / float(measurement_error)
+            running = known + grouped_information(J, plan.setups[:k], _setup_ratio(compiled))
+        else:
+            f = basis(x)
+            running = running + np.outer(f, f) * inv_var
         if full_rank(running):
             per_round.append(evaluate_criterion(running, criterion, region=region_obj))
         else:
@@ -1766,7 +1937,12 @@ def batch_design_from_basis(
         per_round_criterion=per_round,
         parameter_names=list(parameter_names),
         active_constraints=None if compiled is None else [compiled.active(d) for d in designs],
-        batch_constraints=(compiled and compiled.batch_report(designs)) or None,
+        batch_constraints=(
+            None
+            if compiled is None
+            else [*compiled.batch_report(designs), *(plan.notes if plan else [])] or None
+        ),
+        setups=None if plan is None else plan.setups,
     )
 
 

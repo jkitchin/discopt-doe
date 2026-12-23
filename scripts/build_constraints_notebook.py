@@ -29,12 +29,18 @@ md(
 The settings an experiment may use are rarely just a range per factor. A run may
 not cost more than so much, a liquid has to be viscous enough to measure, two
 reagents must never meet. This notebook designs experiments under such limits.
-There are three kinds:
+The kinds are:
 
 - `Limit`: a known function of the **settings**, such as a cost.
 - `ResponseLimit`: a **response**, such as a viscosity, which the model predicts
   or an earlier run measured.
 - `NotTogether`: factors of which at most **one** may be present in a run.
+- `AbsentOr`, `PresentCount`, `IfThen`: a factor that is absent or within a range, how many
+  factors a run may contain, and requirements that hold only under a condition.
+- `Steps`: a factor that takes only certain values.
+- Rules on the runs of a batch together, such as `HardToChange` and `MaxChange`: runs that
+  share a setup, the order of the runs, how many recipes there are.
+- `AvoidFailures`: keep away from settings where runs failed.
 
 They are data, not code, so a workbook can store them, the command line takes them
 as text, and the result can say which of them restrict each run.
@@ -62,7 +68,21 @@ import discopt.modeling as dm
 import pandas as pd
 from discopt.estimate import Experiment, ExperimentModel
 
-from discopt.doe import Limit, NotTogether, ResponseLimit, batch_optimal_experiment
+from discopt.doe import (
+    AbsentOr,
+    AvoidFailures,
+    HardToChange,
+    IfThen,
+    Limit,
+    MaxChange,
+    NotTogether,
+    PresentCount,
+    ResponseLimit,
+    Steps,
+    after_runs,
+    batch_optimal_experiment,
+)
+from discopt.doe.linear_design import linear_batch_design
 from discopt.doe.symbolic import SymbolicModel, fit_least_squares
 
 
@@ -267,6 +287,44 @@ shrinks as data come in. Three things to know about it:
 - It is per run and per side of the limit, not for the whole batch at once.
 - It needs data that identify every parameter. Without them, leave `confidence` out.
 
+The first two can be changed. `whole_batch=True` asks that all runs of the batch are below
+the limit at once, and `measured=True` that the measured values are, noise included:
+"""
+)
+
+code(
+    r"""
+rows = []
+for label, options in {
+    "true value, each run": {},
+    "true value, whole batch": {"whole_batch": True},
+    "measured value, whole batch": {"whole_batch": True, "measured": True},
+}.items():
+    limit = ResponseLimit("viscosity", upper=120, confidence=0.95, **options)
+    nxt = batch_optimal_experiment(
+        experiment,
+        estimate,
+        bounds,
+        n_experiments=3,
+        prior_fim=information,
+        constraints=[cost, no_gel, limit],
+        seed=0,
+    )
+    highest = max(model.predict(estimate, d) for d in nxt.designs)
+    rows.append({"0.95 for the": label, "highest predicted": highest})
+print("\n".join(nxt.batch_constraints))
+pd.DataFrame(rows).round(1)
+"""
+)
+
+md(
+    r"""
+For a model in time (`ODEExperiment`), `throughout=True` keeps the limit during the whole
+run up to its last sample, not only when a sample is taken.
+
+No confidence of any kind protects against a **wrong model**. If crossing the limit is
+dangerous, the margin has to come from elsewhere.
+
 ## A limit on the whole batch
 
 Some budgets are for all the runs together. With 30 units of $A$ and 6 units of $B$
@@ -290,8 +348,127 @@ table(batch)
 
 md(
     r"""
-The total counts the runs designed in this call. When you design the next batch,
-give what is left in the cupboard as the new limit.
+The total counts the runs designed in this call. For a budget that earlier runs have
+already drawn on, write `over="campaign"` and take those runs off with `after_runs`. The
+command line does this by itself, with the runs in the workbook:
+"""
+)
+
+code(
+    r"""
+budget = Limit("A", upper=50, name="A for the campaign", over="campaign")
+left = after_runs(budget, batch.designs)
+print(left[0])
+"""
+)
+
+md(
+    r"""
+## Which factors a run contains
+
+`NotTogether` is one rule about presence. Three others are common. A dose below what the
+balance can weigh is useless, so $A$ is either left out or at least 2. And a third
+additive $C$ needs $B$ to dissolve:
+"""
+)
+
+code(
+    r"""
+three = linear_batch_design(
+    "linear",
+    6,
+    parameter_names=["b0", "b_A", "b_B", "b_C"],
+    input_names=["A", "B", "C"],
+    design_bounds={"A": (0, 10), "B": (0, 5), "C": (0, 5)},
+    constraints=[
+        AbsentOr("A", 2, 10),
+        IfThen("C present", "B present", present_from=1),
+        PresentCount("A", "B", "C", at_most=2),
+    ],
+    seed=0,
+)
+for run in three.designs:
+    print({k: round(v, 2) for k, v in run.items()})
+"""
+)
+
+md(
+    r"""
+`present_from=1` is needed because the rule can *ask* for $B$. Otherwise a trace of $B$
+would satisfy it.
+
+## An oven that is slow to change
+
+Now a coating is cured at temperature $T$ with a catalyst loading $x$. The oven is set in
+steps of 10 °C and takes half a day to settle, so eight samples have to share four
+settings, and each setting may differ from the one before by at most 60 °C:
+"""
+)
+
+code(
+    r"""
+oven = [
+    Steps("T", 10),
+    HardToChange("T", setups=4, variance_ratio=1),
+    MaxChange("T", 60),
+]
+cure = linear_batch_design(
+    "linear",
+    8,
+    parameter_names=["b0", "b_T", "b_x"],
+    input_names=["T", "x"],
+    design_bounds={"T": (100, 200), "x": (0, 1)},
+    constraints=oven,
+    seed=0,
+)
+plan = pd.DataFrame(cure.designs, index=range(1, 9)).round(2)
+plan.insert(0, "setup", cure.setups)
+print("\n".join(cure.batch_constraints))
+plan
+"""
+)
+
+md(
+    r"""
+The table is in the order to make the samples. Setups 3 and 4 are at the same
+temperature on purpose: the oven is set anew in between, which shows how well a setting
+repeats. The samples of one setup share whatever went
+wrong with that setting of the oven, so for the effect of $T$ they count for less than
+eight separate runs would. `variance_ratio` states how large that shared error is: the variance
+between setups over the variance between samples of one setup. A workbook keeps the setups
+in a column `setup`, and `discopt doe fit` estimates the ratio once there are enough of them.
+
+Randomizing the run order normally protects against a slow drift. Here the order is
+restricted, and the last line of the report says what a drift could still do.
+
+## Runs that failed
+
+Suppose the coating cracked in the two samples that were cured hot with much catalyst. They
+have no number to fit, but the next design should keep away from there:
+"""
+)
+
+code(
+    r"""
+fine = [{"T": 100, "x": 0}, {"T": 100, "x": 1}, {"T": 150, "x": 0.5}, {"T": 200, "x": 0}]
+cracked = [{"T": 200, "x": 1}, {"T": 180, "x": 0.9}]
+careful = linear_batch_design(
+    "linear",
+    4,
+    parameter_names=["b0", "b_T", "b_x"],
+    input_names=["T", "x"],
+    design_bounds={"T": (100, 200), "x": (0, 1)},
+    constraints=[AvoidFailures(fine, cracked)],
+    seed=0,
+)
+pd.DataFrame(careful.designs, index=range(1, 5)).round(2)
+"""
+)
+
+md(
+    r"""
+The rule guesses the chance of success from six yes/no outcomes, so it is rough. With a workbook,
+`discopt doe extend runs.xlsx --failed 5 6` does the same.
 
 ## When the constraints cannot all hold
 
@@ -479,7 +656,8 @@ The GUI and the browser app have a box for the same text.
 
 - **Cost, total solids, a safe region**: `Limit("3*A + 12*B", upper=50)`. The same value for
   `lower` and `upper` makes it an equation.
-- **A stock or a budget for all runs**: `Limit(..., over="batch")`.
+- **A stock or a budget for all runs**: `Limit(..., over="batch")`, or `over="campaign"` to
+  count earlier runs too.
 - **Never combine**: `NotTogether("A", "B")`. With three factors or more, still only one is
   present. To forbid only some pairs, give one `NotTogether` for each pair.
 - **A viscosity, a by-product, a temperature rise**: `ResponseLimit`, with `confidence`
@@ -488,9 +666,14 @@ The GUI and the browser app have a box for the same text.
   Use a model without that term; `doe new` warns if the runs cannot estimate it.
 - **Fixed designs** (factorial, Latin square, central composite and so on) choose their runs in
   advance and cannot take constraints. Use a design that is searched for instead.
-
-"Absent, or between 5 and 20" cannot be written yet: a factor in a `NotTogether` must be
-able to reach zero, and may then take any value up to its upper bound.
+- **Absent, or between 5 and 20**: `AbsentOr("A", 5, 20)`.
+- **At most 3 of these 8**: `PresentCount(..., at_most=3)`.
+- **Only if**: `IfThen("T > 80", "p >= 2")`.
+- **Only whole steps, or listed sizes**: `Steps("T", 5)`, `Steps("vial", values=[2, 5, 20])`.
+- **Set once for several runs**: `HardToChange("T", setups=4)`.
+- **The batch as a whole**: `DistinctRecipes`, `MaxChange`, `CleanAfter`, `MinDistance` and
+  `Required`. They apply where a whole batch is designed at once, so not in `optimize_round`.
+- **Runs that failed**: `AvoidFailures`, or `--failed` on the command line.
 """
 )
 

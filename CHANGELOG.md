@@ -8,17 +8,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Constraints on the runs, stated as data (#97). `constraints=[...]` takes three kinds:
+- Constraints on the runs, stated as data (#97). `constraints=[...]` takes these kinds:
   - `Limit("3*A + 12*B", upper=50)` bounds a known function of the settings, per run
-    or, with `over="batch"`, as a total over the runs designed together.
+    or, with `over="batch"`, as a total over the runs designed together. With
+    `over="campaign"` the runs already in the workbook, measured or pending, use up
+    part of the total; in Python, `after_runs(constraints, runs)` takes them off (#98).
   - `ResponseLimit("viscosity", lower=200, confidence=0.95)` bounds a response. With
     `confidence`, a run is kept only if the prediction meets the limit with that
     probability, given how well the data determine the parameters.
   - `NotTogether("A", "B")` allows at most one of its factors per run, the others
     being exactly zero (or within `tol=`). Runs of one batch may use different factors.
+  - `AbsentOr("A", 5, 20)`: a factor is absent, or within a range (#98).
+  - `PresentCount("A", "B", "C", "D", at_most=2)`: how many of the factors are
+    present; also `at_least=` and `exactly=` (#98).
+  - `IfThen("A present", "B present")` or `IfThen("T > 80", "p >= 2")`: a requirement
+    that holds only under a condition (#98).
+  - `Steps("T", 5)` or `Steps("vial", values=[2, 5, 20])`: a factor takes only multiples
+    of a step, or listed values (#99).
+  - `HardToChange("T", setups=4)`: a furnace or a bath is set once for several runs. The
+    design, the predicted precision and the fit of the workbook all count the error that
+    the runs of one setup share. `variance_ratio=` is the size of that error relative to
+    the run error, and is estimated from the data once there are enough setups;
+    `--setup-ratio` overrides it. A `setup` column in the workbook says which runs belong
+    together (#100).
+  - Rules on the runs of a batch together (#101): `DistinctRecipes` (at most so many
+    recipes, or at least so many repeats), `MaxChange` (from one run to the next),
+    `CleanAfter` (how often to clean), `MinDistance` (between runs) and `Required` (runs
+    that every batch includes). A rule about the order makes the order part of the
+    design, and the report says what a steady drift over the batch would do.
+  - `ResponseLimit` (#102) also takes `whole_batch=True` (the confidence covers all runs
+    of the batch together), `measured=True` (it covers the measured value, noise
+    included) and `throughout=True` (the limit holds during a whole run of an
+    `ODEExperiment`, not only at the sampling times).
 
   Results list `active_constraints` for each run and `batch_constraints`. Constraints
-  that no run can satisfy raise an error naming the ones that conflict.
+  that no run can satisfy raise an error naming the ones that conflict. When the rules
+  allow more than 24 combinations of factors, the search starts from the most promising
+  ones and improves by swaps instead of searching each combination.
 - `constraints=` works in optimal, batch, sequential, robust, linear, exchange and
   trade-off designs, in model discrimination, in certificates, and in both optimize
   rounds. In `optimize_round` a `ResponseLimit` names a measured column: a second
@@ -29,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rounds reuse them, and `--clear-constraints` drops them. The GUI and the browser app
   have a box for the same text. `parse_constraint`, `constraints_to_spec` and
   `constraints_from_spec` convert them in Python.
+- Runs that fail teach where not to go (#102). `extend` and `optimize` take
+  `--failed RUN_ID ...` (and `--not-failed`), `sequential_doe` and
+  `sequential_discrimination` accept a run without a result, and new runs keep away from
+  settings like those. In Python, `AvoidFailures(completed, failed)` is the constraint.
 - A notebook, *Designing with constraints*, and a section in *Choosing a design*.
 - `experiment_region(constraints=)`, also used for the default region of the I and G
   criteria when `constraints` is given, so that they only count predictions at

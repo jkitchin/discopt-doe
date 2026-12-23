@@ -420,6 +420,62 @@ class ODEExperiment(Experiment):
             store[key] = (jax.jit(resp), jax.jit(jax.jacfwd(resp, argnums=0)))
         return store[key]
 
+    @property
+    def path_names(self) -> list[str]:
+        """What :meth:`path` follows along a run: the measured quantities and the states."""
+        return list(dict.fromkeys([*self.measured, *self.state_names]))
+
+    def path(
+        self, theta: Mapping[str, float], design: Mapping[str, float], n_times: int = 101
+    ) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """One run from its start to its last sampling time.
+
+        Returns the ``n_times`` equally spaced times, and per name in
+        :attr:`path_names` the values at them and their sensitivities to the
+        parameters, ``(n_times, n_parameters)``.
+        """
+        from discopt.doe.fim import _experiment_fingerprint
+
+        jax, jnp = _jax()
+        key = (_experiment_fingerprint(self), int(n_times))
+        store = self.__dict__.setdefault("_ode_paths", {})
+        if key not in store:
+            store.clear()
+            states = [n for n in self.state_names if n not in self.measured]
+
+            def values(theta_vec, u_vec):
+                p = self._as_dict(self.parameter_names, theta_vec)
+                u = self._as_dict(self.design_names, u_vec)
+                ends = jnp.stack(
+                    [
+                        jnp.asarray(u[t] if isinstance(t, str) else t, dtype=float)
+                        for t in self.sample_times
+                    ]
+                )
+                t0 = jnp.asarray(self.t0, dtype=float)
+                ts = t0 + (jnp.max(ends) - t0) * jnp.linspace(0.0, 1.0, int(n_times))
+                x0 = self._initial_state(p, u)
+                # The start is known; a solver need not cope with a step of zero.
+                xs = jnp.concatenate([x0[None], self._states_at(x0, ts[1:], p, u)])
+                measured = jax.vmap(lambda x: self._measure(x, p, u))(xs)
+                others = xs[:, jnp.asarray([self.state_names.index(n) for n in states], dtype=int)]
+                return jnp.concatenate([measured, others], axis=1), ts
+
+            store[key] = (
+                [*self.measured, *states],
+                jax.jit(values),
+                jax.jit(jax.jacfwd(lambda t, u: values(t, u)[0], argnums=0)),
+            )
+        names, run, slope = store[key]
+        vectors = self._vectors(theta, design)
+        y, ts = run(*vectors)
+        y, J = np.asarray(y, dtype=float), np.asarray(slope(*vectors), dtype=float)
+        return (
+            np.asarray(ts, dtype=float),
+            {n: y[:, i] for i, n in enumerate(names)},
+            {n: J[:, i] for i, n in enumerate(names)},
+        )
+
     def _vectors(self, theta, design):
         _, jnp = _jax()
         args = self._args(theta, design)

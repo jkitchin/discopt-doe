@@ -541,6 +541,30 @@ class Workbook:
         """Store (or with ``None`` clear) the constraints `extend` and `optimize` keep to."""
         self._set_metadata("constraints", json.dumps([dict(c) for c in spec]) if spec else "")
 
+    def setup_ratio(self) -> float | None:
+        """The setup/run variance ratio of the last fit, if it used one."""
+        v = self.metadata().get("setup_ratio")
+        return None if v is None or v == "" else float(v)
+
+    def set_setup_ratio(self, ratio: float | None) -> None:
+        self._set_metadata("setup_ratio", "" if ratio is None else repr(float(ratio)))
+
+    def failed_runs(self) -> list[int]:
+        """Ids of the runs marked as failed: made, but without a usable result."""
+        raw = self.metadata().get("failed_runs")
+        return [int(i) for i in json.loads(raw)] if raw else []
+
+    def set_failed_runs(self, run_ids: Sequence[int]) -> None:
+        """Mark exactly these runs as failed.
+
+        They count neither as completed nor as pending, whatever their cells hold.
+        """
+        ids = sorted({int(i) for i in run_ids})
+        unknown = sorted(set(ids) - {int(r["run_id"]) for r in self.all_runs()})
+        if unknown:
+            raise ValueError(f"no run with id {unknown} in the workbook")
+        self._set_metadata("failed_runs", json.dumps(ids) if ids else "")
+
     def set_target_profile_cache(self, entry: Mapping[str, Any] | None) -> None:
         """Store the last ``status --profile`` result with the key it is valid for."""
         self._set_metadata("target_profile_cache", json.dumps(dict(entry)) if entry else "")
@@ -569,14 +593,77 @@ class Workbook:
     def _input_column_names(self) -> list[str]:
         return [s.name for s in self.input_specs()]
 
-    def append_runs(self, batch_idx: int, runs: Sequence[Mapping[str, object]]) -> list[int]:
-        """Append a batch of pending runs to the workbook. Returns the new run_ids."""
+    def _has_setups(self) -> bool:
+        """Whether the runs sheet has the package's own ``setup`` column.
+
+        It is appended after the other automatic columns, so an input or extra
+        column that happens to be called ``setup`` comes before them.
+        """
+        headers = self._runs_headers()
+        return (
+            "setup" in headers[headers.index("measured_at") :]
+            if "measured_at" in headers
+            else False
+        )
+
+    def _add_setup_column(self) -> None:
+        if self._has_setups():
+            return
+        headers = self._runs_headers()
+        if "setup" in headers:
+            raise ValueError(
+                "a hard-to-change factor needs a column named 'setup' in the runs sheet, and "
+                "this workbook already has an input or extra column of that name; rename it"
+            )
+        self._wb[SHEET_RUNS].cell(row=1, column=len(headers) + 1).value = "setup"
+
+    def run_setups(self, runs: Sequence[Mapping[str, Any]]) -> list[Any] | None:
+        """The setup each of these runs was made in, or ``None`` without a ``setup`` column.
+
+        Runs with the same entry share a setup, also across batches. A blank
+        entry is a setup of its own.
+        """
+        if not self._has_setups():
+            return None
+        out: list[Any] = []
+        for run in runs:
+            raw = run.get("setup")
+            if raw is None or not str(raw).strip():
+                out.append(("run", run.get("run_id")))
+                continue
+            try:
+                out.append(float(raw))
+            except (TypeError, ValueError):
+                out.append(str(raw).strip())
+        return out
+
+    def append_runs(
+        self,
+        batch_idx: int,
+        runs: Sequence[Mapping[str, object]],
+        *,
+        setups: Sequence[int] | None = None,
+    ) -> list[int]:
+        """Append a batch of pending runs to the workbook. Returns the new run_ids.
+
+        ``setups`` numbers the setup of each run, for a hard-to-change factor.
+        The numbers go in a ``setup`` column, counted on from those already there.
+        """
         sheet = self._wb[SHEET_RUNS]
+        first_setup = 0
+        if setups is not None:
+            if len(setups) != len(runs):
+                raise ValueError(f"{len(setups)} setups for {len(runs)} runs")
+            self._add_setup_column()
+            used = [s for s in self.run_setups(self.all_runs()) or [] if isinstance(s, float)]
+            first_setup = int(max(used, default=0))
         # Built from the header names rather than from slice positions: the
         # layout has grown a column before (run_order) and slicing is how that
         # kind of change turns into a silently misplaced value.
         headers = self._runs_headers()
         automatic = {"run_id", "batch", *self.response_names(), "measured_at", "run_order"}
+        if self._has_setups():
+            automatic.add("setup")
         middle = [h for h in headers[2:] if h not in automatic] or self._input_column_names()
         # Determine next run_id
         existing_ids = []
@@ -588,8 +675,10 @@ class Workbook:
                     continue
         next_id = (max(existing_ids) + 1) if existing_ids else 1
         new_ids: list[int] = []
-        for run in runs:
+        for i, run in enumerate(runs):
             values: dict[str, Any] = {"run_id": next_id, "batch": int(batch_idx)}
+            if setups is not None:
+                values["setup"] = first_setup + int(setups[i])
             for nm in middle:
                 v = run.get(nm)
                 values[nm] = (
@@ -833,9 +922,13 @@ class Workbook:
         return out
 
     def pending_runs(self) -> list[dict[str, Any]]:
-        """Runs with every response blank."""
-        names = self.response_names()
-        return [r for r in self.all_runs() if not self._has_response(r, names)]
+        """Runs with every response blank, except those marked as failed."""
+        names, failed = self.response_names(), set(self.failed_runs())
+        return [
+            r
+            for r in self.all_runs()
+            if not self._has_response(r, names) and r.get("run_id") not in failed
+        ]
 
     def completed_runs(self) -> list[dict[str, Any]]:
         """Runs with at least one response filled in.
@@ -843,9 +936,14 @@ class Workbook:
         With several responses a completed run may still have blank cells (a
         phase not assayed, say). Those are missing values: the fit drops them
         from the likelihood and the prior FIM counts only what was measured.
+        Runs marked as failed (:meth:`set_failed_runs`) are left out.
         """
-        names = self.response_names()
-        return [r for r in self.all_runs() if self._has_response(r, names)]
+        names, failed = self.response_names(), set(self.failed_runs())
+        return [
+            r
+            for r in self.all_runs()
+            if self._has_response(r, names) and r.get("run_id") not in failed
+        ]
 
     def next_batch_index(self) -> int:
         batches = [r.get("batch") for r in self.all_runs()]
