@@ -181,7 +181,15 @@ def basis_parameter_names(basis: str, n_inputs: int) -> list[str]:
         main = [f"b{i + 1}" for i in range(n_inputs)]
         squares = [f"b{i + 1}{i + 1}" for i in range(n_inputs)]
         cross = [f"b{i + 1}{j + 1}" for i in range(n_inputs) for j in range(i + 1, n_inputs)]
-        return ["b0", *main, *squares, *cross]
+        names = ["b0", *main, *squares, *cross]
+        if len(set(names)) != len(names):
+            dup = sorted({n for n in names if names.count(n) > 1})
+            raise ValueError(
+                f"the quadratic basis in {n_inputs} factors would give duplicate coefficient "
+                f"names {dup[:5]} (e.g. the main effect of factor 11 and the square of factor "
+                "1 are both 'b11'); the bNN naming supports at most 10 factors"
+            )
+        return names
     raise ValueError(f"unknown basis {basis!r}; expected one of {list(BASES)}")
 
 
