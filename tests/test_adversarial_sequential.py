@@ -120,3 +120,70 @@ def test_mi_is_within_its_bounds_and_zero_priors_are_quiet():
                 sharp, PE, {"x": 2.0}, criterion=crit, model_priors={"lin": 1, "quad": 0}, seed=0
             )
             assert v == pytest.approx(0.0, abs=1e-8)
+
+
+# ── 3. sequential_discrimination must not fit new designs as replicates ──
+
+
+def _quad_truth(seed=0):
+    rng = np.random.default_rng(seed)
+
+    def run(d):
+        return {"y": float(d["x"] ** 2 + 0.05 * rng.normal())}
+
+    return run
+
+
+SHARP = {"lin": _Power(1, 0.05), "quad": _Power(2, 0.05)}
+GUESS = {"lin": {"a": 1.0}, "quad": {"a": 1.0}}
+
+
+def test_sequential_discrimination_warns_on_response_keyed_replicates():
+    from discopt.doe import sequential_discrimination
+
+    with pytest.warns(UserWarning, match="fitted as replicates"):
+        sequential_discrimination(
+            SHARP,
+            {"y": np.array([1.0])},
+            {"x": (0.0, 2.0)},
+            n_rounds=2,
+            run_experiment=_quad_truth(),
+            initial_guesses=GUESS,
+            seed=0,
+            n_starts=3,
+            stop_when_dominant=0.999,
+        )
+
+
+def test_sequential_discrimination_runs_attach_the_design():
+    from discopt.doe import sequential_discrimination
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        rounds = sequential_discrimination(
+            SHARP,
+            None,
+            {"x": (0.0, 2.0)},
+            initial_runs=[{"x": 1.0, "y": 1.0}],
+            n_rounds=4,
+            run_experiment=_quad_truth(),
+            initial_guesses=GUESS,
+            seed=0,
+            n_starts=3,
+            stop_when_dominant=0.999,
+        )
+    last = rounds[-1]
+    assert last.selection.weights["quad"] > 0.99
+    assert last.estimation_results["quad"].parameters["a"] == pytest.approx(1.0, abs=0.05)
+    # the round's fit is on the runs before this round's experiment
+    assert len(last.runs) == len(rounds)
+    assert rounds[0].runs == [{"x": 1.0, "y": 1.0}]
+
+
+def test_sequential_discrimination_rejects_both_data_forms():
+    from discopt.doe import sequential_discrimination
+
+    with pytest.raises(ValueError, match="not both"):
+        sequential_discrimination(
+            SHARP, {"y": 1.0}, {"x": (0.0, 2.0)}, initial_runs=[{"x": 1.0, "y": 1.0}]
+        )

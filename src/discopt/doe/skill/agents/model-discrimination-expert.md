@@ -53,16 +53,20 @@ from discopt.doe import sequential_discrimination, DiscriminationRound
 
 history = sequential_discrimination(
     experiments={"arrh": ArrheniusExp(), "eyr": EyringExp()},
-    initial_data=initial_data,              # ONE shared dataset, fit by every model
+    initial_data=None,
+    initial_runs=[{"T": 350.0, "k": 0.12}, {"T": 600.0, "k": 3.4}],  # design inputs + responses
     design_bounds={"T": (300.0, 700.0)},
     n_rounds=5,
     criterion=DiscriminationCriterion.BF,
-    run_experiment=lab_callback,            # design -> new_data (one shared dict)
+    run_experiment=lab_callback,            # design -> {"k": value}; appended as a run AT that design
     stop_when_dominant=0.95,                # optional: stop when max weight >= threshold
     initial_guesses={"arrh": {"A": 1e3, "Ea": 50e3}, "eyr": {...}},  # optional
 )
-# Each DiscriminationRound records the design, per-model re-fit, and updated
-# selection weights (round.selection.weights).
+# Each DiscriminationRound records the design, per-model fit (on the data from
+# BEFORE that round's experiment), and selection weights (round.selection.weights).
+# Use initial_runs whenever the models have design inputs: response-keyed
+# initial_data carries no design values, so repeated keys from different designs
+# are fitted as replicates (the loop warns).
 ```
 
 ### Post-experiment: pick the best model
