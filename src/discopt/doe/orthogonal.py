@@ -47,7 +47,11 @@ from typing import Mapping, Sequence, cast
 import numpy as np
 
 from discopt.doe.latin import _find_irreducible, _prime_power
-from discopt.doe.screening_designs import GeneralFactorialDesign, _pb_matrix
+from discopt.doe.screening_designs import (
+    GeneralFactorialDesign,
+    _pb_matrix,
+    _regular_two_level_columns,
+)
 from discopt.doe._seed import SeedLike, normalize_seed
 from discopt.doe.anova import _format_level
 
@@ -303,12 +307,14 @@ def orthogonal_array_design(
     columns : mapping name -> column, or sequence of columns, optional
         Needs ``array``. The **1-based** column of each factor, as numbered in
         Taguchi's tables, or a tuple ``(a, b, c)`` of three columns of a
-        two-level array to merge into a four-level factor. By default the
-        basic (independent) columns are filled first and then the
-        highest-order interaction columns, which for two-level arrays gives
-        the classical high-resolution assignment for a few factors (three
-        factors in L8 make a full factorial, four a resolution IV half
-        fraction). An explicit assignment that puts a factor on the interaction
+        two-level array to merge into a four-level factor. By default, for
+        two-level factors in a two-level array (L4, L8, L16, L32, L64), the
+        columns form the maximum-resolution regular fraction
+        (minimum-aberration where the standard tables apply): three factors in
+        L8 make a full factorial, four a resolution IV half fraction, five in
+        L16 resolution V, six to eight in L16 and seven to sixteen in L32
+        resolution IV. Otherwise the basic (independent) columns are filled
+        first and then the highest-order interaction columns. An explicit assignment that puts a factor on the interaction
         column of two other assigned factors (``columns=[1, 2, 3]`` in L8:
         column 3 is 1 x 2) is allowed, as in Taguchi practice, but raises a
         ``UserWarning`` naming the aliased interaction (regular arrays only).
@@ -588,6 +594,9 @@ def signal_to_noise(y: Sequence[float] | np.ndarray, kind: str) -> float:
           Defined for positive responses only; zero or negative values raise
           (shift or transform the response first).
         * ``"smaller"`` (smaller-the-better): :math:`-10\\log_{10}\\overline{y^2}`.
+          The ideal is 0, so this assumes nonnegative responses (or a signed
+          deviation from 0); negative values warn, since ``-10`` scores as
+          badly as ``+10``.
         * ``"nominal"`` (nominal-the-best, Taguchi's type I):
           :math:`10\\log_{10}(\\bar y^2/s^2)`, with :math:`s^2` the sample
           variance (``ddof=1``), for a response put on target by a scaling
@@ -607,6 +616,16 @@ def signal_to_noise(y: Sequence[float] | np.ndarray, kind: str) -> float:
     if not np.all(np.isfinite(arr)):
         raise ValueError("responses must be finite")
     if kind == "smaller":
+        if np.any(arr < 0):
+            warnings.warn(
+                "smaller-the-better S/N measures the distance of y from 0 (mean of y^2), "
+                f"so negative responses {arr[arr < 0].tolist()[:5]} count as badly as "
+                "positive ones of the same size. That is right for a signed deviation "
+                "whose ideal is 0; if more negative is better, use kind='larger' on a "
+                "positive transform of -y instead.",
+                UserWarning,
+                stacklevel=2,
+            )
         msd = float(np.mean(arr**2))
         return math.inf if msd == 0 else -10.0 * math.log10(msd)
     if kind == "larger":
@@ -641,7 +660,8 @@ class TaguchiAnalysis:
     factors : tuple of str
         The control factors analysed.
     runs : list of dict
-        One entry per control setting: the factor levels, ``n`` (number of
+        One entry per control setting (inner-array run): the levels of every
+        control factor, ``n`` (number of
         responses), ``mean``, ``std`` and ``sn``.
     level_sn, level_mean : dict factor -> dict level -> float
         Average S/N and average response at each level of each factor (the
@@ -784,10 +804,15 @@ def taguchi_analysis(
     kind : {"larger", "smaller", "nominal", "nominal_variance"}
         S/N type; see :func:`signal_to_noise`.
     factors : sequence of str, optional
-        Control factors to group by (``TaguchiDesign.control_factors``).
+        Control factors to report (``TaguchiDesign.control_factors``).
         Noise factors must *not* be included: they are what the S/N averages
         over. Defaults to ``design.control_factors``; required without
-        ``design``.
+        ``design``. With ``design``, the S/N is always computed per inner-array
+        run (all of the design's control factors fixed) and ``factors`` only
+        selects which factors' response tables are shown, so a subset such as
+        ``factors=["B"]`` does not pool the other control factors' variation
+        into the "noise". Without ``design`` the rows are grouped by
+        ``factors`` alone, so list every control factor.
     levels : mapping name -> sequence of levels, optional
         The order in which to list each factor's levels in the response
         tables. Defaults to the design's level order when ``design`` is
@@ -826,6 +851,9 @@ def taguchi_analysis(
     factors = tuple(factors)
     if not factors:
         raise ValueError("at least one control factor required")
+    # The S/N is always computed per inner-array run (every control factor
+    # fixed); ``factors`` only selects which response tables are reported.
+    group_by = factors
     if design is not None:
         noisy = [f for f in factors if f in design.noise_factors]
         if noisy:
@@ -833,11 +861,19 @@ def taguchi_analysis(
                 f"{noisy} are noise factors of the design; the S/N averages over them. "
                 f"Use factors={list(design.control_factors)}"
             )
+        unknown = [f for f in factors if f not in design.control_factors]
+        if unknown:
+            raise ValueError(
+                f"{unknown} are not control factors of the design "
+                f"(control factors: {list(design.control_factors)})"
+            )
+        group_by = tuple(design.control_factors)
         if levels is None:
             levels = dict(zip(design.factors, design.levels))
+    pos = [group_by.index(f) for f in factors]
     groups: dict[tuple[object, ...], list[float]] = {}
     for r in rows:
-        missing = [f for f in factors if f not in r]
+        missing = [f for f in group_by if f not in r]
         if missing:
             raise ValueError(f"row is missing factor column(s) {missing}")
         val = r.get(response)
@@ -847,7 +883,7 @@ def taguchi_analysis(
             y = float(cast(float, val))
         except (TypeError, ValueError) as e:
             raise ValueError(f"response value {val!r} is not numeric") from e
-        groups.setdefault(tuple(r[f] for f in factors), []).append(y)
+        groups.setdefault(tuple(r[f] for f in group_by), []).append(y)
     if len(groups) < 2:
         raise ValueError("need responses for at least 2 control settings")
     if all(len(ys) == 1 for ys in groups.values()):
@@ -856,12 +892,12 @@ def taguchi_analysis(
             "spread. Check that factors= lists only the control factors (noise factors "
             "are what the S/N averages over), or add replicates."
         )
-    _warn_unbalanced(groups, factors, design)
+    _warn_unbalanced(groups, group_by, design)
 
     runs: list[dict[str, object]] = []
     for key, ys in groups.items():
         arr = np.asarray(ys)
-        run: dict[str, object] = dict(zip(factors, key))
+        run: dict[str, object] = dict(zip(group_by, key))
         run.update(
             n=len(ys),
             mean=float(arr.mean()),
@@ -880,7 +916,7 @@ def taguchi_analysis(
     orders: dict[str, list[object]] = {}
     level_sn: dict[str, dict[object, float]] = {}
     level_mean: dict[str, dict[object, float]] = {}
-    for i, f in enumerate(factors):
+    for i, f in zip(pos, factors):
         seen: list[object] = []
         for key in groups:
             if key[i] not in seen:
@@ -1134,7 +1170,7 @@ def _plan(
     columns of a two-level array); then dummy-level columns, the fewest
     surplus levels first.
     """
-    order = _default_order(info)
+    order = _default_order(info, sizes)
     free = list(order)
     slots: list[_Slot | None] = [None] * len(sizes)
     k = len(sizes)
@@ -1206,10 +1242,23 @@ def _smallest_array(sizes: Sequence[int]) -> tuple[OrthogonalArrayInfo, list[_Sl
     )
 
 
-def _default_order(info: OrthogonalArrayInfo) -> list[int]:
-    """Column preference: basic columns, then highest-order interactions first."""
+def _default_order(info: OrthogonalArrayInfo, sizes: Sequence[int] = ()) -> list[int]:
+    """Column preference for the automatic assignment.
+
+    For ``k`` two-level factors in a two-level Rao-Hamming array (L4 ... L64),
+    the first ``k`` columns are the maximum-resolution regular fraction
+    (minimum aberration where tabulated; see
+    :func:`~discopt.doe.screening_designs._regular_two_level_columns`).
+    Otherwise: basic columns, then highest-order interactions first.
+    """
     if info.generators is None:
         return list(range(len(info.levels)))
+    if _is_two_level_rh(info) and sizes and all(s == 2 for s in sizes):
+        k = len(sizes)
+        if k < len(info.levels):
+            m = info.runs.bit_length() - 1
+            first = [c - 1 for c in _regular_two_level_columns(m, k)]
+            return first + [j for j in range(len(info.levels)) if j not in first]
 
     def weight(g: str) -> int:
         return sum(ch.isalpha() for ch in g)
