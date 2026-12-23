@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,6 +46,8 @@ from discopt.doe.templates import (
 from discopt.doe.anova import _effect_coded
 from discopt.doe.linear_design import design_row
 from discopt.doe.workbook import (
+    BOOKKEEPING_COLUMNS,
+    RESERVED_COLUMN_NAMES,
     InputSpec,
     ResponseSpec,
     Workbook,
@@ -243,6 +246,8 @@ def _parse_input_spec(s: str) -> tuple[str, float, float]:
         ub = float(ub_s)
     except ValueError as e:
         raise argparse.ArgumentTypeError(f"bad bound in {s!r}: {e}") from e
+    if not (math.isfinite(lb) and math.isfinite(ub)):
+        raise argparse.ArgumentTypeError(f"input {name!r}: bounds must be finite numbers")
     if not (ub > lb):
         raise argparse.ArgumentTypeError(f"input {name!r}: upper bound must exceed lower bound")
     return (name, lb, ub)
@@ -252,7 +257,9 @@ def _parse_levels_spec(s: str) -> tuple[str, list[object]]:
     """Parse ``name:L1,L2,L3`` for Latin-family --levels arguments.
 
     Levels are interpreted as floats when all parts parse as numeric,
-    otherwise as strings.
+    otherwise as strings. Codes written with a leading zero (``01,02``) stay
+    strings, since reading them as 1.0 and 2.0 would lose the label. Repeated
+    levels are refused.
     """
     if ":" not in s:
         raise argparse.ArgumentTypeError(f"expected 'name:L1,L2,...', got {s!r}")
@@ -263,13 +270,25 @@ def _parse_levels_spec(s: str) -> tuple[str, list[object]]:
     if len(raw) < 2:
         raise argparse.ArgumentTypeError(f"factor {name!r}: need at least 2 levels")
     try:
+        if any(_LEADING_ZERO.match(p) for p in raw):
+            raise ValueError("leading zero: keep the codes as text")
         levels: list[object] = [float(p) for p in raw]
     except ValueError:
         levels = list(raw)
     else:
         if not all(math.isfinite(cast(float, v)) for v in levels):
             raise argparse.ArgumentTypeError(f"factor {name!r}: levels must be finite numbers")
+    if len(set(levels)) != len(levels):
+        dups = sorted({str(v) for v in levels if levels.count(v) > 1})
+        raise argparse.ArgumentTypeError(
+            f"factor {name!r}: level(s) {', '.join(dups)} given more than once; levels "
+            "must be distinct"
+        )
     return (name, levels)
+
+
+# "01", "-007": an integer code with a leading zero (not "0", "0.5", "0e3").
+_LEADING_ZERO = re.compile(r"^[+-]?0\d+$")
 
 
 def _default_if_none(value: Any, default: int) -> int:
@@ -309,14 +328,24 @@ def _parse_factor_pair(s: str) -> tuple[str, object, object]:
         raise argparse.ArgumentTypeError(f"factor name is empty in {s!r}")
 
     def _maybe_num(v: str) -> object:
+        if _LEADING_ZERO.match(v.strip()):
+            return v
         try:
-            return float(v)
+            f = float(v)
         except ValueError:
             return v
+        if not math.isfinite(f):
+            raise argparse.ArgumentTypeError(f"factor {name!r}: level {v!r} is not a finite number")
+        return f
 
     lo, hi = _maybe_num(lo_s), _maybe_num(hi_s)
     if lo == hi:
         raise argparse.ArgumentTypeError(f"factor {name!r}: LOW and HIGH must differ")
+    if isinstance(lo, float) and isinstance(hi, float) and lo > hi:
+        # Effects are reported "high minus low"; a reversed pair flips their sign.
+        raise argparse.ArgumentTypeError(
+            f"factor {name!r}: LOW ({lo:g}) must be below HIGH ({hi:g}); write {name}:{hi:g}:{lo:g}"
+        )
     return (name, lo, hi)
 
 
@@ -645,7 +674,14 @@ class NewParams:
     levels: dict[str, list[object]] | None = None
     replicates: int = 1
     factor_pairs: dict[str, tuple[object, object]] | None = None
-    center_points: int = 0
+    # None means "not given": each template picks its default (0 for the
+    # two-level designs, 4 for a CCD, 3 for Box-Behnken/Doehlert, 1 for a DSD).
+    # An explicit 0 is honoured.
+    center_points: int | None = None
+    # Latin-family designs: factors (or "replicate") that are physical blocks
+    # of the run sequence, e.g. a `day` row factor. Runs are kept together per
+    # block and randomized within it, instead of across the whole design.
+    blocks: list[str] | None = None
     # Classical design template options (latin-hypercube / central-composite /
     # box-behnken / doehlert). `basis` is the regression model the design is meant to be
     # analysed with, and travels in the workbook metadata for `fit`.
@@ -1073,17 +1109,20 @@ _TEMPLATE_DESCRIPTIONS = {
     "latin-square": (
         "Latin-square design for ANOVA on 3 factors (1 treatment + 2 blocks). "
         "Inputs: --levels NAME:L1,L2,... (exactly 3 factors, same level count). "
-        "Optional: --replicates R."
+        "Optional: --replicates R, --block NAME (run a day/batch block "
+        "together, randomized within it)."
     ),
     "graeco-latin": (
         "Graeco-Latin square for ANOVA on 4 factors. Inputs: --levels "
         "NAME:L1,L2,... (exactly 4 factors, k>=3 and k!=6). "
-        "Optional: --replicates R."
+        "Optional: --replicates R, --block NAME (run a day/batch block "
+        "together, randomized within it)."
     ),
     "hyper-graeco-latin": (
         "Hyper-Graeco-Latin square for ANOVA on 5 factors (3 MOLS). Inputs: "
         "--levels NAME:L1,L2,... (exactly 5 factors, k in {4,5,7,...}). "
-        "Optional: --replicates R."
+        "Optional: --replicates R, --block NAME (run a day/batch block "
+        "together, randomized within it)."
     ),
     "generalized-subset": (
         "Generalized subset design (Surowiec et al. 2017): a 1/R fraction of a "
@@ -1264,10 +1303,16 @@ def _validate_new_column_names(params: NewParams) -> None:
 
     # A module experiment's response columns come from its model, so they are
     # checked against the inputs when the model is loaded (Workbook.create).
-    reserved = {"run_id", "batch", "measured_at", "replicate"}
+    reserved = set(RESERVED_COLUMN_NAMES)
     if params.template in _MIXED_LEVEL_TEMPLATE_NAMES:
-        reserved |= {"block", "run_order"}
+        reserved.add("block")
     if not params.module_callable:
+        if params.response_name in RESERVED_COLUMN_NAMES:
+            raise DoEError(
+                f"response name {params.response_name!r} is reserved for the workbook's "
+                f"own columns ({', '.join(sorted(RESERVED_COLUMN_NAMES))}); choose another "
+                "name with --response."
+            )
         reserved.add(params.response_name)
     seen: set[str] = set()
     for name in names:
@@ -1284,11 +1329,11 @@ def _validate_new_column_names(params: NewParams) -> None:
 def _extra_columns(params: Any) -> list[str]:
     """Validated ``extra_columns`` from the params, if it carries any."""
     names = [str(n).strip() for n in getattr(params, "extra_columns", None) or []]
-    bad = [n for n in names if not n or n in ("run_id", "batch", "run_order", "measured_at")]
+    bad = [n for n in names if not n or n in BOOKKEEPING_COLUMNS]
     if bad:
         raise DoEError(
             f"extra column name(s) {bad} clash with the workbook's own columns "
-            "(run_id, batch, run_order, measured_at) or are blank"
+            f"({', '.join(sorted(BOOKKEEPING_COLUMNS))}) or are blank"
         )
     return names
 
@@ -1300,6 +1345,14 @@ def do_new(params: NewParams) -> dict[str, Any]:
     # make every template require jax.
     from discopt.doe.templates import CLASSICAL_TEMPLATES, COMBINATORIAL_TEMPLATES
 
+    # The campaign is an .xlsx file; openpyxl refuses to load any other
+    # extension, so a workbook written as out.csv or without an extension could
+    # never be opened again by status/fit/anova.
+    if Path(params.output).suffix.lower() != ".xlsx":
+        raise DoEError(
+            f"output {params.output} must be an .xlsx file (the campaign workbook is "
+            f"an Excel workbook); use e.g. -o {Path(params.output).with_suffix('.xlsx')}"
+        )
     # Guard here too (not only in _cmd_new) so direct callers such as the GUI
     # don't silently clobber an existing campaign.
     if Path(params.output).exists() and not params.force:
@@ -1523,13 +1576,14 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
             "use plackett-burman for fewer"
         )
 
+    center_points = _default_if_none(params.center_points, 0)
     extra_args: dict[str, Any] = {}
     quality: dict[str, Any] | None = None
     try:
         if template == "factorial-2level":
             design = factorial_2level_design(
                 pairs,
-                center_points=params.center_points,
+                center_points=center_points,
                 replicates=params.replicates,
                 seed=params.seed,
             )
@@ -1539,7 +1593,7 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
             design = plackett_burman_design(
                 pairs,
                 n_runs=params.runs,
-                center_points=params.center_points,
+                center_points=center_points,
                 replicates=params.replicates,
                 seed=params.seed,
             )
@@ -1560,7 +1614,7 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
             design = supersaturated_design(
                 pairs,
                 n_runs,
-                center_points=params.center_points,
+                center_points=center_points,
                 replicates=params.replicates,
                 seed=params.seed,
             )
@@ -1585,7 +1639,7 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
                 n_runs=params.runs,
                 resolution=int(params.resolution),
                 generators=list(params.generators) if params.generators else None,
-                center_points=params.center_points,
+                center_points=center_points,
                 replicates=params.replicates,
                 seed=params.seed,
             )
@@ -1616,7 +1670,7 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
     template_args: dict[str, Any] = {
         "levels": {name: [pairs[name][0], pairs[name][1]] for name in factor_names},
         "replicates": int(params.replicates),
-        "center_points": int(params.center_points),
+        "center_points": center_points,
         "family": template,
         **extra_args,
     }
@@ -1646,7 +1700,7 @@ def _do_new_factorial(params: NewParams) -> dict[str, Any]:
             "template": template,
             "n": len(designs),
             "replicates": params.replicates,
-            "center_points": params.center_points,
+            "center_points": center_points,
             "k": len(factor_names),
         },
     )
@@ -2549,27 +2603,27 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
             design = central_composite_design(
                 factors,
                 alpha=alpha,
-                center_points=params.center_points if params.center_points else 4,
+                center_points=_default_if_none(params.center_points, 4),
                 within_bounds=params.within_bounds,
                 seed=params.seed,
             )
             template_args["alpha"] = params.alpha
             template_args["within_bounds"] = bool(params.within_bounds)
-            template_args["center_points"] = int(params.center_points or 4)
+            template_args["center_points"] = _default_if_none(params.center_points, 4)
         elif template == "box-behnken":
             design = box_behnken_design(
                 factors,
-                center_points=params.center_points if params.center_points else 3,
+                center_points=_default_if_none(params.center_points, 3),
                 seed=params.seed,
             )
-            template_args["center_points"] = int(params.center_points or 3)
+            template_args["center_points"] = _default_if_none(params.center_points, 3)
         elif template == "doehlert":
             design = doehlert_design(
                 factors,
-                center_points=params.center_points if params.center_points else 3,
+                center_points=_default_if_none(params.center_points, 3),
                 seed=params.seed,
             )
-            template_args["center_points"] = int(params.center_points or 3)
+            template_args["center_points"] = _default_if_none(params.center_points, 3)
         elif template == "definitive-screening":
             from discopt.doe.screening_designs import definitive_screening_design
 
@@ -2578,11 +2632,11 @@ def _do_new_classical(params: NewParams) -> dict[str, Any]:
             dsd = definitive_screening_design(
                 factors,
                 fake_factors=int(params.fake_factors),
-                center_points=params.center_points if params.center_points else 1,
+                center_points=_default_if_none(params.center_points, 1),
                 seed=params.seed,
             )
             template_args["fake_factors"] = int(params.fake_factors)
-            template_args["center_points"] = int(params.center_points or 1)
+            template_args["center_points"] = _default_if_none(params.center_points, 1)
             dsd_rows = [{n: float(r[n]) for n in input_names} for r in dsd.rows]
             n_params = len(basis_parameter_names(params.basis, len(input_names)))
             if n_params > len(dsd_rows):
@@ -3088,7 +3142,12 @@ def _do_new_latin(params: NewParams) -> dict[str, Any]:
             f"{params.template}: no orthogonal Latin squares exist for k = 6 (Euler exception)"
         )
 
-    design = latin_square_design(params.levels, replicates=params.replicates, seed=params.seed)
+    try:
+        design = latin_square_design(
+            params.levels, replicates=params.replicates, seed=params.seed, blocks=params.blocks
+        )
+    except ValueError as e:
+        raise DoEError(str(e)) from e
 
     factor_names = list(params.levels.keys())
     input_specs_data = _level_input_specs(params.levels)
@@ -3098,6 +3157,8 @@ def _do_new_latin(params: NewParams) -> dict[str, Any]:
         "replicates": int(params.replicates),
         "family": design.family,
     }
+    if params.blocks:
+        template_args["blocks"] = list(params.blocks)
 
     wb = Workbook.create(
         params.output,
@@ -3201,7 +3262,7 @@ def _cmd_new(args) -> int:
         output=output,
         # --n / --criterion / --n-starts are only registered for the templates
         # that use them (see the subparser wiring); default the rest.
-        n=int(getattr(args, "n", 1) or 1),
+        n=_default_if_none(getattr(args, "n", None), 1),
         inputs=inputs,
         response_name=args.response or "y",
         measurement_error=error,
@@ -3217,9 +3278,14 @@ def _cmd_new(args) -> int:
         param_initial_guess=dict(getattr(args, "params", None) or []),
         expression=getattr(args, "expr", None),
         levels=levels_dict,
+        blocks=list(getattr(args, "block", None) or []) or None,
         replicates=_default_if_none(getattr(args, "replicates", None), 1),
         factor_pairs=factor_pairs,
-        center_points=int(getattr(args, "center_points", 0) or 0),
+        center_points=(
+            None
+            if getattr(args, "center_points", None) is None
+            else int(getattr(args, "center_points"))
+        ),
         basis=getattr(args, "basis", "quadratic") or "quadratic",
         alpha=str(getattr(args, "alpha", "rotatable") or "rotatable"),
         # --outside-bounds is the opt-in for the textbook CCD scaling; the
@@ -3385,8 +3451,14 @@ def do_status(params: dict[str, Any]) -> dict[str, Any]:
             except Exception as e:  # noqa: BLE001 - status must still report the rest
                 profile_error = f"profile failed: {type(e).__name__}: {e}"
 
+    status_warnings = _missing_column_notes(wb)
+    ignored = _unreadable_response_note(wb, wb.response_names())
+    if ignored:
+        status_warnings.append(ignored)
+
     return {
         "workbook_path": str(wb.path),
+        "warnings": status_warnings,
         "template": wb.template_name(),
         "template_args": wb.template_args(),
         "module_callable": wb.module_callable(),
@@ -3588,6 +3660,8 @@ def _cmd_status(args) -> int:
         )
     except (FileNotFoundError, ValueError) as e:
         return _fail(args, str(e), workbook_path=args.workbook)
+    for _w in out.get("warnings") or []:
+        print(f"warning: {_w}", file=sys.stderr)
     if args.json:
         print(_dump_json(out, indent=2))
     else:
@@ -3723,6 +3797,15 @@ def _linear_ols(wb: Workbook, completed: list[dict[str, Any]], template: str) ->
                     f"run {row.get('run_id')} has a blank value for input {nm!r}; "
                     "fill it in (or clear the response to mark the run pending)."
                 )
+            try:
+                ok = not isinstance(v, bool) and math.isfinite(float(v))
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                raise DoEError(
+                    f"run {row.get('run_id')} has {v!r} for input {nm!r}, which is not "
+                    "a finite number; enter the setting the run was made at."
+                )
 
     X = np.array(
         [
@@ -3784,7 +3867,52 @@ def _linear_ols(wb: Workbook, completed: list[dict[str, Any]], template: str) ->
     }
 
 
+def _missing_column_notes(wb: Workbook) -> list[str]:
+    """Name the response/input columns the runs sheet does not have.
+
+    A renamed or mistyped header makes every run look pending (a missing
+    response) or blank (a missing input), so say which column is missing and,
+    where one header is close, which one was probably meant.
+    """
+    import difflib
+
+    headers = [h for h in wb._runs_headers() if h != "None"]
+    expected = [*wb.response_names(), *(s.name for s in wb.input_specs())]
+    out: list[str] = []
+    for name in expected:
+        if name in headers:
+            continue
+        others = {h.lower(): h for h in headers if h not in expected}
+        close = difflib.get_close_matches(name.lower(), list(others), n=1, cutoff=0.5)
+        hint = f"; did you mean {others[close[0]]!r}?" if close else ""
+        out.append(f"column {name!r} not found in the 'runs' sheet of {wb.path}{hint}")
+    return out
+
+
 def do_fit(params: dict[str, Any]) -> dict[str, Any]:
+    """Estimate parameters from the completed runs of a workbook.
+
+    See :func:`_do_fit` for the fitting. A response cell holding text that is
+    not a number (``"n/a"``) is left out, and the result's ``warnings`` name
+    the cell, as ``anova`` does.
+    """
+    wb = Workbook.open(Path(params["workbook"]))
+    notes = _missing_column_notes(wb)
+    ignored = _unreadable_response_note(wb, wb.response_names())
+    if ignored:
+        notes.append(ignored)
+    try:
+        out = _do_fit(wb, params)
+    except DoEError as e:
+        if notes:
+            raise DoEError(f"{e}\nnote: " + "\nnote: ".join(notes)) from e
+        raise
+    if notes:
+        out["warnings"] = [*(out.get("warnings") or []), *notes]
+    return out
+
+
+def _do_fit(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
     """Estimate parameters from the completed runs in a workbook.
 
     For the four built-in templates the model is linear in the
@@ -3797,7 +3925,6 @@ def do_fit(params: dict[str, Any]) -> dict[str, Any]:
     over every measured response of every completed run (see
     :func:`_do_fit_module`).
     """
-    wb = Workbook.open(Path(params["workbook"]))
     response = wb.response_name()
     completed = wb.completed_runs()
     if not completed:
@@ -4286,9 +4413,13 @@ def _do_anova(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
     if template in _TWO_LEVEL_TEMPLATE_NAMES:
         lv = template_args.get("levels") or {}
         two_level_levels = {f: (lv[f][0], lv[f][1]) for f in factors if f in lv}
+    declared = _declared_levels(template, template_args, factors)
     rows: list[dict[str, Any]] = []
     for r in completed:
         d = {f: r[f] for f in factors if f in r}
+        for f, allowed in declared.items():
+            if f in d:
+                d[f] = _coerce_to_level(d[f], allowed, run_id=r.get("run_id"), column=f)
         d[response] = r[response]
         if "replicate" in r and r["replicate"] is not None:
             d["replicate"] = r["replicate"]
@@ -4351,6 +4482,9 @@ def _do_anova(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
                 include_replicate=include_replicate,
             )
         notes = [str(w.message) for w in caught if issubclass(w.category, UserWarning)] + notes
+        if "design is unbalanced" in table.summary():
+            # The table already ends with that note; do not print it twice.
+            notes = [n for n in notes if not n.startswith("ANOVA design is unbalanced")]
     except ValueError as e:
         if "no residual degrees of freedom" in str(e) and level_means is not None:
             # A saturated orthogonal array (four 3-level factors in L9, say):
@@ -4582,6 +4716,79 @@ def _taguchi_anova(
         "notes": notes,
         "summary": summary,
     }
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(
+        v, (bool, np.bool_)
+    )
+
+
+def _declared_levels(
+    template: str | None, template_args: Mapping[str, Any], factors: Sequence[str]
+) -> dict[str, list[Any]]:
+    """The levels each factor of a combinatorial workbook may take on the sheet.
+
+    Two-level designs allow their low and high level, plus the midpoint of a
+    numeric pair (center runs). Latin-family and mixed-level designs allow the
+    levels they were created with. A factor with no declared levels is absent
+    from the result and is analysed as read.
+    """
+    lv = {**(template_args.get("levels") or {}), **(template_args.get("noise_levels") or {})}
+    out: dict[str, list[Any]] = {}
+    for f in factors:
+        levels = lv.get(f)
+        if not isinstance(levels, (list, tuple)) or not levels:
+            continue
+        allowed = list(levels)
+        if template in _TWO_LEVEL_TEMPLATE_NAMES and len(levels) == 2:
+            lo, hi = levels
+            if _is_number(lo) and _is_number(hi):
+                allowed.append((float(lo) + float(hi)) / 2.0)
+        out[f] = allowed
+    return out
+
+
+def _coerce_to_level(value: Any, allowed: Sequence[Any], *, run_id: Any, column: str) -> Any:
+    """Map a factor cell onto one of the design's declared levels.
+
+    Excel cells drift in type: ``400`` retyped as the text ``"400"`` (or a
+    level ``"A"`` with a trailing space) must not become an extra level of the
+    factor, which would change its degrees of freedom and its p-value. A value
+    that matches no declared level (``401`` logged as the actual temperature)
+    is refused, naming the run and column, rather than analysed as a new level.
+    """
+    if value is None:
+        return value
+    if any(type(value) is type(a) and value == a for a in allowed):
+        return value
+    text = value.strip() if isinstance(value, str) else None
+    if text is not None:
+        for a in allowed:
+            if isinstance(a, str) and a.strip() == text:
+                return a
+    num: float | None = None
+    if _is_number(value):
+        num = float(value)
+    elif text:
+        try:
+            num = float(text)
+        except ValueError:
+            num = None
+    if num is not None and math.isfinite(num):
+        for a in allowed:
+            try:
+                av = float(a) if not isinstance(a, bool) else None
+            except (TypeError, ValueError):
+                continue
+            if av is not None and math.isclose(num, av, rel_tol=1e-9, abs_tol=1e-12):
+                return a
+    shown = ", ".join(repr(a) for a in allowed)
+    raise DoEError(
+        f"run {run_id}: {column!r} is {value!r}, which is not one of the design's "
+        f"levels ({shown}). An ANOVA compares the declared levels; enter the level "
+        "the run was assigned (record an actual reading in a separate column)."
+    )
 
 
 def _is_center_row(row: dict[str, Any], levels: dict[str, tuple[Any, Any]]) -> bool:
@@ -5563,7 +5770,9 @@ def _response_value(run: Mapping[str, Any], name: str, path: Path | str) -> floa
 def _doehlert_center_points(wb: Workbook, requested: int | None) -> int:
     if requested is not None:
         return int(requested)
-    return int(wb.template_args().get("center_points") or 3)
+    stored = wb.template_args().get("center_points")
+    # A stored 0 is a real choice (`new --center-points 0`), not "unset".
+    return 3 if stored is None or stored == "" else int(stored)
 
 
 def _write_doehlert_followup(
@@ -5868,7 +6077,7 @@ def do_add_factor(params: DoehlertAddFactorParams) -> dict[str, Any]:
 
     wb, design, runs = _doehlert_source(Path(params.workbook))
     name, lb, ub = params.factor
-    if name in wb.response_names() or name in ("run_id", "batch", "measured_at", "run_order"):
+    if name in wb.response_names() or name in RESERVED_COLUMN_NAMES:
         raise DoEError(f"{name!r} is already a column of this workbook; pick another name")
     seed = wb.seed() + 1 if params.seed is None else int(params.seed)
     try:
@@ -6204,7 +6413,7 @@ def add_subparser(subparsers) -> None:
             sp.add_argument(
                 "--center-points",
                 type=int,
-                default=0,
+                default=None,
                 help=(
                     "Center-point runs per replicate (default 0); with categorical "
                     "factors, made at each combination of their levels."
@@ -6266,6 +6475,19 @@ def add_subparser(subparsers) -> None:
                     else "Whole-design replications (default 1)."
                 ),
             )
+            if tmpl in _LATIN_FACTOR_COUNT:
+                sp.add_argument(
+                    "--block",
+                    action="append",
+                    default=None,
+                    metavar="NAME",
+                    help=(
+                        "A factor (or 'replicate') that is a physical block of the run "
+                        "sequence, e.g. a day or batch row factor (repeatable). Its runs "
+                        "are kept together and randomized within the block; by default "
+                        "the run order is shuffled across the whole design."
+                    ),
+                )
             if tmpl == "generalized-subset":
                 sp.add_argument(
                     "--reduction",
@@ -6429,14 +6651,14 @@ def add_subparser(subparsers) -> None:
             sp.add_argument(
                 "--center-points",
                 type=int,
-                default=0,
+                default=None,
                 help="Centre runs (default 1).",
             )
         if tmpl in ("central-composite", "box-behnken", "doehlert"):
             sp.add_argument(
                 "--center-points",
                 type=int,
-                default=0,
+                default=None,
                 help=(
                     "Replicated centre runs, for the pure-error estimate "
                     "(default 4 for central-composite, 3 for box-behnken and doehlert)."
@@ -6596,7 +6818,12 @@ def add_subparser(subparsers) -> None:
     p_anova.add_argument(
         "--include-replicate",
         action="store_true",
-        help="Treat the replicate column as a blocking factor.",
+        help=(
+            "Treat the replicate column as a blocking factor. The runs of all "
+            "replicates are randomized together unless the design was created with "
+            "--block replicate, so this is a true block only if the replicates were "
+            "in fact run as separate groups."
+        ),
     )
     p_anova.add_argument(
         "--sn",

@@ -309,6 +309,7 @@ def latin_square_design(
     *,
     replicates: int = 1,
     seed: SeedLike = None,
+    blocks: Sequence[str] | None = None,
 ) -> LatinDesign:
     """Build a randomized Latin-family design from per-factor level lists.
 
@@ -335,12 +336,22 @@ def latin_square_design(
         An integer, or a ``numpy.random.Generator`` from which one integer is drawn (so two calls
         with one generator give two different designs). Must be non-negative.
 
+    blocks : sequence of str, optional
+        Factors (or ``"replicate"``) that are physical blocks of the run
+        sequence -- a ``day`` row factor, a batch of raw material. Runs sharing
+        a block are kept together: the blocks are run one after another (in
+        random order; replicates in ascending order) and the runs are shuffled
+        within each block. Without it the run order is shuffled across the
+        whole experiment, which interleaves the levels of every factor --
+        right for factors that can be reset between runs, impossible for days.
+
     Returns
     -------
     LatinDesign
         Rows are tagged with ``replicate`` (0..replicates-1) and
         ``run_order`` (0..total_runs-1). Run order is shuffled across
-        the whole experiment.
+        the whole experiment (replicates interleaved), or within blocks when
+        ``blocks`` is given.
     """
     seed = normalize_seed(seed)
     if not factors:
@@ -379,8 +390,33 @@ def latin_square_design(
             row["replicate"] = r
         rows.extend(rep_rows)
 
-    order = list(range(len(rows)))
-    rng.shuffle(order)
+    block_names = list(blocks or [])
+    unknown = [b for b in block_names if b not in names and b != "replicate"]
+    if unknown:
+        raise ValueError(f"blocks {unknown} are not factors of this design ({list(names)})")
+    if len(set(block_names)) != len(block_names):
+        raise ValueError(f"blocks {block_names} name a factor twice")
+    if block_names and len([b for b in block_names if b != "replicate"]) >= len(names):
+        raise ValueError("at least one factor must be randomized within the blocks")
+    if not block_names:
+        order = list(range(len(rows)))
+        rng.shuffle(order)
+    else:
+        # Run each block as a group: blocks in random order (replicates kept
+        # in sequence), runs shuffled within a block.
+        groups: dict[tuple[object, ...], list[int]] = {}
+        for i, row in enumerate(rows):
+            groups.setdefault(tuple(row[b] for b in block_names), []).append(i)
+        keys = list(groups)
+        rng.shuffle(keys)
+        if "replicate" in block_names:
+            at = block_names.index("replicate")
+            keys.sort(key=lambda key: cast(int, key[at]))  # stable: random within
+        order = []
+        for key in keys:
+            members = groups[key]
+            rng.shuffle(members)
+            order.extend(members)
     for new_idx, original_idx in enumerate(order):
         rows[original_idx]["run_order"] = new_idx
     rows.sort(key=lambda d: cast(int, d["run_order"]))
