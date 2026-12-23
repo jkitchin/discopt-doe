@@ -68,6 +68,12 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+from discopt.doe.constraints import (
+    CompiledConstraints,
+    Constraint,
+    as_list,
+    compile_constraints,
+)
 from discopt.doe._seed import IntSeedLike, normalize_seed
 
 _CRITERIA = {
@@ -96,7 +102,11 @@ def _criterion_name(criterion: str) -> str:
 
 
 def default_candidates(
-    design_bounds: Mapping[str, tuple[float, float]], n: int | None = None, seed: IntSeedLike = 0
+    design_bounds: Mapping[str, tuple[float, float]],
+    n: int | None = None,
+    seed: IntSeedLike = 0,
+    *,
+    constraints: Constraint | Sequence[Constraint] | None = None,
 ) -> list[dict[str, float]]:
     """A candidate grid over the design box.
 
@@ -106,8 +116,17 @@ def default_candidates(
 
     ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
     drawn (so two calls with one generator give two different results).
+
+    With ``constraints`` (see :mod:`discopt.doe.constraints`) only runs that
+    satisfy them are returned: a grid over each combination of factors that may
+    be present, moved onto the limits where they hold with equality. Limits on a
+    whole batch say nothing about one run and are ignored.
     """
     seed = normalize_seed(seed)
+    if as_list(constraints):
+        compiled = compile_constraints(_run_constraints(constraints), design_bounds)
+        if compiled is not None:
+            return _allowed_candidates(compiled, n, seed)
     names = list(design_bounds)
     k = len(names)
 
@@ -141,6 +160,37 @@ def default_candidates(
                 point[name] = float(lo + ui * (hi - lo))
         out.append(point)
     return out
+
+
+def _run_constraints(constraints: Any) -> Any:
+    """``constraints`` without the limits on a whole batch."""
+    if isinstance(constraints, CompiledConstraints):
+        return constraints.per_run()
+    return [c for c in as_list(constraints) if getattr(c, "over", "run") != "batch"]
+
+
+def _allowed_candidates(
+    compiled: CompiledConstraints, n: int | None, seed: int
+) -> list[dict[str, float]]:
+    """The default grid of every branch, less the points the constraints exclude."""
+    names = compiled.names
+    found = []
+    for k, box in enumerate(compiled.branches):
+        free = {name: b for name, b in box.items() if b[1] > b[0]}
+        grid = default_candidates(free, n, seed) if free else [{}]
+        fixed = {name: b[0] for name, b in box.items() if name not in free}
+        X = np.array([[{**fixed, **g}[name] for name in names] for g in grid], dtype=float)
+        if compiled.equality:
+            # One solve per point, so from a thinned grid.
+            some = X[np.linspace(0, len(X) - 1, min(len(X), 256)).astype(int)]
+            moved = [x for x in (compiled.nearest(k, x) for x in some) if x is not None]
+            X = np.array(moved).reshape(-1, len(names))
+        found.append(X[compiled.mask(X)])
+        if compiled.witnesses:  # a region too small for the grid still has this run
+            found.append(np.array([[compiled.witnesses[k][name] for name in names]]))
+    X = np.vstack(found)
+    _, first = np.unique(np.round(X, 9), axis=0, return_index=True)
+    return [dict(zip(names, map(float, x))) for x in X[np.sort(first)]]
 
 
 def _regularized(M: np.ndarray) -> np.ndarray:
@@ -381,6 +431,7 @@ def approximate_targeted_design(
     global_bound: bool = False,
     global_model: Any = None,
     global_time_limit: float = 120.0,
+    constraints: Constraint | Sequence[Constraint] | None = None,
 ) -> ApproximateTargetDesign:
     """The optimal approximate design for a target, with its optimality gap.
 
@@ -427,16 +478,30 @@ def approximate_targeted_design(
     global_time_limit : float, default 120
         Seconds for the branch-and-bound. Its bound is valid when it stops
         early too, only looser.
+    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+        Constraints given as data (see :mod:`discopt.doe.constraints`). The
+        candidates, ``refine`` included, are then the runs that satisfy them. A
+        limit with ``over="batch"`` is left out, and ``global_bound`` still
+        bounds over the whole box: both keep the lower bound valid, only looser.
     """
     from discopt.doe.fim import compute_fim_batch
     from discopt.doe.targets import ResolvedTarget, Target, _check_target_criterion
 
     crit = _criterion_name(criterion)
+    compiled = _compile_for(
+        constraints, design_bounds, candidates, experiment, param_values, prior_fim
+    )
     if candidates is None:
         if not design_bounds:
             raise ValueError("give candidates or design_bounds")
-        candidates = default_candidates(design_bounds, n_candidates)
+        candidates = default_candidates(design_bounds, n_candidates, constraints=compiled)
     cands = [dict(c) for c in candidates]
+    if compiled is not None:
+        allowed = compiled.mask(np.array([[c[k] for k in compiled.names] for c in cands]))
+        cands = [c for c, keep in zip(cands, allowed) if keep]
+        if not cands:
+            labels = "; ".join(str(c) for c in compiled.constraints)
+            raise ValueError(f"no candidate satisfies the constraints: [{labels}]")
     if isinstance(target, Target):
         resolved = target.resolve(experiment, param_values)
     elif isinstance(target, ResolvedTarget):
@@ -471,7 +536,7 @@ def approximate_targeted_design(
     n_refined = 0
     if refine and design_bounds:
         for _ in range(8):
-            new = _refine_points(experiment, param_values, out, design_bounds)
+            new = _refine_points(experiment, param_values, out, design_bounds, compiled)
             if not new:
                 break
             fims = np.stack(
@@ -508,7 +573,30 @@ def approximate_targeted_design(
             )
         _check_model_matches(model, param_values, out)
         _certify_region(out, model, param_values, design_bounds, global_time_limit)
+    ignored = [str(c) for c in as_list(constraints) if getattr(c, "over", "run") == "batch"]
+    if ignored:
+        out.region_note += f"; not used, so the bound is conservative: {'; '.join(ignored)}"
     return out
+
+
+def _compile_for(
+    constraints, design_bounds, candidates, experiment, param_values, prior_fim
+) -> CompiledConstraints | None:
+    """The constraints on one run, over the design box or the range of the candidates."""
+    if not as_list(constraints):
+        return None
+    from discopt.doe.design import _compile
+
+    if not design_bounds:
+        if not candidates:
+            raise ValueError("give candidates or design_bounds")
+        design_bounds = {
+            k: (min(float(c[k]) for c in candidates), max(float(c[k]) for c in candidates))
+            for k in candidates[0]
+        }
+    return _compile(
+        _run_constraints(constraints), design_bounds, experiment, dict(param_values), prior_fim
+    )
 
 
 def _solve(cands, infos, P, n, resolved, crit, max_iter, tol, w_init):
@@ -812,8 +900,10 @@ def _solve_condition(cands, infos, P, n, resolved, max_iter, tol, w_init):
     )
 
 
-def _refine_points(experiment, param_values, approx, design_bounds) -> list[dict[str, float]]:
-    """Local maxima of ``d(x)`` in the box that beat every candidate."""
+def _refine_points(
+    experiment, param_values, approx, design_bounds, compiled: CompiledConstraints | None = None
+) -> list[dict[str, float]]:
+    """Local maxima of ``d(x)`` in the box, or where it is allowed, that beat every candidate."""
     from discopt.doe._fd import adaptive_fd_step, minimize_in_box
     from discopt.doe.fim import compute_fim
 
@@ -836,6 +926,38 @@ def _refine_points(experiment, param_values, approx, design_bounds) -> list[dict
         v = n * float(np.sum(fim * G))
         return v if np.isfinite(v) else -np.inf
 
+    def constrained_maximum(z0: np.ndarray) -> np.ndarray | None:
+        from scipy.optimize import minimize
+
+        assert compiled is not None
+        order = [names.index(k) for k in compiled.names]
+
+        def to_x(z: np.ndarray) -> np.ndarray:
+            return (lo + np.clip(z, 0, 1) * span)[order]
+
+        branch = compiled.branch_of(dict(zip(names, map(float, lo + z0 * span))))
+        box = [compiled.branches[branch][k] for k in names]
+        res = minimize(
+            lambda z: -max(d_at(z), 0.0) / (top or 1.0),
+            z0,
+            method="SLSQP",
+            bounds=[((a - lo[j]) / span[j], (b - lo[j]) / span[j]) for j, (a, b) in enumerate(box)],
+            constraints=[
+                {"type": kind, "fun": lambda z, r=r: float(r.values(to_x(z)[None, :])[0])}
+                for kind, rs in (("eq", compiled.equality), ("ineq", compiled.inequality))
+                for r in rs
+            ],
+        )
+        if not np.all(np.isfinite(res.x)):
+            return None
+        x = to_x(np.asarray(res.x))
+        if not compiled.mask(x[None, :])[0]:
+            x = compiled.nearest(branch, x)
+            if x is None or not compiled.mask(x[None, :])[0]:
+                return None
+        at = dict(zip(compiled.names, x))
+        return (np.array([at[k] for k in names]) - lo) / span
+
     order = list(np.argsort(-d_grid)[:6])
     order += [i for i in np.flatnonzero(approx.weights > 1e-3) if i not in order]
     existing = np.array(
@@ -844,14 +966,20 @@ def _refine_points(experiment, param_values, approx, design_bounds) -> list[dict
     new: list[np.ndarray] = []
     for i in order:
         z0 = existing[i]
-        res = minimize_in_box(
-            lambda z: -d_at(z),
-            z0,
-            method="L-BFGS-B",
-            bounds=[(0.0, 1.0)] * len(names),
-            fd_eps=fd_eps,
-        )
-        z = np.clip(np.asarray(res.x, dtype=float), 0.0, 1.0)
+        if compiled is not None:
+            found = constrained_maximum(z0)
+            if found is None:
+                continue
+            z = found
+        else:
+            res = minimize_in_box(
+                lambda z: -d_at(z),
+                z0,
+                method="L-BFGS-B",
+                bounds=[(0.0, 1.0)] * len(names),
+                fd_eps=fd_eps,
+            )
+            z = np.clip(np.asarray(res.x, dtype=float), 0.0, 1.0)
         if d_at(z) <= top * (1 + 1e-9) + 1e-300:
             continue
         pool = np.vstack([existing, *new]) if new else existing
@@ -1085,6 +1213,7 @@ def certify_design(
     design_bounds: Mapping[str, tuple[float, float]] | None = None,
     candidates: Sequence[Mapping[str, float]] | None = None,
     prior_fim: np.ndarray | None = None,
+    constraints: Constraint | Sequence[Constraint] | None = None,
     **kwargs: Any,
 ) -> DesignCertificate:
     """Certified efficiency of an exact design (a list of runs) for a target.
@@ -1094,6 +1223,10 @@ def certify_design(
     themselves) and bounds the design's efficiency against it. The bound holds
     for the best exact design too, since every exact design is an approximate
     one. ``kwargs`` go to :func:`approximate_targeted_design`.
+
+    With ``constraints`` the design is compared with the best one that satisfies
+    them; its own runs must satisfy them too. A limit on the whole batch is not
+    used, which leaves the bound valid but conservative.
     """
     from discopt.doe.fim import compute_fim
 
@@ -1103,8 +1236,19 @@ def certify_design(
     if candidates is None:
         if not design_bounds:
             raise ValueError("give candidates or design_bounds")
-        candidates = default_candidates(design_bounds, kwargs.pop("n_candidates", None))
+        candidates = default_candidates(
+            design_bounds,
+            kwargs.pop("n_candidates", None),
+            constraints=_compile_for(
+                constraints, design_bounds, None, experiment, param_values, prior_fim
+            ),
+        )
     cands = list(candidates) + runs
+    compiled = _compile_for(constraints, design_bounds, cands, experiment, param_values, prior_fim)
+    if compiled is not None:
+        broken = compiled.violated(np.array([[d[k] for k in compiled.names] for d in runs]))
+        if broken:
+            raise ValueError(f"the design does not satisfy its constraints: {'; '.join(broken)}")
     approx = approximate_targeted_design(
         experiment,
         param_values,
@@ -1114,6 +1258,7 @@ def certify_design(
         criterion=criterion,
         n_runs=len(runs),
         prior_fim=prior_fim,
+        constraints=constraints,
         **kwargs,
     )
     fim = approx.prior_fim.copy()

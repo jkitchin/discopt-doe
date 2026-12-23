@@ -87,6 +87,51 @@ print(design.design)                    # {"T": 387.2}
 print(design.predicted_standard_errors) # predicted SE if experiment is run
 ```
 
+## Constraints on the Runs
+
+Some settings are not allowed even though each input is within its bounds: a run
+that costs too much, or two reagents that must never be mixed. State them with
+{class}`~discopt.doe.Limit` and {class}`~discopt.doe.NotTogether`:
+
+```python
+from discopt.doe import Limit, NotTogether, batch_optimal_experiment
+
+batch = batch_optimal_experiment(
+    experiment,
+    param_values,
+    {"A": (0, 10), "B": (0, 10)},
+    n_experiments=4,
+    constraints=[
+        Limit("3*A + 12*B", upper=50, name="cost"),
+        NotTogether("A", "B"),
+    ],
+)
+print(batch.summary())            # lists the active constraints of each run
+```
+
+Every run satisfies every constraint, to a relative tolerance of 1e-6 for a
+`Limit`. Different runs may use different factors of a `NotTogether`; the one left
+out is exactly zero, or at most `tol` with `NotTogether("A", "B", tol=0.1)`. If no
+run can satisfy the constraints, the search stops and names the ones that
+conflict.
+
+To limit a *response* rather than a known function of the settings, use
+{class}`~discopt.doe.ResponseLimit`. With `confidence`, a run is kept only if the
+prediction $\hat y$ stays inside the limit by a margin,
+
+$$\hat y - z_c \sqrt{J M^{-1} J^\top} \ge \text{lower},$$
+
+where $M$ is the information in the data so far (`prior_fim`), $J$ the sensitivity
+of the response to the parameters, and $z_c$ the normal quantile. The margin is
+first-order, holds for each run and each side separately, and leaves out the noise of
+a single measurement. `Limit(..., over="batch")` bounds the total over the runs
+designed together.
+
+The same `constraints=` works in the sequential, robust, discrimination and
+optimization functions. The search runs once per combination that `NotTogether`
+allows, so it takes longer the more there are. A worked example is in
+{doc}`designing-with-constraints`.
+
 ## Design Space Exploration
 
 Visualize how FIM metrics vary across the design space:
@@ -149,7 +194,8 @@ Key entry points:
 **`discopt.doe`**
 - {func}`~discopt.doe.compute_fim` — Fisher Information Matrix via JAX autodiff
 - {func}`~discopt.doe.optimal_experiment` — find best experimental conditions,
-  optionally subject to {class}`~discopt.doe.DesignConstraint` or response bounds
+  optionally subject to {class}`~discopt.doe.Limit`, {class}`~discopt.doe.NotTogether`,
+  {class}`~discopt.doe.DesignConstraint` functions or response bounds
 - {func}`~discopt.doe.batch_optimal_experiment` — several runs at once (greedy,
   joint or penalized; see {class}`~discopt.doe.BatchStrategy`)
 - {func}`~discopt.doe.robust_optimal_experiment` — designs that hold up over

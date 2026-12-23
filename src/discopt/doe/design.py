@@ -15,6 +15,14 @@ import numpy as np
 from scipy.optimize import minimize
 
 from discopt.doe._design_gradient import criterion_gradient, eigen_objective_gradient
+from discopt.doe.constraints import (
+    CompiledConstraints,
+    Constraint,
+    ResponsePredictor,
+    compile_constraints,
+    has_response_limit,
+    prior_covariance,
+)
 from discopt.doe.fim import (
     FIMResult,
     ParameterScaledExperiment,
@@ -97,12 +105,16 @@ class DesignResult:
         Value of the optimized design criterion.
     target : ResolvedTarget or None
         The target the criterion was evaluated on, when one was given.
+    active_constraints : list of str or None
+        With ``constraints``: those that restrict this run (limits reached, and
+        which factors a ``NotTogether`` left out).
     """
 
     design: dict[str, float]
     fim_result: FIMResult
     criterion_value: float
     target: ResolvedTarget | None = None
+    active_constraints: list[str] | None = None
 
     def target_precision(self) -> TargetPrecision | None:
         """Predicted precision of the targets if this experiment is run."""
@@ -148,6 +160,9 @@ class DesignResult:
             lines.append(f"  SE({name}) = {se[i]:.4g}")
         if self.target is not None:
             lines += ["", self.target.precision(self.fim).summary()]
+        if self.active_constraints:
+            lines += ["", "  Active constraints:"]
+            lines += [f"    {text}" for text in self.active_constraints]
         return "\n".join(lines)
 
 
@@ -175,6 +190,10 @@ class BatchDesignResult:
         each successive pick. ``None`` for joint strategy.
     target : ResolvedTarget or None
         The target the criterion was evaluated on, when one was given.
+    active_constraints : list of list of str, or None
+        With ``constraints``: for each run, those that restrict it.
+    batch_constraints : list of str, or None
+        The limits on a total over the batch, each with the total reached.
     """
 
     designs: list[dict[str, float]]
@@ -184,6 +203,8 @@ class BatchDesignResult:
     strategy: str
     per_round_criterion: list[float] | None = None
     target: ResolvedTarget | None = None
+    active_constraints: list[list[str]] | None = None
+    batch_constraints: list[str] | None = None
 
     def target_precision(self) -> TargetPrecision | None:
         """Predicted precision of the targets after running the full batch."""
@@ -226,6 +247,7 @@ class BatchDesignResult:
             fim_result=self.fim_results[0],
             criterion_value=self.criterion_value,
             target=self.target,
+            active_constraints=self.active_constraints[0] if self.active_constraints else None,
         )
 
     def summary(self) -> str:
@@ -250,6 +272,13 @@ class BatchDesignResult:
             lines.append(f"  SE({name}) = {se[i]:.4g}")
         if self.target is not None:
             lines += ["", self.target.precision(self.joint_fim).summary()]
+        if self.active_constraints and any(self.active_constraints):
+            lines += ["", "  Active constraints:"]
+            for i, texts in enumerate(self.active_constraints):
+                lines += [f"    Experiment {i + 1}: {text}" for text in texts]
+        if self.batch_constraints:
+            lines += ["", "  Limits on the batch:"]
+            lines += [f"    {text}" for text in self.batch_constraints]
         return "\n".join(lines)
 
 
@@ -319,6 +348,7 @@ def experiment_region(
     points: Sequence[Mapping[str, float]] | None = None,
     n_points: int = 256,
     seed: IntSeedLike = 0,
+    constraints: Sequence[Constraint] | None = None,
 ) -> "DesignRegion":
     """Where a design has to predict well, for the I and G criteria.
 
@@ -345,6 +375,12 @@ def experiment_region(
         Explicit points, used as given instead of sampling.
     n_points, seed
         Sample size and seed when sampling from ``bounds``.
+    constraints : sequence of Limit, ResponseLimit or NotTogether, optional
+        Sample only runs that satisfy these, so that the criterion does not
+        reward predicting well where no run is allowed. With ``NotTogether`` the
+        points are shared equally between the allowed combinations. Limits on the
+        total of a batch do not restrict it. Explicit
+        ``points`` are used as given.
 
     ``seed`` is a non-negative integer, or a ``numpy.random.Generator`` from which one integer is
     drawn (so two calls with one generator give two different results).
@@ -357,7 +393,17 @@ def experiment_region(
         if not bounds:
             raise ValueError("give either bounds to sample the region from, or points")
         names = list(bounds)
-        points = region_points(names, int(n_points), bounds=bounds, seed=seed)
+        compiled = _compile(constraints, bounds, experiment, param_values)
+        if compiled is not None:
+            compiled = compiled.per_run()  # a point of the region is not one of a batch
+        if compiled is None:
+            points = region_points(names, int(n_points), bounds=bounds, seed=seed)
+        else:
+            rng = np.random.default_rng(seed)
+            X = compiled.sample(
+                int(n_points), lambda box, k: rng.uniform(box[:, 0], box[:, 1], (k, len(box)))
+            )
+            points = [dict(zip(names, map(float, x))) for x in X]
     rows = [dict(r) for r in points]
     if not rows:
         raise ValueError("the prediction region has no points")
@@ -437,6 +483,7 @@ def optimal_experiment(
     scale_parameters: bool = False,
     target: Target | ResolvedTarget | None = None,
     seed: IntSeedLike = 42,
+    constraints: Sequence[Constraint] | None = None,
 ) -> DesignResult:
     """Find optimal experimental conditions by maximizing information gain.
 
@@ -474,6 +521,20 @@ def optimal_experiment(
         :func:`sum_constraint`.
     inequality_constraints : sequence of callable, optional
         Constraints ``h(design) >= 0`` (scipy SLSQP convention).
+    constraints : sequence of Limit, ResponseLimit or NotTogether, optional
+        Constraints given as data rather than functions:
+        ``[Limit("3*A + 12*B", upper=50), NotTogether("A", "B")]``. A
+        :class:`~discopt.doe.Limit` acts like the matching callable constraint.
+        For :class:`~discopt.doe.NotTogether` the search runs once per allowed
+        combination and the best result is kept, so the time grows with their
+        number. Can be combined with the callables above. The default region of
+        the I and G criteria then holds only runs that satisfy ``constraints``
+        (the callables do not restrict it).
+        A :class:`~discopt.doe.ResponseLimit` limits what the model predicts at
+        ``param_values``; its ``confidence`` takes the parameter uncertainty from
+        ``prior_fim``. A limit on a batch total applies here to this one run.
+        Constraints that no run can satisfy
+        raise ``ValueError`` naming the ones that conflict.
     feasible_projection : callable, optional
         Maps a raw candidate to a constraint-feasible candidate. Used to
         seed the multi-start with feasible points. For mixture designs
@@ -568,12 +629,52 @@ def optimal_experiment(
             n_refine=n_refine,
             initial_designs=initial_designs,
             seed=seed,
+            constraints=constraints,
         )
         return dataclasses.replace(res, fim_result=wrapped.unscaled(res.fim_result))
     design_names = list(design_bounds.keys())
     _validate_design_problem(experiment, param_values, design_bounds, prior_fim)
     eq = list(equality_constraints) if equality_constraints else []
     ineq = list(inequality_constraints) if inequality_constraints else []
+    compiled = _compile(constraints, design_bounds, experiment, param_values, prior_fim)
+    if compiled is not None:
+        if criterion in PREDICTION_CRITERIA and resolved is None and prediction_region is None:
+            # Once, over all the branches: they must be judged on the same region.
+            prediction_region = experiment_region(
+                experiment,
+                param_values,
+                bounds=None if prediction_points is not None else design_bounds,
+                points=prediction_points,
+                n_points=n_prediction_points,
+                seed=seed,
+                constraints=compiled.per_run(),
+            )
+        return _search_branches(
+            experiment,
+            param_values,
+            compiled,
+            design_bounds,
+            criterion,
+            feasible_projection,
+            initial_designs,
+            lambda bounds, projection, initial: optimal_experiment(
+                experiment,
+                param_values,
+                bounds,
+                criterion=criterion,
+                prior_fim=prior_fim,
+                equality_constraints=eq + compiled.equality,
+                inequality_constraints=ineq + compiled.inequality,
+                feasible_projection=projection,
+                prediction_region=prediction_region,
+                n_starts=n_starts,
+                local_refine=local_refine,
+                n_refine=n_refine,
+                initial_designs=initial,
+                target=resolved,
+                seed=seed,
+            ),
+        )
     constrained = bool(eq or ineq)
     candidates = _multi_start_candidates(
         design_bounds, n_starts, seed, projection=feasible_projection
@@ -620,12 +721,13 @@ def optimal_experiment(
                 for n in design_names
             }
         )
-    if constrained and feasible_projection is None:
+    if constrained:
         # Random points in the box rarely satisfy the constraints (four
         # sampling times summing to <= 5 in [0.05, 30]^4: essentially never), so
         # add each infeasible candidate's projection onto the feasible set.
         # Without feasible seeds the refinement starts from one infeasible point
-        # and whatever feasible corner SLSQP reaches first is accepted.
+        # and whatever feasible corner SLSQP reaches first is accepted. Points a
+        # feasible_projection already made feasible are left alone.
         candidates = candidates + _project_candidates(candidates, design_bounds, eq, ineq)
 
     # Best-by-criterion candidate, ignoring constraints — used only as the
@@ -764,6 +866,83 @@ def optimal_experiment(
     )
 
 
+def _branch_projection(
+    branch: Mapping[str, tuple[float, float]],
+    design_bounds: Mapping[str, tuple[float, float]],
+    projection: Callable[[dict[str, float]], dict[str, float]] | None,
+) -> Callable[[dict[str, float]], dict[str, float]] | None:
+    """The user's projection, unless the branch fixes factors it does not know about.
+
+    ``project_to_simplex`` would give an absent factor a share again. It only
+    seeds the search, which without it projects the candidates itself.
+    """
+    whole = all(tuple(branch[n]) == tuple(map(float, design_bounds[n])) for n in branch)
+    return projection if whole else None
+
+
+def _fim_undefined(
+    experiment: Experiment, param_values: dict[str, float], design: dict[str, float]
+) -> bool:
+    """Whether the model has no finite FIM at ``design`` (singular is fine)."""
+    try:
+        fim = compute_fim(experiment, param_values, design).fim
+    except Exception:  # noqa: BLE001 - any failure to evaluate
+        return True
+    return not np.all(np.isfinite(fim))
+
+
+def _search_branches(
+    experiment: Experiment,
+    param_values: dict[str, float],
+    compiled: CompiledConstraints,
+    design_bounds: Mapping[str, tuple[float, float]],
+    criterion: str,
+    feasible_projection: Callable[[dict[str, float]], dict[str, float]] | None,
+    initial_designs: Sequence[Mapping[str, float]] | None,
+    search: Callable[..., DesignResult],
+) -> DesignResult:
+    """Run ``search(bounds, projection, initial_designs)`` on every branch; keep the best."""
+    import warnings
+
+    best: DesignResult | None = None
+    best_warnings: list[Any] = []
+    failure: RuntimeError | None = None
+    undefined: list[dict[str, float]] = []
+    for branch, witness in zip(compiled.branches, compiled.witnesses):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                found = search(
+                    branch,
+                    _branch_projection(branch, design_bounds, feasible_projection),
+                    [*(initial_designs or ()), witness],
+                )
+            except RuntimeError as e:
+                failure = failure or e
+                # The model may be undefined there (log(A) with A absent), which is
+                # not the same as that combination being the worse choice.
+                if _fim_undefined(experiment, param_values, witness):
+                    undefined.append(witness)
+                continue
+        if best is None or _is_better(found.criterion_value, best.criterion_value, criterion):
+            best, best_warnings = found, caught
+    if best is None:
+        assert failure is not None
+        labels = "; ".join(str(c) for c in compiled.constraints)
+        raise RuntimeError(f"{failure} The constraints were: [{labels}].") from (
+            failure.__cause__ or failure
+        )
+    if undefined:
+        warnings.warn(
+            "a combination that NotTogether allows was skipped, because the model has no "
+            f"finite Fisher information there (for example at {undefined[0]})",
+            stacklevel=3,
+        )
+    for w in best_warnings:
+        warnings.warn(w.message, w.category, stacklevel=3)
+    return dataclasses.replace(best, active_constraints=compiled.active(best.design))
+
+
 # A FIM whose correlation form (unit diagonal) is this ill-conditioned is
 # singular to working precision: its smallest eigenvalue is round-off, so the
 # D/A/E criterion values, and the design that optimizes them, are noise.
@@ -836,6 +1015,47 @@ def _response_bound_constraints(
                 lambda d, n=name, lb=float(lo): predict_responses(experiment, theta, d)[n] - lb
             )
     return constraints
+
+
+def _response_predictor(
+    experiment: Experiment, param_values: Mapping[str, float], prior_fim: np.ndarray | None
+) -> ResponsePredictor:
+    """Predictions at the nominal parameters, with standard errors from ``prior_fim``."""
+    if isinstance(experiment, ParameterScaledExperiment):
+        experiment = experiment.experiment
+    theta = dict(param_values)
+    names = list(experiment.create_model(**theta).response_names)
+    covariance: list[np.ndarray] = []
+
+    def evaluate(design: dict[str, float], need_std: bool) -> list[dict[str, tuple[float, float]]]:
+        if need_std and not covariance:
+            covariance.append(prior_covariance(prior_fim))
+        try:
+            mean = predict_responses(experiment, theta, design)
+            if not need_std:
+                return [{n: (mean[n], 0.0) for n in names}]
+            J = np.asarray(compute_fim(experiment, theta, design).jacobian, dtype=float)
+        except (ArithmeticError, RuntimeError, np.linalg.LinAlgError):
+            return [{n: (np.nan, np.nan) for n in names}]  # undefined there: violated
+        std = np.sqrt(np.einsum("ij,jk,ik->i", J, covariance[0], J))
+        return [{n: (mean[n], float(sd)) for n, sd in zip(names, std)}]
+
+    return ResponsePredictor(names, evaluate)
+
+
+def _compile(
+    constraints: Any,
+    bounds: Mapping[str, tuple[float, float]],
+    experiment: Experiment,
+    param_values: Mapping[str, float],
+    prior_fim: np.ndarray | None = None,
+    n_runs: int = 1,
+) -> CompiledConstraints | None:
+    """:func:`compile_constraints` with this model's predictions for the response limits."""
+    predictor = None
+    if has_response_limit(constraints):
+        predictor = _response_predictor(experiment, param_values, prior_fim)
+    return compile_constraints(constraints, bounds, n_runs=n_runs, predictor=predictor)
 
 
 def _validate_design_problem(
@@ -979,7 +1199,7 @@ def _project_candidates(
     names = list(design_bounds)
     lo = np.array([design_bounds[n][0] for n in names], dtype=float)
     span = np.array([design_bounds[n][1] - design_bounds[n][0] for n in names], dtype=float)
-    span[span == 0] = 1.0
+    unit = np.where(span > 0, span, 1.0)  # an input fixed by its bounds stays fixed
     eq, ineq = list(equality_constraints), list(inequality_constraints)
 
     def to_design(z: np.ndarray) -> dict[str, float]:
@@ -989,7 +1209,7 @@ def _project_candidates(
         return _is_feasible(to_design(z), eq, ineq)
 
     infeasible = [
-        (np.array([c[n] for n in names], dtype=float) - lo) / span
+        (np.array([c[n] for n in names], dtype=float) - lo) / unit
         for c in candidates
         if not _is_feasible(c, eq, ineq)
     ]
@@ -1090,14 +1310,14 @@ def _nelder_mead_polish(objective: Callable, res: Any, bounds: list) -> Any:
     """
     lo = np.array([b[0] for b in bounds], dtype=float)
     span = np.array([b[1] - b[0] for b in bounds], dtype=float)
-    span[span == 0] = 1.0
+    unit = np.where(span > 0, span, 1.0)  # an input fixed by its bounds stays fixed
 
     def to_x(z: np.ndarray) -> np.ndarray:
         return lo + np.clip(z, 0.0, 1.0) * span
 
     nm = minimize(
         lambda z: objective(to_x(z)),
-        (np.asarray(res.x, dtype=float) - lo) / span,
+        (np.asarray(res.x, dtype=float) - lo) / unit,
         method="Nelder-Mead",
         options={"xatol": 1e-7, "fatol": 1e-10, "maxiter": 200 * len(bounds) + 400},
     )
@@ -1591,6 +1811,7 @@ def batch_optimal_experiment(
     scale_parameters: bool = False,
     target: Target | ResolvedTarget | None = None,
     initial_designs: Sequence[Mapping[str, float]] | None = None,
+    constraints: Sequence[Constraint] | None = None,
 ) -> BatchDesignResult:
     """Design a batch of ``N`` experiments to run in parallel.
 
@@ -1650,6 +1871,18 @@ def batch_optimal_experiment(
         search, which starts from the greedy batch): the runs already made, a
         known good design. With a target and a singular prior, replicating a
         run already made can be the only way to improve it.
+    constraints : sequence of Limit, ResponseLimit or NotTogether, optional
+        Applied to every run separately; see :func:`optimal_experiment`.
+        Different runs may use different factors of a ``NotTogether``. The
+        A ``Limit(..., over="batch")`` applies to the total of the batch: the
+        greedy and penalized strategies let each run use an even share of what is
+        left (greedy then redistributes it in a joint refinement, unless
+        ``local_refine`` is False), and the joint one applies the total itself.
+        For ``NotTogether``, the
+        greedy and penalized strategies choose per run; the joint one searches
+        every way of sharing the runs among the allowed combinations when there
+        are at most 20, and otherwise the greedy batch's and those one run away
+        from it.
 
     Returns
     -------
@@ -1691,6 +1924,7 @@ def batch_optimal_experiment(
             seed=seed,
             exchange_passes=exchange_passes,
             initial_designs=initial_designs,
+            constraints=constraints,
         )
         pieces = [wrapped.unscaled(r) for r in res.fim_results]
         sc = wrapped.scale
@@ -1700,6 +1934,9 @@ def batch_optimal_experiment(
     _validate_design_problem(experiment, param_values, design_bounds, prior_fim)
     eq = list(equality_constraints) if equality_constraints else []
     ineq = list(inequality_constraints) if inequality_constraints else []
+    compiled = _compile(
+        constraints, design_bounds, experiment, param_values, prior_fim, n_runs=n_experiments
+    )
 
     region = prediction_region if resolved is None else resolved
     if criterion in PREDICTION_CRITERIA and region is None:
@@ -1710,6 +1947,7 @@ def batch_optimal_experiment(
             points=prediction_points,
             n_points=n_prediction_points,
             seed=seed,
+            constraints=None if compiled is None else compiled.per_run(),
         )
 
     if strategy == BatchStrategy.GREEDY:
@@ -1729,6 +1967,7 @@ def batch_optimal_experiment(
             seed=seed,
             exchange_passes=exchange_passes,
             initial_designs=list(initial_designs or ()),
+            constraints=compiled,
         )
     elif strategy == BatchStrategy.JOINT:
         # Seed the joint search with the greedy batch: the joint optimum is at
@@ -1752,6 +1991,7 @@ def batch_optimal_experiment(
                 seed=seed,
                 exchange_passes=exchange_passes,
                 initial_designs=list(initial_designs or ()),
+                constraints=compiled,
             )
             extra_starts = [greedy.designs]
         except Exception:  # noqa: BLE001 - the joint search runs without it
@@ -1771,6 +2011,7 @@ def batch_optimal_experiment(
             local_refine=local_refine,
             seed=seed,
             extra_starts=extra_starts,
+            constraints=compiled,
         )
     elif strategy == BatchStrategy.PENALIZED:
         res = _penalized_batch(
@@ -1788,9 +2029,16 @@ def batch_optimal_experiment(
             local_refine=local_refine,
             min_distance=min_distance,
             seed=seed,
+            constraints=compiled,
         )
     else:
         raise ValueError(f"Unknown batch strategy: {strategy!r}")
+    if compiled is not None:
+        res = dataclasses.replace(
+            res,
+            active_constraints=[compiled.active(d) for d in res.designs],
+            batch_constraints=compiled.batch_report(res.designs) or None,
+        )
     # Judged on the whole batch: the runs picked on the way there are
     # singular by construction until there are as many as parameters.
     if resolved is not None:
@@ -1852,6 +2100,7 @@ def _greedy_batch(
     seed: int,
     exchange_passes: int = 0,
     initial_designs: Sequence[Mapping[str, float]] = (),
+    constraints: CompiledConstraints | None = None,
 ) -> BatchDesignResult:
     """Greedy batch: pick one design at a time, folding each FIM into the prior.
 
@@ -1892,6 +2141,11 @@ def _greedy_batch(
                     list(initial_designs) + (list(designs) if _is_target(region) else []) or None
                 ),
                 seed=seed + i,
+                constraints=(
+                    None
+                    if constraints is None
+                    else constraints.next_run(designs, n_experiments - i)
+                ),
             )
         per_fim = compute_fim(experiment, param_values, picked.design, prior_fim=None)
         designs.append(picked.design)
@@ -1934,6 +2188,13 @@ def _greedy_batch(
                             or None
                         ),
                         seed=seed + n_experiments + sweep * n_experiments + i,
+                        constraints=(
+                            None
+                            if constraints is None
+                            else constraints.next_run(
+                                [d for j, d in enumerate(designs) if j != i], 1
+                            )
+                        ),
                     )
             except Exception:  # noqa: BLE001 - a failed re-search keeps the greedy pick
                 continue
@@ -1949,6 +2210,31 @@ def _greedy_batch(
                 improved = True
         if not improved:
             break
+
+    if constraints is not None and constraints.batch_limits and local_refine:
+        # Runs picked one at a time cannot trade a shared budget with each other.
+        try:
+            together = _joint_search(
+                experiment,
+                param_values,
+                [constraints.branches[constraints.branch_of(d)] for d in designs],
+                criterion=criterion,
+                prior_fim=prior_fim,
+                region=region,
+                equality_constraints=equality_constraints,
+                inequality_constraints=inequality_constraints,
+                n_starts=0,
+                local_refine=True,
+                seed=seed,
+                extra_starts=[designs],
+                n_refine=1,
+                constraints=constraints,
+            )
+        except RuntimeError:
+            together = None
+        if together is not None and _is_better(together.criterion_value, current, criterion):
+            designs, fim_results = together.designs, together.fim_results
+            running_prior = together.joint_fim
 
     # Per-round criterion in final run order.
     per_round = []
@@ -1967,11 +2253,105 @@ def _greedy_batch(
     )
 
 
+# The joint search is run for every way of sharing the runs among the branches of
+# the constraints, up to this many.
+_MAX_BRANCH_SHARES = 20
+
+
+def _branch_shares(n_experiments: int, n_branches: int, start: Sequence[int]) -> list[list[int]]:
+    """Which branch each run takes, one list per joint search; ``start`` comes first.
+
+    Run order does not matter, so these are multisets: all of them when there are
+    few, else ``start`` and those that move one of its runs to another branch.
+    """
+    from itertools import combinations_with_replacement
+    from math import comb
+
+    if comb(n_branches + n_experiments - 1, n_experiments) <= _MAX_BRANCH_SHARES:
+        others = [list(c) for c in combinations_with_replacement(range(n_branches), n_experiments)]
+    else:
+        others = [
+            [*start[:i], b, *start[i + 1 :]]
+            for i in range(n_experiments)
+            for b in range(n_branches)
+        ]
+    shares, seen = [], set()
+    for share in [list(start), *others]:
+        key = tuple(sorted(share))
+        if key not in seen:
+            seen.add(key)
+            shares.append(share)
+    return shares
+
+
 def _joint_batch(
     experiment: Experiment,
     param_values: dict[str, float],
     design_bounds: dict[str, tuple[float, float]],
     n_experiments: int,
+    *,
+    criterion: str,
+    equality_constraints: Sequence[DesignConstraint] = (),
+    inequality_constraints: Sequence[DesignConstraint] = (),
+    feasible_projection: Callable[[dict[str, float]], dict[str, float]] | None = None,
+    extra_starts: Sequence[list[dict[str, float]]] = (),
+    constraints: CompiledConstraints | None = None,
+    **options: Any,
+) -> BatchDesignResult:
+    """Joint batch; with ``constraints``, the best over the branches the runs can take."""
+    if constraints is None:
+        return _joint_search(
+            experiment,
+            param_values,
+            [design_bounds] * n_experiments,
+            criterion=criterion,
+            equality_constraints=equality_constraints,
+            inequality_constraints=inequality_constraints,
+            feasible_projection=feasible_projection,
+            extra_starts=extra_starts,
+            **options,
+        )
+    start = [constraints.branch_of(d) for d in extra_starts[0]] if extra_starts else None
+    best: BatchDesignResult | None = None
+    failure: RuntimeError | None = None
+    for share in _branch_shares(
+        n_experiments, len(constraints.branches), start or [0] * n_experiments
+    ):
+        run_bounds = [constraints.branches[b] for b in share]
+        try:
+            found = _joint_search(
+                experiment,
+                param_values,
+                run_bounds,
+                criterion=criterion,
+                equality_constraints=equality_constraints,
+                inequality_constraints=inequality_constraints,
+                constraints=constraints,
+                feasible_projection=(
+                    feasible_projection
+                    if all(_branch_projection(b, design_bounds, lambda d: d) for b in run_bounds)
+                    else None
+                ),
+                # The greedy batch lies in its own share only.
+                extra_starts=extra_starts if share == start else (),
+                **options,
+            )
+        except RuntimeError as e:
+            failure = failure or e
+            continue
+        if best is None or _is_better(found.criterion_value, best.criterion_value, criterion):
+            best = found
+    if best is None:
+        assert failure is not None
+        labels = "; ".join(str(c) for c in constraints.constraints)
+        raise RuntimeError(f"{failure} The constraints were: [{labels}].") from failure
+    return best
+
+
+def _joint_search(
+    experiment: Experiment,
+    param_values: dict[str, float],
+    run_bounds: Sequence[dict[str, tuple[float, float]]],
     *,
     criterion: str,
     prior_fim: np.ndarray | None,
@@ -1984,14 +2364,39 @@ def _joint_batch(
     seed: int,
     extra_starts: Sequence[list[dict[str, float]]] = (),
     n_refine: int = 4,
+    constraints: CompiledConstraints | None = None,
 ) -> BatchDesignResult:
-    """Galvanina-style joint batch: optimize N design vectors simultaneously."""
-    design_names = list(design_bounds.keys())
+    """Galvanina-style joint batch: optimize N design vectors simultaneously.
+
+    ``run_bounds`` holds each run's own design box, which has to respect the
+    ``NotTogether`` rules among ``constraints``.
+    """
+    # The starts: every run within its even share of a batch limit.
+    start_eq, start_ineq = list(equality_constraints), list(inequality_constraints)
+    batch_limits: list[tuple[str, Callable]] = []
+    if constraints is not None:
+        start_eq += constraints.equality
+        start_ineq += constraints.inequality
+        batch_limits = constraints.batch_residuals()
+        alone = constraints.per_run()
+        equality_constraints = [*equality_constraints, *alone.equality]
+        inequality_constraints = [*inequality_constraints, *alone.inequality]
+    n_experiments = len(run_bounds)
+    design_names = list(run_bounds[0].keys())
     d = len(design_names)
     maximize = _is_maximization(criterion)
-    flat_bounds = [design_bounds[n] for n in design_names] * n_experiments
-    lows = np.array([design_bounds[n][0] for n in design_names])
-    highs = np.array([design_bounds[n][1] for n in design_names])
+    flat_bounds = [bounds[n] for bounds in run_bounds for n in design_names]
+    lows = np.array([b[0] for b in flat_bounds], dtype=float)
+    highs = np.array([b[1] for b in flat_bounds], dtype=float)
+    has_constraints = bool(start_eq) or bool(start_ineq)
+
+    def feasible(z: np.ndarray) -> bool:
+        if not has_constraints:
+            return True
+        runs = unpack(z)
+        return (constraints is None or constraints.batch_ok(runs)) and all(
+            _is_feasible(p, equality_constraints, inequality_constraints) for p in runs
+        )
 
     def unpack(z: np.ndarray) -> list[dict[str, float]]:
         stacks = z.reshape(n_experiments, d)
@@ -2068,45 +2473,43 @@ def _joint_batch(
     rng = np.random.default_rng(seed)
 
     def project_stack(z: np.ndarray) -> np.ndarray:
-        if feasible_projection is None:
-            return z
-        stacks = z.reshape(n_experiments, d)
-        out = np.empty_like(z)
-        for i in range(n_experiments):
-            point = {name: float(stacks[i, j]) for j, name in enumerate(design_names)}
-            projected = feasible_projection(point)
-            for j, name in enumerate(design_names):
-                out[i * d + j] = projected[name]
-        return out
+        rows = []
+        for point, bounds in zip(unpack(z), run_bounds):
+            if feasible_projection is not None:
+                point = feasible_projection(point)
+            if has_constraints and not _is_feasible(point, start_eq, start_ineq):
+                moved = _project_candidates([point], bounds, start_eq, start_ineq)
+                # The last is this point, after the interior one it is pulled toward.
+                point = moved[-1] if moved else point
+            rows.append([point[name] for name in design_names])
+        return np.array(rows, dtype=float).ravel()
 
     # Multi-start: pure random stacks + a few structured ones.
     starts: list[np.ndarray] = []
     for _ in range(n_starts):
-        z = rng.uniform(np.tile(lows, n_experiments), np.tile(highs, n_experiments))
+        z = rng.uniform(lows, highs)
         starts.append(project_stack(z))
     # Structured: one stack with each row at a distinct quantile of each bound.
-    if n_experiments >= 2:
-        quantiles = np.linspace(0.0, 1.0, n_experiments)
-        structured = np.concatenate([lows + q * (highs - lows) for q in quantiles])
+    if n_experiments >= 2 and n_starts > 0:
+        quantiles = np.repeat(np.linspace(0.0, 1.0, n_experiments), d)
+        structured = lows + quantiles * (highs - lows)
         starts.append(project_stack(structured))
 
-    has_constraints = bool(equality_constraints) or bool(inequality_constraints)
     stack_constraints: list[tuple[str, Callable]] = []
     for i in range(n_experiments):
         for g in equality_constraints:
             stack_constraints.append(("eq", lambda z, ii=i, gg=g: gg(unpack(z)[ii])))
         for h in inequality_constraints:
             stack_constraints.append(("ineq", lambda z, ii=i, hh=h: hh(unpack(z)[ii])))
+    for kind, total in batch_limits:
+        stack_constraints.append((kind, lambda z, g=total: g(unpack(z))))
 
     def _refine_joint(z0: np.ndarray) -> tuple[np.ndarray, float]:
         """Local refinement of one stacked start: SLSQP with constraints, else L-BFGS-B."""
         try:
             res = search.minimize(z0, stack_constraints)
             # SLSQP need not end feasible: accept only a feasible stack.
-            if has_constraints and not all(
-                _is_feasible(p, equality_constraints, inequality_constraints)
-                for p in unpack(np.asarray(res.x))
-            ):
+            if not feasible(np.asarray(res.x)):
                 return z0, _SINGULAR_SENTINEL
         except Exception:
             return z0, _SINGULAR_SENTINEL
@@ -2122,8 +2525,14 @@ def _joint_batch(
     if not scored:
         raise RuntimeError("joint batch: no feasible starting point found")
     scored.sort()
-    best_val, best_i = scored[0]
-    final_z: np.ndarray = starts[best_i].copy()
+    # Refinement may start from any stack, but only a feasible one can be the
+    # answer: an infeasible start often scores best.
+    best_val = np.inf
+    final_z: np.ndarray | None = None
+    for value, i in scored:
+        if feasible(starts[i]):
+            best_val, final_z = value, starts[i].copy()
+            break
     # Refine the best few starts, not only the best: the joint criterion is
     # multimodal in the stacked designs (every permutation is an optimum, and
     # replicate structure separates basins).
@@ -2136,6 +2545,11 @@ def _joint_batch(
             z_ref, v_ref = _refine_joint(z_start)
             if v_ref < best_val:
                 final_z, best_val = z_ref, v_ref
+    if final_z is None:
+        raise RuntimeError(
+            "joint batch: no batch satisfying the constraints was found. Pass "
+            "feasible_projection to seed the search with feasible runs."
+        )
     designs = unpack(final_z)
     final = joint_fim_and_pieces(designs)
     if final is None:
@@ -2169,6 +2583,7 @@ def _penalized_batch(
     local_refine: bool,
     min_distance: float | None,
     seed: int,
+    constraints: CompiledConstraints | None = None,
 ) -> BatchDesignResult:
     """Distance-penalized greedy: pick one at a time, reject picks too close."""
     min_dist = float(min_distance) if min_distance is not None else 0.0
@@ -2179,56 +2594,83 @@ def _penalized_batch(
     fim_results: list[FIMResult] = []
     per_round: list[float] = []
     ridge = _selection_ridge(experiment, param_values, design_bounds)
+    eq, ineq = list(equality_constraints), list(inequality_constraints)
+    branches: list[tuple[dict[str, tuple[float, float]], list[dict[str, float]]]]
+    branches = [(design_bounds, [])]
 
     for i in range(n_experiments):
+        if constraints is not None:
+            now = constraints.next_run(designs, n_experiments - i)
+            eq = [*equality_constraints, *now.equality]
+            ineq = [*inequality_constraints, *now.inequality]
+            branches = [(b, [w]) for b, w in zip(now.branches, now.witnesses)]
+        constrained = bool(eq or ineq)
         # Ranked against a ridged prior while the batch has fewer runs than
         # parameters (see _selection_ridge); the recorded FIMs are exact.
         selection_prior = _selection_prior(running_prior, ridge)
-        candidates = _multi_start_candidates(
-            design_bounds, n_starts, seed + i, projection=feasible_projection
-        )
-        filtered = _filter_by_min_distance(candidates, designs, design_bounds, min_dist)
-        if not filtered:
+        found: tuple[dict[str, float], float, FIMResult] | None = None
+        any_candidate = False
+        for branch, extra in branches:
+            projection = _branch_projection(branch, design_bounds, feasible_projection)
+
+            def pool(count: int, pool_seed: int) -> list[dict[str, float]]:
+                candidates = _multi_start_candidates(
+                    branch, count, pool_seed, projection=projection
+                )
+                if constrained:
+                    # Only runs that satisfy the constraints may be picked, and
+                    # random points in the box rarely do.
+                    candidates = candidates + _project_candidates(candidates, branch, eq, ineq)
+                    candidates = [c for c in candidates + extra if _is_feasible(c, eq, ineq)]
+                return _filter_by_min_distance(candidates, designs, design_bounds, min_dist)
+
             # Retry with a bigger pool before giving up.
-            candidates = _multi_start_candidates(
-                design_bounds, n_starts * 5, seed + 1000 + i, projection=feasible_projection
+            filtered = pool(n_starts, seed + i) or pool(n_starts * 5, seed + 1000 + i)
+            if not filtered:
+                continue
+            any_candidate = True
+
+            # The region (I/G) or design target goes to both the scan and the
+            # refinement: without it the picks were ranked by the untargeted
+            # criterion, and I/G or a targeted max_variance found no candidate.
+            pick, pick_crit, pick_fim = _scan_candidates(
+                experiment, param_values, filtered, criterion, selection_prior, region
             )
-            filtered = _filter_by_min_distance(candidates, designs, design_bounds, min_dist)
-        if not filtered:
+            if pick is None or pick_fim is None:
+                continue
+
+            if local_refine:
+                refined = _refine_single_design(
+                    experiment,
+                    param_values,
+                    pick,
+                    design_names,
+                    branch,
+                    criterion,
+                    selection_prior,
+                    region=region,
+                    equality_constraints=eq,
+                    inequality_constraints=ineq,
+                )
+                if (
+                    refined is not None
+                    and _is_feasible(refined[0], eq, ineq)
+                    and _min_normalized_distance(refined[0], designs, design_bounds) >= min_dist
+                    and _is_better(refined[1], pick_crit, criterion)
+                ):
+                    pick, pick_crit, pick_fim = refined
+            if found is None or _is_better(pick_crit, found[1], criterion):
+                found = pick, pick_crit, pick_fim
+
+        if not any_candidate:
             raise RuntimeError(
                 f"penalized batch: no candidate respects min_distance={min_dist} "
-                f"from the {len(designs)} already-selected designs."
+                f"from the {len(designs)} already-selected designs"
+                + (" and satisfies the constraints." if constrained else ".")
             )
-
-        # The region (I/G) or design target goes to both the scan and the
-        # refinement: without it the picks were ranked by the untargeted
-        # criterion, and I/G or a targeted max_variance found no candidate.
-        best, best_crit, best_fim = _scan_candidates(
-            experiment, param_values, filtered, criterion, selection_prior, region
-        )
-
-        if best is None or best_fim is None:
+        if found is None:
             raise RuntimeError("penalized batch: no feasible candidate found")
-
-        if local_refine:
-            refined = _refine_single_design(
-                experiment,
-                param_values,
-                best,
-                design_names,
-                design_bounds,
-                criterion,
-                selection_prior,
-                region=region,
-                equality_constraints=equality_constraints,
-                inequality_constraints=inequality_constraints,
-            )
-            if (
-                refined is not None
-                and _min_normalized_distance(refined[0], designs, design_bounds) >= min_dist
-                and _is_better(refined[1], best_crit, criterion)
-            ):
-                best, best_crit, best_fim = refined
+        best = found[0]
 
         per_fim = compute_fim(experiment, param_values, best, prior_fim=None)
         designs.append(best)

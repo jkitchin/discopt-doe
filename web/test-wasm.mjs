@@ -302,6 +302,28 @@ book.save("/work/upload.xlsx")
   if (!fit.converged) throw new Error("solver did not converge");
 });
 
+say("\n── constraints on the runs ──");
+
+check("a design keeps to its constraints, and the form gets them back", () => {
+  const constraints = "cost: A + 2*B <= 12; not together: A, B";
+  const out = call(
+    "create_design",
+    JSON.stringify({
+      template: "linear",
+      factors: bounds(["A", 0, 10], ["B", 0, 10]),
+      n: 6,
+      criterion: "determinant",
+      constraints,
+    }),
+  );
+  for (const d of out.designs) {
+    if (d.A + 2 * d.B > 12 + 1e-4) throw new Error(`over the cost: ${JSON.stringify(d)}`);
+    if (Math.min(d.A, d.B) > 0) throw new Error(`A and B together: ${JSON.stringify(d)}`);
+  }
+  const back = call("design_spec_from_workbook", out.file_path);
+  if (back.options.constraints !== constraints) throw new Error(back.options.constraints);
+});
+
 say("\n── design targets (no jax: the basis path) ──");
 
 check("a user-defined model designed for one parameter, fewer runs than parameters", () => {

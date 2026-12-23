@@ -23,10 +23,16 @@ Usage
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Mapping, Union
+from typing import Any, Callable, Literal, Mapping, Sequence, Union
 
 import numpy as np
 
+from discopt.doe.constraints import (
+    Constraint,
+    as_list,
+    compile_constraints,
+    has_response_limit,
+)
 from discopt.doe.discrimination import (
     DiscriminationCriterion,
     DiscriminationDesignResult,
@@ -81,6 +87,7 @@ def sequential_discrimination(
     mi_samples: int = 2000,
     n_starts: int = 10,
     local_refine: bool = True,
+    constraints: Sequence[Constraint] | Constraint | None = None,
     seed: SeedLike = None,
     estimator_kwargs: Mapping[str, Any] | None = None,
 ) -> list[DiscriminationRound]:
@@ -131,6 +138,9 @@ def sequential_discrimination(
         Forwarded to :func:`discriminate_design` for MI criterion.
     n_starts, local_refine, seed
         Forwarded to :func:`discriminate_design`.
+    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+        Rules every proposed run must satisfy, as in :func:`discriminate_design`.
+        A :class:`ResponseLimit` is judged with the estimates of the current round.
     estimator_kwargs : mapping, optional
         Extra keyword arguments for every model fit, e.g.
         ``{"solver_options": ...}``. ``initial_guess`` is set by the loop and
@@ -148,6 +158,11 @@ def sequential_discrimination(
         raise ValueError(f"Need at least 2 candidate models; got {list(experiments)}")
     if n_rounds < 1:
         raise ValueError(f"n_rounds must be >= 1; got {n_rounds}")
+
+    # A rule that cannot be met should fail before the first fit. The limits on a
+    # response have to wait for the estimates.
+    constraints = as_list(constraints)
+    compile_constraints([c for c in constraints if not has_response_limit([c])], design_bounds)
 
     opts = _validate_estimator_kwargs(estimator_kwargs, reserved=("initial_guess",))
     initial_guesses = dict(initial_guesses or {})
@@ -200,6 +215,7 @@ def sequential_discrimination(
             n_starts=n_starts,
             local_refine=local_refine,
             mi_samples=mi_samples,
+            constraints=constraints,
             seed=round_seed,
         )
 

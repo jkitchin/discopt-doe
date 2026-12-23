@@ -180,7 +180,15 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from discopt.doe.acquisition import call_acquisition, resolve_acquisition
+from discopt.doe.acquisition import _mean_std, call_acquisition, resolve_acquisition
+from discopt.doe.constraints import (
+    CompiledConstraints,
+    Constraint,
+    NotTogether,
+    ResponseLimit,
+    as_list,
+    compile_constraints,
+)
 from discopt.doe.surrogate import Surrogate, coerce_surrogate
 from discopt.doe.workbook import Workbook
 from discopt.doe._seed import SeedLike, normalize_seed
@@ -211,6 +219,9 @@ class OptimizationRoundResult:
     feasibility: list[float] | None = None
     """Estimated probability of feasibility of each recommended run, when
     failed runs were marked; otherwise None."""
+    limit_probability: list[float] | None = None
+    """Estimated probability that each recommended run meets every
+    :class:`~discopt.doe.ResponseLimit`; None without one."""
     pareto_front: list[dict[str, Any]] | None = None
     """With several objectives, the non-dominated completed runs: the set where
     no other run is at least as good on every objective and better on one.
@@ -228,6 +239,7 @@ def _candidate_rows(
     bounds_arr: np.ndarray,
     encoder: "_InputEncoder",
     rng: np.random.Generator,
+    constraints: "CompiledConstraints | None" = None,
 ) -> list[dict[str, Any]]:
     """The candidate pool as run dicts, in natural units and with level labels.
 
@@ -235,19 +247,42 @@ def _candidate_rows(
     continuous box: the same continuous points are offered at every level, so a
     level is never passed over because it happened to be sampled at worse
     conditions than another.
+
+    With ``constraints`` every row satisfies them. A pool sampled here covers
+    each combination ``NotTogether`` allows, with the absent factors at zero; a
+    pool the caller supplies is only filtered.
     """
     if candidates is not None:
         rows = _rows_from_candidates(candidates, names)
         missing = [n for n in names if any(n not in r for r in rows)]
         if missing:
             raise ValueError(f"candidate rows are missing input(s) {missing}")
+        if constraints is not None:
+            X = np.array([[float(r[n]) for n in constraints.names] for r in rows])
+            keep = _satisfying(X, constraints.per_run())
+            rows = [r for r, ok in zip(rows, keep) if ok]
         return rows
+
+    def in_box(box: np.ndarray, n: int) -> np.ndarray:
+        if constraints is None:
+            return _sample_candidates(box, n, candidate_sampler, rng)
+
+        def draw(b: np.ndarray, k: int) -> np.ndarray:
+            return _sample_candidates(b, k, candidate_sampler, rng)
+
+        pool = constraints.sample(n, draw)
+        if constraints.batch_limits:
+            # Runs beyond the even share, for when earlier ones leave more of it.
+            pool = np.vstack([pool, constraints.per_run().sample(n, draw)])
+        return pool
 
     if not encoder.has_categorical:
         if callable(candidate_sampler):
             matrix = _as_matrix(candidate_sampler(n_candidates, rng), names)
+            if constraints is not None:
+                matrix = matrix[_satisfying(matrix, constraints.per_run())]
         else:
-            matrix = _sample_candidates(bounds_arr, n_candidates, candidate_sampler, rng)
+            matrix = in_box(bounds_arr, n_candidates)
         return [{n: float(row[j]) for j, n in enumerate(names)} for row in matrix]
 
     combos: list[dict[str, Any]] = [{}]
@@ -261,8 +296,10 @@ def _candidate_rows(
         box = bounds_arr[idx]
         if callable(candidate_sampler):
             matrix = _as_matrix(candidate_sampler(per_combo, rng), names)[:, idx]
+            if constraints is not None:
+                matrix = matrix[_satisfying(matrix, constraints.per_run())]
         else:
-            matrix = _sample_candidates(box, per_combo, candidate_sampler, rng)
+            matrix = in_box(box, per_combo)
     else:
         matrix = np.zeros((1, 0))
 
@@ -271,6 +308,151 @@ def _candidate_rows(
         for row in matrix:
             rows.append({**{n: float(row[j]) for j, n in enumerate(continuous)}, **combo})
     return rows
+
+
+def _compile_for_pool(
+    constraints: Any,
+    names: Sequence[str],
+    bounds_arr: np.ndarray,
+    categorical_names: set[str],
+    candidates: Any,
+    n_runs: int = 1,
+    predictor: Any = None,
+) -> "CompiledConstraints | None":
+    """The constraints on the continuous inputs, checked before any surrogate is fitted."""
+    try:
+        return compile_constraints(
+            constraints,
+            {
+                n: (float(lo), float(hi))
+                for n, (lo, hi) in zip(names, bounds_arr)
+                if n not in categorical_names
+            },
+            # Explicit candidates may lie outside the box; they are checked themselves.
+            require_feasible=candidates is None,
+            n_runs=n_runs,
+            predictor=predictor,
+        )
+    except ValueError as e:
+        if categorical_names:
+            raise ValueError(
+                f"{e} (constraints apply to the continuous inputs, not to "
+                f"{sorted(categorical_names)})"
+            ) from e
+        raise
+
+
+def _satisfying(X: np.ndarray, constraints: "CompiledConstraints") -> np.ndarray:
+    """Which supplied candidates satisfy the constraints; raises when none does."""
+    keep = constraints.mask(X)
+    if len(X) and not keep.any():
+        message = (
+            f"none of the {len(X)} candidates satisfies the constraints; they break "
+            f"[{'; '.join(constraints.violated(X))}]."
+        )
+        if any(isinstance(c, NotTogether) for c in constraints.constraints):
+            message += (
+                " Supplied candidates are used as given, so NotTogether needs some with the "
+                "absent factor at zero (or within its tol)."
+            )
+        raise ValueError(message)
+    return keep
+
+
+def _within_batch_limits(
+    constraints: "CompiledConstraints",
+    rows: Sequence[Mapping[str, Any]],
+    chosen: Sequence[Mapping[str, Any]],
+    n_left: int,
+) -> np.ndarray:
+    """Which candidates leave enough of every batch limit for the ``n_left - 1`` runs after them.
+
+    An even share of what is left, if some candidate fits one. A coarse grid may
+    have none; then any candidate that the cheapest (or, for a lower limit, the
+    largest) others can still complete.
+    """
+    X = np.array([[float(r[n]) for n in constraints.names] for r in rows])
+    done = np.array([[float(r[n]) for n in constraints.names] for r in chosen])
+    share = np.ones(len(X), dtype=bool)
+    possible = np.ones(len(X), dtype=bool)
+    for total, limit in constraints.batch_totals():
+        t = total(X)
+        used = float(np.sum(total(done))) if len(done) else 0.0
+        for bound, sign in ((limit.upper, 1.0), (limit.lower, -1.0)):
+            if bound is None:
+                continue
+            left = sign * (bound - used)
+            slack = 1e-6 * max(1.0, abs(bound))
+            share &= sign * t <= left / n_left + slack
+            possible &= sign * t + (n_left - 1) * np.min(sign * t) <= left + slack
+    return share if share.any() else possible
+
+
+def _measured(row: Mapping[str, Any], column: str) -> float | None:
+    """The number in ``column``, or None when it is blank or not a number."""
+    try:
+        value = float(row.get(column))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+class _MeasuredLimits:
+    """Response limits on measured columns, each with a surrogate of its column."""
+
+    def __init__(
+        self,
+        limits: Sequence[ResponseLimit],
+        rows: Sequence[Mapping[str, Any]],
+        encoder: "_InputEncoder",
+        surrogate: object,
+        seed: int | None,
+    ) -> None:
+        self.limits = list(limits)
+        self._surrogates: dict[str, Surrogate] = {}
+        for column in dict.fromkeys(c.response for c in limits):
+            if rows and column not in rows[0]:
+                raise ValueError(
+                    f"a ResponseLimit names {column!r}, which is not a column of the workbook; "
+                    f"the columns are {sorted(map(str, rows[0]))}"
+                )
+            known = [r for r in rows if _measured(r, column) is not None]
+            if not known:
+                raise ValueError(f"no run has a measured {column!r} yet, so it cannot be limited")
+            # A surrogate object belongs to the response (and may hold a model of
+            # it), so the limited column gets a preset.
+            preset = surrogate if isinstance(surrogate, str) else "gp"
+            model = coerce_surrogate(preset, random_state=seed)
+            model.fit(encoder.encode(known), np.array([_measured(r, column) for r in known]))
+            self._surrogates[column] = model
+
+    def met(self, row: Mapping[str, Any]) -> bool:
+        """Whether a run was measured to meet every limit."""
+        for c in self.limits:
+            value = _measured(row, c.response)
+            if value is None:
+                return False
+            if c.lower is not None and value < c.lower:
+                return False
+            if c.upper is not None and value > c.upper:
+                return False
+        return True
+
+    def judge(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """P(every limit met) at encoded rows, and whether each confidence is reached."""
+        from scipy.stats import norm
+
+        p = np.ones(len(X))
+        allowed = np.ones(len(X), dtype=bool)
+        for c in self.limits:
+            mean, std = _mean_std(self._surrogates[c.response], X, latent=True)
+            std = np.maximum(std, 1e-12 * np.maximum(1.0, np.abs(mean)))
+            below = np.zeros(len(X)) if c.lower is None else norm.cdf((c.lower - mean) / std)
+            above = np.zeros(len(X)) if c.upper is None else norm.sf((c.upper - mean) / std)
+            p *= np.clip(1.0 - below - above, 0.0, 1.0)
+            if c.confidence is not None:
+                allowed &= np.maximum(below, above) <= 1.0 - c.confidence
+        return p, allowed
 
 
 def _rows_from_candidates(candidates: Any, names: Sequence[str]) -> list[dict[str, Any]]:
@@ -532,6 +714,7 @@ def optimize_round(
     descriptors: Mapping[str, Mapping[Any, Sequence[float] | Mapping[str, float]]] | None = None,
     level_effects: bool = True,
     allow_repeats: bool = False,
+    constraints: Sequence[Constraint] | Constraint | None = None,
 ) -> OptimizationRoundResult:
     """Propose the next batch of experiments using an active-learning surrogate.
 
@@ -624,6 +807,30 @@ def optimize_round(
     feasibility_column : str, optional
         A workbook column marking each finished run as feasible (1, True,
         "yes") or not (0, False, "no", "fail", "infeasible").
+    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+        Known constraints on the continuous inputs, e.g.
+        ``[Limit("3*A + 12*B", upper=50), NotTogether("A", "B")]``. Every
+        proposed run satisfies them. Completed runs need not: they still inform
+        the surrogate, but only runs that satisfy the constraints count for the
+        incumbent and ``pareto_front``. The sampled pool
+        is drawn from the runs they allow, including runs where a factor that
+        :class:`~discopt.doe.NotTogether` leaves out is exactly zero. A pool
+        given as ``candidates`` or by a callable ``candidate_sampler`` is
+        filtered instead. For limits you do *not* know in advance, see
+        ``infeasible_runs``.
+
+        ``Limit(..., over="batch")`` limits the total over the runs proposed in
+        this round. Each run may use an even share of what the runs before it
+        leave.
+
+        ``ResponseLimit("viscosity", lower=200)`` limits a *measured* column of
+        the workbook. The threshold is known but where it is crossed is not, so a
+        surrogate of that column is fitted to the runs where it was measured, and
+        the probability of meeting the limit weights the acquisition. The
+        incumbent is the best run measured to meet every such limit; until there is one,
+        the search looks for the first. With ``confidence=0.95`` only runs with
+        at least that probability (for each side of the limit) are proposed; if
+        there are none, the most probable one is, with a warning.
     """
     seed = normalize_seed(seed)
     crit = OptimizationCriterion(criterion) if isinstance(criterion, str) else criterion
@@ -667,6 +874,17 @@ def optimize_round(
     if bounds_arr.shape != (len(names), 2):
         raise ValueError(f"bounds shape {bounds_arr.shape} does not match {len(names)} input(s)")
 
+    rules = as_list(constraints)
+    outcome_limits = [c for c in rules if isinstance(c, ResponseLimit)]
+    compiled = _compile_for_pool(
+        [c for c in rules if not isinstance(c, ResponseLimit)],
+        names,
+        bounds_arr,
+        categorical_names,
+        candidates,
+        int(batch_size),
+    )
+
     response = wb.response_name()
     failed_ids = {int(r) for r in (infeasible_runs or [])}
     all_rows = wb.all_runs()
@@ -678,6 +896,9 @@ def optimize_round(
                 failed_ids.add(int(r["run_id"]))
     failed = [r for r in all_rows if int(r["run_id"]) in failed_ids]
     completed = [r for r in wb.completed_runs() if int(r["run_id"]) not in failed_ids]
+    if outcome_limits and not objective_senses:
+        # The limited column may have been measured where the response was not.
+        completed = [r for r in completed if _measured(r, response) is not None]
     if not completed:
         raise ValueError(
             "no completed runs in workbook -- fill in at least one response "
@@ -696,6 +917,10 @@ def optimize_round(
 
     s = coerce_surrogate(surrogate, random_state=seed)
     s.fit(X, y)
+    outcome = None
+    if outcome_limits:
+        measured = [r for r in all_rows if int(r["run_id"]) not in failed_ids]
+        outcome = _MeasuredLimits(outcome_limits, measured, encoder, surrogate, seed)
 
     rng = np.random.default_rng(seed)
     candidate_rows = _candidate_rows(
@@ -706,6 +931,7 @@ def optimize_round(
         bounds_arr=bounds_arr,
         encoder=encoder,
         rng=rng,
+        constraints=compiled,
     )
     if not candidate_rows:
         raise ValueError("the candidate pool is empty")
@@ -732,6 +958,29 @@ def optimize_round(
         X_fail = encoder.encode(failed)
         p_feasible = _feasibility_probability(X, X_fail, candidates_std, seed)
 
+    # Limits on a measured outcome: P(met) from a surrogate of each limited column.
+    p_limit = allowed = met = None
+    if outcome is not None:
+        p_limit, allowed = outcome.judge(candidates_std)
+        met = np.array([outcome.met(r) for r in completed])
+        if not allowed.any():
+            warnings.warn(
+                "no candidate meets the response limits with the requested confidence; proposing "
+                f"the most probable (at best {float(np.max(p_limit)):.2g})",
+                stacklevel=2,
+            )
+    if compiled is not None:
+        # An earlier run that breaks a limit on the settings is no incumbent:
+        # against its response no allowed run might look like an improvement.
+        settings = np.array([[float(r[n]) for n in compiled.names] for r in completed])
+        kept = compiled.per_run().mask(settings)
+        if not kept.all():
+            met = kept if met is None else met & kept
+    # Without a run that met the constraints there is nothing to improve on yet.
+    # Where they concern an outcome, the first thing to look for is such a run.
+    no_incumbent = met is not None and not met.any()
+    searching = no_incumbent and outcome is not None
+
     def _natural(row: Mapping[str, Any]) -> dict[str, Any]:
         return {n: (row[n] if n in encoder.categorical else float(row[n])) for n in names}
 
@@ -741,6 +990,9 @@ def optimize_round(
         # With several objectives there is no single best run, so the incumbent
         # is a *set*: the runs nothing else beats on every objective at once.
         mask = _pareto_mask(Y)
+        if met is not None:
+            mask = np.zeros(len(Y), dtype=bool)
+            mask[met] = _pareto_mask(Y[met])
         pareto_front = [
             {**_natural(completed[i]), **{n: float(completed[i][n]) for n in objective_senses}}
             for i in np.flatnonzero(mask)
@@ -749,19 +1001,38 @@ def optimize_round(
         incumbent_x = None
         incumbent_y = None
     else:
-        incumbent_idx = int(np.argmax(direction * y))
-        incumbent_y = float(y[incumbent_idx])
-        incumbent_x = _natural(completed[incumbent_idx])
+        incumbent_x = incumbent_y = None
+        if not no_incumbent:
+            goodness = direction * y if met is None else np.where(met, direction * y, -np.inf)
+            incumbent_idx = int(np.argmax(goodness))
+            incumbent_y = float(y[incumbent_idx])
+            incumbent_x = _natural(completed[incumbent_idx])
 
     chosen_idx: list[int] = []
     chosen_scores: list[float] = []
     X_fantasy = X.copy()
     y_fantasy = y.copy()
-    incumbent_for_acq = incumbent_y if incumbent_y is not None else float(np.max(y))
+    # With no incumbent any allowed run is an improvement: compare with the worst.
+    incumbent_for_acq = incumbent_y if incumbent_y is not None else float(np.min(direction * y))
+    if incumbent_y is None and Y is None:
+        incumbent_for_acq *= direction
 
     available = np.ones(len(candidate_rows), dtype=bool)
-    for _ in range(n_picks):
-        if Y is not None:
+    for k in range(n_picks):
+        if compiled is not None and compiled.batch_limits:
+            now = _within_batch_limits(
+                compiled, candidate_rows, [candidate_rows[i] for i in chosen_idx], n_picks - k
+            )
+            if not np.any(available & now):
+                warnings.warn(
+                    f"only {k} run(s) proposed: no candidate left fits the batch limits "
+                    f"[{'; '.join(str(c) for c in compiled.batch_limits)}]",
+                    stacklevel=2,
+                )
+                break
+        else:
+            now = np.ones(len(candidate_rows), dtype=bool)
+        if Y is not None and not searching:
             # ParEGO: a fresh weight vector per requested run. The spread of a
             # batch comes from the spread of the weights, so the fantasy
             # refitting the single-objective path uses is neither needed nor
@@ -774,31 +1045,58 @@ def optimize_round(
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", message="the fitted GP noise sits on its floor")
                 s.fit(X, y_round)
-            incumbent_for_acq = float(np.max(y_round))
+            if no_incumbent:
+                incumbent_for_acq = float(np.min(y_round))
+            else:
+                incumbent_for_acq = float(np.max(y_round if met is None else y_round[met]))
 
-        scores = call_acquisition(
-            acq_fn,
-            s,
-            candidates_std,
-            direction=1.0 if Y is not None else direction,
-            y_best=incumbent_for_acq,
-            acq_kwargs=acq_kwargs,
-        )
-        scores = np.asarray(scores, dtype=float).ravel()
+        if searching:
+            # Look for a first run that meets the limits. After the first pick the
+            # uncertainty of the response keeps the batch from crowding one spot.
+            scores = np.ones(len(candidate_rows))
+            if k:
+                scores = np.asarray(s.predict(candidates_std)[1], dtype=float).ravel()
+        else:
+            scores = call_acquisition(
+                acq_fn,
+                s,
+                candidates_std,
+                direction=1.0 if Y is not None else direction,
+                y_best=incumbent_for_acq,
+                acq_kwargs=acq_kwargs,
+            )
+            scores = np.asarray(scores, dtype=float).ravel()
         if p_feasible is not None:
             if np.all(scores >= 0.0):  # EI, max_variance: weight by P(feasible)
                 scores = scores * p_feasible
             else:  # signed scores (UCB, steepest ascent): drop likely failures
                 scores = np.where(p_feasible >= 0.5, scores, -np.inf)
+        if p_limit is not None:
+            if not allowed.any():
+                scores = p_limit
+            elif np.all((scores >= 0.0) | np.isneginf(scores)):
+                scores = np.where(p_limit > 0, scores, 0.0) * np.where(p_limit > 0, p_limit, 1.0)
+            else:
+                scores = np.where(p_limit >= 0.5, scores, -np.inf)
         # Choose among the rows not yet picked, rather than masking with -inf: the
         # feasibility screen may already have put every remaining score at -inf.
-        open_idx = np.flatnonzero(available)
-        pick = int(open_idx[np.argmax(scores[open_idx])])
+        open_idx = np.flatnonzero(available & now)
+        if allowed is not None and allowed[open_idx].any():
+            open_idx = open_idx[allowed[open_idx]]
+        rank = scores
+        if np.unique(scores[open_idx]).size == 1:
+            # No run promises an improvement: at least meet the limits, or come close.
+            if p_limit is not None:
+                rank = p_limit
+            elif compiled is not None:
+                sense = 1.0 if Y is not None else direction
+                rank = sense * np.asarray(s.predict(candidates_std)[0], dtype=float).ravel()
+        pick = int(open_idx[np.argmax(rank[open_idx])])
         available[pick] = False
         chosen_idx.append(pick)
         chosen_scores.append(float(scores[pick]))
 
-        if Y is not None:
+        if Y is not None and not searching:
             continue  # the next weight vector, not a fantasy, diversifies here
 
         # Mean-imputation: pretend the chosen point's response is the
@@ -807,7 +1105,8 @@ def optimize_round(
         mu_pick, _ = s.predict(candidates_std[pick : pick + 1])
         X_fantasy = np.vstack([X_fantasy, candidates_std[pick : pick + 1]])
         y_fantasy = np.concatenate([y_fantasy, mu_pick])
-        if direction * float(mu_pick[0]) > direction * incumbent_for_acq:
+        likely = p_limit is None or p_limit[pick] >= 0.5
+        if likely and direction * float(mu_pick[0]) > direction * incumbent_for_acq:
             incumbent_for_acq = float(mu_pick[0])
         s = coerce_surrogate(surrogate, random_state=seed)
         # The fantasy points are noiseless by construction, so a noise estimate
@@ -824,9 +1123,10 @@ def optimize_round(
         {
             "criterion": crit.value,
             "acquisition": acquisition if isinstance(acquisition, str) else acq_fn.__name__,
-            "batch_size": n_picks,
+            "batch_size": len(next_designs),
             "n_completed": len(completed),
             "surrogate_mode": getattr(s, "mode", None),
+            **({"constraints": [str(c) for c in rules]} if rules else {}),
         },
     )
     wb.save()
@@ -841,6 +1141,7 @@ def optimize_round(
         n_completed=len(completed),
         workbook_path=str(wb.path),
         feasibility=None if p_feasible is None else [float(p_feasible[i]) for i in chosen_idx],
+        limit_probability=None if p_limit is None else [float(p_limit[i]) for i in chosen_idx],
         pareto_front=pareto_front,
         scalarization_weights=weights_used,
     )
