@@ -7,6 +7,162 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+An adversarial review of 0.9.1 found inputs and situations where the package gave a
+wrong answer that looked normal, or silently did something other than what the user
+asked. Every item below has a regression test.
+
+### Fixed
+
+Classical analysis
+- `effects_estimates` reports least-squares effects and standard errors, so missing
+  runs or unequal replication no longer produce spurious significant effects (losing
+  the two (+,+,+) runs of a replicated 2^3 made an inert factor significant in every
+  simulation; it is now rejected at the nominal 5 %). Balanced designs give the same
+  numbers as before.
+- `effects_estimates` raises when requested effects are completely aliased (e.g. `C`
+  and `A:B` in a `C = AB` fraction), naming the pair, instead of listing them as two
+  separate findings.
+- `effects_estimates` raises when a declared `levels=` value never occurs in the data
+  (e.g. coded `(-1, 1)` for natural-unit data) instead of silently dropping the factor.
+- Numeric levels read back as text (`"80"`, `"120"`) sort numerically, so effect signs
+  no longer flip; `anova_report` and `level_means` no longer split `80` and `"80"` into
+  two levels.
+- An `is_center` column read back from CSV as the text `"False"` is no longer treated
+  as true (it inflated every standard error and broke `anova_report`).
+- `level_means` works on factorials with centre points; it excludes the centre runs
+  and says so (`LevelMeansTable.n_center_excluded`).
+- `lenth_pse` returns NaN with a warning when more than half the effects are exactly
+  zero, instead of a PSE of 0 that declared every non-zero effect significant.
+- `prediction_variance`, `fds_curve`, `i_criterion` and `g_criterion` keep numpy-typed
+  factor columns (they were dropped, giving wrong variances) and ignore the split-plot
+  `whole_plot` / `sub_replicate` columns.
+- `stationary_point_ci` refuses `dof=0` instead of silently using a normal critical value.
+- `basis_parameter_names("quadratic", k)` refuses k >= 11, where coefficient names collide.
+- Box-Behnken docstring: k = 5 gives 43 runs by default (46 with `center_points=6`).
+
+Screening, orthogonal arrays and robust design
+- `plackett_burman_design` with 4, 8, 16 or 32 runs no longer places a factor on
+  another pair's interaction column (3 factors in 8 runs gave 4 distinct runs, each
+  twice, with C = AB). Power-of-two designs are now the maximum-resolution,
+  minimum-aberration regular fraction. **This changes existing power-of-two designs.**
+- `orthogonal_array_design` with two-level factors picks maximum-resolution columns by
+  default (resolution IV for 6-8 factors in L16 and 7-8 in L32, previously III).
+- `model_selection(method="aicc")` no longer falls back to AIC for a model with
+  n - p - 1 <= 0, which let an over-parameterised model win. Such a model scores +inf
+  with a warning, `weights` is `None`, and a ValueError is raised if no candidate is
+  defined.
+- `design_efficiencies` returns 0 for a singular design and raises for a singular
+  reference (it reported 1.0 or inf).
+- `taguchi_analysis(..., design=d, factors=[subset])` computes S/N per inner-array run,
+  instead of counting the other control factors' variation as noise.
+
+Optimal and space-filling linear designs
+- Constrained `linear_batch_design` / `linear_optimal_design` could return runs that
+  violate the constraints (and scored better because of it); every run now satisfies
+  them. Infeasible constraints raise `InfeasibleDesignError` (a `ValueError` and a
+  `RuntimeError`) instead of returning the unconstrained design.
+- E- and ME-optimal linear batches were well short of the optimum (lambda_min 5.2 vs 8
+  for 4 factors in 8 runs). They now start from the D-optimal batch, search on a
+  soft-min of the log-eigenvalues and are polished on the exact criterion; this
+  recovers the factorial optima but takes about 2-3x longer.
+- A- and I-optimal designs no longer change with `measurement_error`: the searches and
+  acceptance tolerances are scale-free.
+- `candidate_exchange_design` now improves saturated (n = p) A- and I-optimal designs;
+  swaps are scored directly when the rank-one update is singular.
+- `design_region` with 5 or more box factors no longer gives the 2^k corners equal
+  weight in the I average (the I value of a 2^10 factorial was 31 % high); the corners
+  are used only for G.
+- `relative_efficiency` raises ValueError for any singular design.
+- `extreme_vertices_design` no longer returns duplicate points in degenerate regions.
+- `blocked_factorial_design(partial_confounding=True)` warns when some interactions are
+  confounded in every replicate (unavoidable for 2^3 in 4 blocks), and avoids it when
+  it can.
+
+Model-based design and estimation
+- `optimal_experiment` and `batch_optimal_experiment` warn when a fixed-step (rk4,
+  trapezoid) ODE integration is not converged at the returned design. An unstable RK4
+  step had made an integration artefact (FIM 5e23, exact 2e-121) look like the optimum.
+- `profile_likelihood` no longer interpolates a confidence limit across a large step;
+  it refits inside the bracket (a flat-then-steep profile gave 0.204 for a limit of 0.029).
+- The FIM cache detects in-place edits to large numpy arrays and to attributes of plain
+  objects held by an experiment, instead of returning a stale FIM.
+- `ParametricSurrogate` defaults its noise variance to the experiment's measurement
+  error squared instead of 1.0.
+- `check_identifiability` gives the same verdict whatever units the parameters are in,
+  and names the same parameter as `diagnose_identifiability`.
+- `compute_fim(method="finite_difference")` uses a step relative to the parameter's
+  magnitude for parameters below 1 (it was 42 % off for k = 2e-5).
+- ODE response names stay distinct for sampling times that agree to 6 significant digits.
+
+Sequential design, discrimination and surrogates
+- Buzzi-Ferraris discrimination no longer prefers runs where the rival models agree:
+  the criterion is the original T = Delta^T (2 Sigma + V_i + V_j)^-1 Delta, and identical
+  models score 0. Prediction covariances come only from `prior_fims` (the data already
+  collected); without them they are 0 and `result.warnings` says so.
+- `sequential_discrimination` no longer fits observations from different designs as
+  replicates: the new `initial_runs=` attaches each run's design, and the response-keyed
+  form warns.
+- `optimize_round` with infeasible runs gives the same recommendation when a constant
+  is added to the response (UCB, LCB, steepest ascent).
+- Expected improvement is never negative and no longer overflows at tiny sigma.
+- The "response-surface" surrogate's latent sigma no longer includes observation noise.
+- The "gp" preset fits inputs in any units (length-scale bounds are relative to each
+  input's spread).
+- `ExplorationResult.best_point` refuses instead of returning an arbitrary point when
+  the FIM is singular everywhere.
+- The mutual-information criterion is exactly 0 for identical models and stays within
+  [0, H(prior)]; zero prior probabilities no longer emit divide-by-zero warnings.
+
+CLI, workbook and DOE Studio
+- `anova` matches factor cells to the design's levels: a number typed as text no longer
+  becomes an extra level, and a value that is not a level is refused, naming the run
+  and column.
+- A runs sheet with two columns of the same name is refused instead of silently reading
+  the last one; stray spaces in headers are ignored.
+- `run_order`, `replicate`, `run_id`, `batch` and `measured_at` are refused as factor or
+  response names in `new`, `Workbook.create` and the Studio rename dialog.
+- Response cells holding `nan`/`inf` text or TRUE/FALSE are refused, naming the run and
+  column, instead of giving NaN fits or a fake 1.0. `fit` and `status` name the
+  response cells they ignore ("n/a", "8,5") and columns missing from the runs sheet.
+- `new -o` refuses non-.xlsx paths; opening a file that is not a workbook gives a clean
+  error, also with `--json`.
+- `--center-points 0` is honoured (or refused where the design needs centre runs), and
+  `--n 0` is refused instead of becoming 1.
+- Non-finite bounds or levels, LOW above HIGH and repeated levels are refused; level
+  codes with leading zeros stay text.
+- `Workbook.run_order()` refuses a stated position that collides with a blank run's
+  default position.
+- Seeds of 2^53 or more round-trip through the workbook.
+- Studio: saving a partial table no longer blanks other runs' responses; renaming a
+  factor updates fractional-factorial generators.
+- `simplex_lattice_points` validates degree, total and component names.
+
+### Changed
+- The `block` column (CCD point type, fold-over, blocked factorial) is bookkeeping in
+  inferred factors for `anova_report`, `level_means` and `effects_estimates`, with a
+  warning when it varies; name it explicitly to model it. With `blocks=`, effects are
+  adjusted for the blocks.
+- `effects_estimates` warns when runs sit at levels other than low, high or midpoint
+  (e.g. CCD axial points), and raises for such a column when factors are inferred
+  (e.g. a second response column).
+- `canonical_analysis` gains `half_range=` for natural-unit fits and a `strict_nature`
+  attribute; a ridge that is strictly a saddle is labelled as such.
+- A factor name containing `:` is refused when interactions are requested.
+- `signal_to_noise(kind="smaller")` warns on negative responses; `taguchi_analysis` with
+  `design=` raises if `factors` names something that is not a control factor.
+- `compute_fim`, `predict_responses`, `diagnose_identifiability` and
+  `check_identifiability` raise when a design input has no value, instead of evaluating
+  at an arbitrary point; inputs pinned by lb == ub need none.
+- `prior_fim` accepts a `FIMResult`, reordered to the experiment's parameter order by name.
+- `DiscriminationRound` has a new `runs` field; its `estimation_results` is documented as
+  fitted before that round's data. BF notes when no run can discriminate.
+- `GPSurrogate` / `gp_surrogate` take `relative_length_scales=True`.
+- Linear-design functions refuse a non-positive `measurement_error`, a non-integer
+  `n_experiments` and `parameter_names` that don't match the template, and
+  `linear_batch_design` warns when there are fewer runs than parameters.
+- Latin-family designs take `blocks=` / `--block NAME` to keep a block such as a day
+  together in the run order; `NewParams.center_points` defaults to `None`.
+
 ## [0.9.1] - 2026-12-21
 
 ### Fixed
