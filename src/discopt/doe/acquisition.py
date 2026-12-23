@@ -55,16 +55,18 @@ from discopt.doe.surrogate import Surrogate
 Direction = Literal[1, -1]
 
 
-def _erf(x: np.ndarray) -> np.ndarray:
-    return np.asarray(np.vectorize(math.erf)(x), dtype=float)
-
-
 def _norm_cdf(x: np.ndarray) -> np.ndarray:
-    return 0.5 * (1.0 + _erf(x / math.sqrt(2.0)))
+    # 0.5 * erfc(-x / sqrt 2) keeps full relative accuracy in the lower tail;
+    # 0.5 * (1 + erf(x / sqrt 2)) cancels to round-off there, which made EI
+    # slightly negative far from the incumbent.
+    x = np.asarray(x, dtype=float)
+    return 0.5 * np.asarray(np.vectorize(math.erfc)(-x / math.sqrt(2.0)), dtype=float)
 
 
 def _norm_pdf(x: np.ndarray) -> np.ndarray:
-    return np.asarray(np.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi), dtype=float)
+    x = np.asarray(x, dtype=float)
+    with np.errstate(over="ignore"):  # x*x overflows to inf for |x| > 1e154: pdf is 0
+        return np.asarray(np.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi), dtype=float)
 
 
 def _mean_std(surrogate: Surrogate, X: np.ndarray, latent: bool) -> tuple[np.ndarray, np.ndarray]:
@@ -105,10 +107,12 @@ def expected_improvement(
 
     improvement = dir_sign * (mu - y_best) - xi
     safe_sigma = np.where(sigma > 0.0, sigma, 1.0)
-    z = improvement / safe_sigma
+    with np.errstate(over="ignore"):  # σ ~ 1e-300: z = ±inf, handled by the cdf/pdf
+        z = improvement / safe_sigma
     ei = improvement * _norm_cdf(z) + safe_sigma * _norm_pdf(z)
     ei = np.where(sigma > 0.0, ei, np.maximum(improvement, 0.0))
-    return ei
+    # EI is non-negative by definition; clip the remaining round-off.
+    return np.maximum(ei, 0.0)
 
 
 def upper_confidence_bound(

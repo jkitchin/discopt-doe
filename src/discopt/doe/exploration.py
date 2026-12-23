@@ -67,22 +67,46 @@ class ExplorationResult:
         -------
         dict[str, float]
             Design variable values at the best grid point.
+
+        Raises
+        ------
+        ValueError
+            If no grid point has a usable value: every point failed, or the
+            FIM is singular everywhere (``log_det_fim = -inf``), so the
+            parameters are not identifiable from one run at any grid point.
+
+        Notes
+        -----
+        Non-finite values are the worst possible, and a point whose FIM is
+        singular (``log_det_fim`` is ``-inf``) is never "best" for any
+        criterion: there ``min_eigenvalue`` is 0 up to round-off and
+        ``condition_number`` is round-off noise, so ranking them would pick a
+        point at random.
         """
-        values = self.metrics[criterion]
+        values = np.asarray(self.metrics[criterion], dtype=float)
         if np.all(np.isnan(values)):
             raise ValueError(
                 f"no feasible grid point for criterion {criterion!r}: the FIM "
                 "could not be evaluated at any point in the grid."
             )
-        # Use nan-aware argmax/argmin: infeasible points are left NaN, and
-        # plain np.argmax/argmin would return the first NaN (NaN compares
-        # greater than everything), silently reporting a failed point as best.
+        usable = np.isfinite(values)
+        log_det = self.metrics.get("log_det_fim")
+        if log_det is not None:
+            usable &= np.isfinite(np.asarray(log_det, dtype=float))
+        if not usable.any():
+            raise ValueError(
+                f"no grid point has a finite, non-singular value for {criterion!r}: the FIM "
+                "is singular at every evaluated point, so the parameters cannot all be "
+                "estimated from one run anywhere on this grid. Pass prior_fim= (the "
+                "information already collected), or design several runs together "
+                "(batch_optimal_experiment)."
+            )
         if criterion in ("log_det_fim", "min_eigenvalue"):
-            # Maximize
-            best_idx = np.unravel_index(np.nanargmax(values), values.shape)
+            masked = np.where(usable, values, -np.inf)
+            best_idx = np.unravel_index(int(np.argmax(masked)), values.shape)
         else:
-            # Minimize
-            best_idx = np.unravel_index(np.nanargmin(values), values.shape)
+            masked = np.where(usable, values, np.inf)
+            best_idx = np.unravel_index(int(np.argmin(masked)), values.shape)
 
         idx_tuple = best_idx if isinstance(best_idx, tuple) else (best_idx,)
 
@@ -241,6 +265,16 @@ def explore_design_space(
             f"the FIM could not be computed at {n_failed} of {n_points} grid points; their "
             f"metrics are NaN (see ExplorationResult.failures). First error: "
             f"{failures[0]['error']}",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    ok = ~np.isnan(metrics["log_det_fim"])
+    if ok.any() and not np.isfinite(metrics["log_det_fim"][ok]).any():
+        warnings.warn(
+            "the FIM is singular at every grid point (log_det_fim = -inf): the parameters "
+            "cannot all be estimated from one run anywhere on this grid, and the other "
+            "metrics there are round-off. Pass prior_fim= or design several runs together.",
             UserWarning,
             stacklevel=2,
         )
