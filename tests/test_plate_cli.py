@@ -493,6 +493,7 @@ def _parse(argv):
 
 
 def test_cli_lays_out_an_optimized_batch_and_analyses_it(tmp_path, capsys):
+    pytest.importorskip("sklearn")  # optimize needs a surrogate; the plate verbs do not
     path = _campaign(tmp_path / "c.xlsx")
     args = _parse(
         [
