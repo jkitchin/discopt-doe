@@ -388,7 +388,12 @@ def extreme_vertices_design(
     order = np.lexsort(verts.T[::-1])
     for i in order:
         rows.append({**{n: float(x) for n, x in zip(names, verts[i])}, "point_type": "vertex"})
-    wanted = sorted({int(d) for d in face_dimensions if 1 <= int(d) <= q - 2})
+    # A bound with lower == upper (or bounds that pin the region to a lower
+    # dimension) leave a region of dimension below q - 1. Its "faces" of the
+    # region's own dimension are the region itself, whose centroid is the
+    # overall centroid, so stop below that.
+    region_dim = int(np.linalg.matrix_rank(verts - verts[0], tol=tol)) if len(verts) > 1 else 0
+    wanted = sorted({int(d) for d in face_dimensions if 1 <= int(d) <= min(q - 2, region_dim - 1)})
     for d in wanted:
         cents = [verts[sorted(m)].mean(axis=0) for m, dim in faces.items() if dim == d]
         cents.sort(key=lambda c: tuple(np.round(c, 12)))
@@ -397,7 +402,17 @@ def extreme_vertices_design(
     if include_centroid:
         c = verts.mean(axis=0)
         rows.append({**{n: float(x) for n, x in zip(names, c)}, "point_type": "centroid"})
-    return rows
+    # Never return a point twice (a one-point region's centroid is its vertex):
+    # keep the first, lowest-dimensional, label.
+    unique: list[dict[str, object]] = []
+    seen: list[np.ndarray] = []
+    for r in rows:
+        x = np.array([float(r[n]) for n in names])  # type: ignore[arg-type]
+        if any(np.max(np.abs(x - y)) <= tol for y in seen):
+            continue
+        seen.append(x)
+        unique.append(r)
+    return unique
 
 
 def to_pseudo_components(

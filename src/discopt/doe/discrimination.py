@@ -96,8 +96,11 @@ class DiscriminationDesignResult:
     predicted_responses : dict[str, dict[str, float]]
         Per-model predicted response means at the optimal design.
     prediction_covariances : dict[str, numpy.ndarray]
-        Per-model ``V_i = J_i FIM_i^{-1} J_i^T`` at the optimal design,
-        indexed by model name; arrays of shape ``(n_responses, n_responses)``.
+        Per-model prediction covariance ``V_i = J_i Cov(θ_i) J_i^T`` at the
+        optimal design, with ``Cov(θ_i) = pinv(prior_fims[i])`` (the parameter
+        covariance of the data already collected); zero for a model without a
+        prior FIM. Indexed by model name; arrays of shape
+        ``(n_responses, n_responses)``.
     pairwise_divergence : numpy.ndarray or None
         ``(M, M)`` array of pairwise contributions to the criterion
         (e.g. squared differences for HR, weighted norms for BF).
@@ -215,9 +218,13 @@ def discriminate_design(
     prior_fims : dict[str, numpy.ndarray], optional
         Per-model FIM accumulated from data collected so far (ordered by that
         model's parameter names). When given, each model's prediction
-        covariance ``V`` reflects real parameter uncertainty instead of the
-        candidate design's own FIM. Recommended when driving discrimination
-        from a growing dataset; without it the stateless approximation applies.
+        covariance ``V = J Cov(θ) Jᵀ`` reflects real parameter uncertainty.
+        Without it a model's parameters are treated as known (``V = 0``), so
+        BF/BH/JR/MI reduce to comparing the mean predictions against the
+        measurement noise alone, and a note is added to ``result.warnings``
+        for the criteria that use ``V`` (all but HR). Buzzi-Ferraris in
+        particular is defined in terms of this covariance: pass the FIM of the
+        data the parameter estimates came from (e.g. ``EstimationResult.fim``).
     n_starts : int, default 10
         Number of random starting points. Bound and centre points are added to
         these, and with ``local_refine`` **every** feasible start is descended
@@ -308,7 +315,7 @@ def discriminate_design(
         prediction_covariances={name: preds[name].V for name in model_names},
         pairwise_divergence=pairwise,
         model_names=model_names,
-        warnings=[],
+        warnings=_result_notes(criterion, prior_fims, model_names, preds, pairwise),
         active_constraints=None if compiled is None else compiled.active(best_design),
     )
 
@@ -382,7 +389,9 @@ def discriminate_compound(
         ``λ = 0`` is the D-optimal *next* run given the data -- and the
         discrimination term uses the prediction covariances of
         :func:`discriminate_design`, so ``λ = 1`` reproduces its design.
-        Without it both terms treat the candidate run as the only data.
+        Without it the precision term treats the candidate run as the only
+        data and the discrimination term treats the parameters as known
+        (``V = 0``).
     constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
         As in :func:`discriminate_design`. With ``normalize=True`` each term's own
         optimum is the best one the constraints allow.
@@ -508,6 +517,9 @@ def discriminate_compound(
     )
     prec_value = precision(preds[precision_model])
     compound_value = _combine(prec_value, disc_value)
+    warnings_out += _result_notes(
+        discrimination_criterion, prior_fims, model_names, preds, pairwise
+    )
 
     return DiscriminationDesignResult(
         design=best_design,
@@ -585,9 +597,8 @@ def _predict_with_covariance(
     ``prior_fim`` (if given, ordered by the model's parameter names) is the FIM
     accumulated from the data collected so far; the prediction covariance is
     then ``V = J Cov(theta) J^T`` with ``Cov(theta) = pinv(prior_fim)``. Without
-    it, ``V`` falls back to the single candidate design's own FIM -- a stateless
-    approximation that is independent of how well the parameters are actually
-    known and treats non-identifiable directions as zero-variance.
+    it the parameters are treated as known and ``V = 0`` (see
+    :func:`_prediction_covariance`).
     """
     from discopt.doe.fim import (
         _assemble_x_flat_direct,
@@ -644,11 +655,7 @@ def _predict_with_covariance(
     Sigma_y = np.diag(sigma**2)
     Sigma_inv = np.diag(1.0 / sigma**2)
     fim = J.T @ Sigma_inv @ J
-    # Propagate parameter uncertainty into the prediction covariance. Prefer the
-    # prior FIM (parameter knowledge from data collected so far); fall back to
-    # the candidate design's own FIM when none is supplied.
-    cov_theta = np.linalg.pinv(np.asarray(prior_fim) if prior_fim is not None else fim)
-    V = J @ cov_theta @ J.T
+    V = _prediction_covariance(J, prior_fim)
 
     fim_result = FIMResult(
         fim=np.asarray(fim),
@@ -664,6 +671,57 @@ def _predict_with_covariance(
         response_names=em.response_names,
         fim_result=fim_result,
     )
+
+
+def _result_notes(
+    criterion: DiscriminationCriterion,
+    prior_fims: dict[str, np.ndarray] | None,
+    model_names: list[str],
+    preds: dict[str, _ModelPrediction],
+    pairwise: np.ndarray | None,
+) -> list[str]:
+    """Human-readable notes for ``DiscriminationDesignResult.warnings``."""
+    crit = DiscriminationCriterion(criterion)
+    notes: list[str] = []
+    if crit is DiscriminationCriterion.HR:
+        return notes
+    missing = [n for n in model_names if not prior_fims or n not in prior_fims]
+    if missing:
+        notes.append(
+            f"no prior_fims for {missing}: their parameters are treated as known "
+            f"(prediction covariance V = 0), so {crit.name} compares the mean predictions "
+            "with the measurement noise only. Pass prior_fims (the FIM of the data the "
+            "estimates came from) to account for parameter uncertainty."
+        )
+    if crit is DiscriminationCriterion.BF and pairwise is not None and len(model_names) > 1:
+        n_resp = len(preds[model_names[0]].response_names)
+        t_max = float(np.max(pairwise))
+        if t_max <= n_resp:
+            notes.append(
+                f"max pairwise Buzzi-Ferraris T = {t_max:.3g} does not exceed the number of "
+                f"responses ({n_resp}): by Buzzi-Ferraris & Forzatti's rule no run in the "
+                "design space is expected to discriminate between the models."
+            )
+    return notes
+
+
+def _prediction_covariance(J: np.ndarray, prior_fim: np.ndarray | None) -> np.ndarray:
+    """``V = J Cov(θ) Jᵀ`` with ``Cov(θ) = pinv(prior_fim)``; zero without a prior.
+
+    ``V`` is the covariance of a model's *prediction* due to the uncertainty of
+    its parameters, so it must come from the data already collected (the prior
+    FIM). It used to fall back to the candidate run's own one-point FIM, which
+    is not parameter knowledge at all: for a single response it makes
+    ``V = σ²`` wherever ``J ≠ 0`` and ``V = 0`` where ``J = 0``, a jump that
+    has nothing to do with how well the parameters are known (and that steered
+    Buzzi-Ferraris towards points where the models agree). With no prior
+    information the parameters are treated as known: ``V = 0``.
+    """
+    R = J.shape[0]
+    if prior_fim is None:
+        return np.zeros((R, R))
+    cov_theta = np.linalg.pinv(np.asarray(prior_fim, dtype=np.float64))
+    return np.asarray(J @ cov_theta @ J.T)
 
 
 def _with_prior(fim_result: FIMResult, prior: np.ndarray | None) -> FIMResult:
@@ -756,10 +814,9 @@ class _ModelEvaluator:
             J_full = np.asarray(self._jac_raw(x_flat), dtype=np.float64)
         J = J_full[:, self.param_indices]
         fim = J.T @ self.Sigma_inv @ J
-        cov_theta = np.linalg.pinv(np.asarray(prior_fim) if prior_fim is not None else fim)
         return _ModelPrediction(
             y_hat=y_hat,
-            V=np.asarray(J @ cov_theta @ J.T),
+            V=_prediction_covariance(J, prior_fim),
             Sigma_y=self.Sigma_y,
             response_names=self.response_names,
             fim_result=FIMResult(
@@ -858,12 +915,25 @@ def _criterion_hunter_reiner(
 def _criterion_buzzi_ferraris(
     preds: dict[str, _ModelPrediction], weights: dict[str, float]
 ) -> tuple[float, np.ndarray]:
-    """Buzzi-Ferraris–Forzatti (1984) pairwise statistic.
+    """Buzzi-Ferraris & Forzatti (1983, 1984) pairwise statistic.
 
-    ``T_ij = Δᵀ S⁻¹ Δ + tr(2Σ S⁻¹)`` with ``Δ = ŷ_i − ŷ_j`` and
-    ``S = 2Σ + V_i + V_j`` (Olofsson et al. 2019). The ``2Σ`` reflects that
-    ``Δ`` is a difference of two future *noisy* observations, and the trace
-    term is the criterion's expected-value offset. Σ is symmetrized across the
+    ``T_ij = Δᵀ S⁻¹ Δ`` with ``Δ = ŷ_i − ŷ_j`` and ``S = 2Σ + V_i + V_j``,
+    where ``V_i`` is model *i*'s prediction covariance from the parameter
+    covariance of the data already collected (``prior_fims``). The ``2Σ``
+    reflects that ``Δ`` is compared with the difference of two noisy
+    observations. Buzzi-Ferraris & Forzatti's rule is that a run can
+    discriminate only if ``max T_ij`` exceeds the number of responses (the
+    value ``T`` takes when the models' disagreement is pure noise);
+    :func:`discriminate_design` notes it in ``result.warnings`` otherwise.
+    Buzzi-Ferraris, G. and Forzatti, P. (1983) Chem. Eng. Sci. 38, 225-232;
+    Buzzi-Ferraris, G., Forzatti, P., Emig, G. and Hofmann, H. (1984) Chem.
+    Eng. Sci. 39, 81-85.
+
+    Some later presentations (e.g. Olofsson et al. 2019) add
+    ``tr(2Σ S⁻¹)``. That term does not depend on the models' disagreement at
+    all and is largest where ``V`` is smallest, so maximising it picks runs
+    where the models *agree* (two identical models scored > 0); it is not
+    included. Identical models give ``T = 0``. Σ is symmetrized across the
     pair so the statistic is order-independent when the models declare
     different measurement errors.
     """
@@ -880,9 +950,7 @@ def _criterion_buzzi_ferraris(
         diff = preds[ni].y_hat - preds[nj].y_hat
         sigma = 0.5 * (preds[ni].Sigma_y + preds[nj].Sigma_y)
         S = 2.0 * sigma + preds[ni].V + preds[nj].V
-        S_inv_diff = np.linalg.solve(S, diff)
-        trace_term = float(np.trace(np.linalg.solve(S, 2.0 * sigma)))
-        contrib = float(diff @ S_inv_diff) + trace_term
+        contrib = float(diff @ np.linalg.solve(S, diff))
         pw[i, j] = pw[j, i] = contrib
     total = sum(
         weights[names[i]] * weights[names[j]] * pw[i, j] for i, j in combinations(range(M), 2)
@@ -967,7 +1035,8 @@ def _criterion_jensen_renyi(
     n = preds[names[0]].y_hat.shape[0]
     means = np.stack([preds[name].y_hat for name in names])
     covs = [preds[name].Sigma_y + preds[name].V for name in names]
-    log_weights = np.array([np.log(weights[name]) for name in names])
+    with np.errstate(divide="ignore"):  # a zero prior weight is log 0 = -inf, by design
+        log_weights = np.log(np.array([weights[name] for name in names], dtype=np.float64))
 
     # Per-component α=2 entropy.
     H_components = np.array([0.5 * (n * np.log(4 * np.pi) + _logdet(covs[i])) for i in range(M)])
@@ -990,14 +1059,21 @@ def _criterion_mutual_information(
     mi_samples: int,
     seed: int,
 ) -> float:
-    """``I(M; y | d)`` via nested Monte Carlo on Gaussian predictives."""
+    """``I(M; y | d)`` via nested Monte Carlo on Gaussian predictives.
+
+    The estimate is clipped to the theoretical range ``[0, H(M)]``, with
+    ``H(M) = -Σ w_k log w_k`` the entropy of the model prior (``log M`` for a
+    uniform prior). Monte Carlo error remains inside that range (of order
+    ``1/sqrt(mi_samples)``), so raise ``mi_samples`` to compare close designs.
+    """
     names = list(preds.keys())
     M = len(names)
     n = preds[names[0]].y_hat.shape[0]
     means = [preds[name].y_hat for name in names]
     covs = [preds[name].Sigma_y + preds[name].V for name in names]
-    w = np.array([weights[name] for name in names])
-    log_w = np.log(w)
+    w = np.array([weights[name] for name in names], dtype=np.float64)
+    with np.errstate(divide="ignore"):  # a zero prior weight is log 0 = -inf, by design
+        log_w = np.log(w)
 
     rng = np.random.default_rng(seed)
     chol = [np.linalg.cholesky(_pd(C)) for C in covs]
@@ -1016,14 +1092,20 @@ def _criterion_mutual_information(
     for k in range(M):
         log_p[:, k] = _log_gaussian_batch(samples, means[k], covs[k])
 
-    # H(y) ≈ -mean_n log Σ_k w_k p(y_n | M=k).
+    # I(M; y) = E_{(M, y)}[log p(y | M) - log p(y)], with p(y) = Σ_k w_k p(y | M=k),
+    # estimated on the same samples. Using the sample's own log p(y | M) rather
+    # than the closed-form entropy H(y | M) makes the per-sample terms cancel
+    # exactly when the models coincide (an estimate of 0, not ~1/sqrt(N) noise)
+    # and keeps every term at most -log w_M.
     log_marginal = _logsumexp_axis(log_p + log_w, axis=1)
-    H_y = -float(np.mean(log_marginal))
+    log_own = log_p[np.arange(mi_samples), component]
+    estimate = float(np.mean(log_own - log_marginal))
 
-    # H(y | M) = Σ w_k H(y | M=k); closed-form Gaussian entropy.
-    H_yM = float(sum(w[k] * (0.5 * (n * (1.0 + _LOG_2PI) + _logdet(covs[k]))) for k in range(M)))
-
-    return H_y - H_yM
+    # Mutual information is bounded by 0 <= I(M; y) <= H(M) = -Σ w log w; clip
+    # the remaining Monte Carlo error to that range.
+    pos = w > 0
+    H_M = float(-np.sum(w[pos] * np.log(w[pos])))
+    return float(np.clip(estimate, 0.0, H_M))
 
 
 def _precision_value(fim_result: FIMResult, criterion: str) -> float:

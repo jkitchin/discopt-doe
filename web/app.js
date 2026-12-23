@@ -335,7 +335,9 @@ function renderFactors() {
 
 const OPTION_SPECS = {
   n: { label: "Runs", type: "number", value: 8, min: 1 },
-  center_points: { label: "Centre points", type: "number", value: 0, min: 0 },
+  // Blank means the design's own default (e.g. 4 for a central composite); 0
+  // means no centre runs, which some designs refuse.
+  center_points: { label: "Centre points", type: "number", value: "", min: 0, placeholder: "default" },
   replicates: { label: "Replicates", type: "number", value: 1, min: 1 },
   degree: { label: "Polynomial degree", type: "number", value: 3, min: 1 },
   mixture_total: { label: "Mixture total", type: "number", value: 1, min: 0 },
@@ -448,6 +450,7 @@ function renderOptions() {
       if (spec.type === "check") input.checked = spec.value;
       else input.value = spec.value;
       if (spec.min !== undefined) input.min = spec.min;
+      if (spec.placeholder) input.placeholder = spec.placeholder;
       if (spec.type === "number") input.step = key === "mixture_total" ? "any" : "1";
     }
     input.id = id;

@@ -856,6 +856,10 @@ def design_efficiencies(
     ``reference_designs`` (one design per sample, e.g. each sample's local
     optimum). Use it to check a robust design on fresh parameter draws that it
     was not built on.
+
+    A design whose information matrix is singular at a sample has efficiency
+    0 there. A singular (or non-finite) reference raises ``ValueError``:
+    efficiency relative to it is undefined.
     """
     samples = _as_samples(param_samples)
     fims = _fim_functions(experiment, samples)
@@ -869,12 +873,36 @@ def design_efficiencies(
         return _logdet(total)
 
     if reference_log_dets is not None:
-        ref = np.asarray(reference_log_dets, dtype=float)
+        ref = np.asarray(reference_log_dets, dtype=float).reshape(-1)
+        source = "reference_log_dets"
     elif reference_designs is not None:
+        if len(reference_designs) != len(samples):
+            raise ValueError(
+                f"reference_designs needs one design per parameter sample "
+                f"({len(samples)}), got {len(reference_designs)}"
+            )
         ref = np.array([ld(s, reference_designs[s]) for s in range(len(samples))])
+        source = "reference_designs"
     else:
         raise ValueError("pass reference_log_dets or reference_designs")
-    return np.exp((np.array([ld(s, designs) for s in range(len(samples))]) - ref) / p)
+    if ref.shape[0] != len(samples):
+        raise ValueError(
+            f"reference_log_dets needs one value per parameter sample ({len(samples)}), "
+            f"got {ref.shape[0]}"
+        )
+    bad = np.flatnonzero(~np.isfinite(ref) | (ref <= _SINGULAR / 2))
+    if bad.size:
+        raise ValueError(
+            f"the reference is singular (or not finite) at parameter sample(s) "
+            f"{bad.tolist()} of {source}: an efficiency relative to a design that cannot "
+            "estimate every parameter is undefined. Use a reference design with at least "
+            "as many informative runs as parameters (e.g. each sample's local optimum)."
+        )
+    scores = np.array([ld(s, designs) for s in range(len(samples))])
+    # A singular design (log det -> -inf) has efficiency 0 against a valid reference.
+    with np.errstate(over="ignore"):
+        eff = np.exp((scores - ref) / p)
+    return np.where(scores <= _SINGULAR / 2, 0.0, eff)
 
 
 __all__ = ["RobustDesignResult", "design_efficiencies", "robust_optimal_experiment"]

@@ -14,7 +14,9 @@ so the block effect is estimated and removed at the cost of those
 interactions. The default generators are chosen by a minimum-aberration search
 (confound the highest-order interactions possible, never a main effect), and
 ``partial_confounding=True`` confounds a *different* interaction in each
-replicate so that every interaction is estimable from some replicate.
+replicate so that interactions are estimable from some replicate (when the
+number of blocks leaves a choice: 2³ in 4 blocks, for one, can only ever
+confound AB, AC and BC, and a warning names what stays confounded throughout).
 
 Analyse with :func:`discopt.doe.anova_report`, passing the ``block`` column as
 a factor and leaving the confounded interactions out of the model (they are
@@ -217,11 +219,16 @@ def blocked_factorial_design(
     replicates : int, default 1
         Replicates of the whole blocked design; each gets its own blocks.
     partial_confounding : bool, default False
-        Confound different interactions in different replicates, so that every
-        interaction is unconfounded in at least one replicate (needs
-        ``replicates >= 2``). Chosen greedily: each replicate takes the
+        Confound different interactions in different replicates, so that
+        interactions confounded in one replicate can be estimated from another
+        (needs ``replicates >= 2``). Chosen greedily: each replicate takes the
         minimum-aberration generators that overlap least with what earlier
-        replicates already confounded.
+        replicates already confounded. This is not always possible: when few
+        block schemes avoid the main effects (2³ in 4 blocks has exactly one,
+        confounding AB, AC and BC; 2⁴ in 8 blocks has exactly one, confounding
+        all six two-factor interactions and ABCD), or the generators passed
+        overlap, some interactions are confounded in *every* replicate and
+        cannot be estimated at all. A ``UserWarning`` then names them.
     center_points_per_block : int, default 0
         Centre runs added to every block (numeric factors only). They give a
         pure-error estimate and a curvature check within each block.
@@ -295,18 +302,50 @@ def blocked_factorial_design(
         order = _aberration_order(cands, k)
         cands = cands[order]
         confounded_so_far: set[int] = set()
+        confounded_in_all: set[int] = set()
         for _ in range(replicates):
             if partial_confounding and confounded_so_far:
+                # First avoid what every replicate so far confounds (those words
+                # would otherwise never be estimable), then overlap least with
+                # anything already confounded.
                 overlap = np.isin(cands, list(confounded_so_far)).sum(axis=1)
-                idx = int(np.argmin(overlap))  # stable: best aberration among least overlap
+                stuck = np.isin(cands, list(confounded_in_all)).sum(axis=1)
+                score = stuck * (cands.shape[1] + 1) + overlap
+                idx = int(np.argmin(score))  # stable: best aberration among the ties
             else:
                 idx = 0
             chosen = [int(w) for w in cands[idx]]
             per_rep.append(_basis(chosen, p))
+            confounded_in_all = (
+                set(chosen) if not confounded_so_far else confounded_in_all & set(chosen)
+            )
             confounded_so_far |= set(chosen)
             if not partial_confounding:
                 per_rep = per_rep * replicates
                 break
+
+    if partial_confounding:
+        always = set(_span(per_rep[0])).intersection(*(set(_span(g)) for g in per_rep[1:]))
+        if always:
+            words = sorted(always, key=lambda w: (bin(w).count("1"), w))
+            # Unavoidable when every admissible block scheme confounds them.
+            unavoidable = block_generators is None and all(
+                bool(np.all(np.any(cands == w, axis=1))) for w in words
+            )
+            warnings.warn(
+                f"partial_confounding: {[_word_name(w, names) for w in words]} "
+                f"{'is' if len(words) == 1 else 'are'} confounded with blocks in every one "
+                f"of the {replicates} replicates, so cannot be estimated"
+                + (
+                    f"; with {k} factors in {n_blocks} blocks every block scheme confounds "
+                    "them. Use fewer blocks to estimate them."
+                    if unavoidable
+                    else "; use more replicates, or pass block_generators sets that do not "
+                    "all contain them."
+                ),
+                UserWarning,
+                stacklevel=2,
+            )
 
     rng = random.Random(seed)
     rows: list[dict[str, object]] = []

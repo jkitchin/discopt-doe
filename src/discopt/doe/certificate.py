@@ -521,7 +521,12 @@ def approximate_targeted_design(
     cands = [c for c, keep in zip(cands, ok) if keep]
     infos = infos[ok]
     p = infos.shape[1]
-    P = np.zeros((p, p)) if prior_fim is None else np.asarray(prior_fim, dtype=float)
+    if prior_fim is None:
+        P = np.zeros((p, p))
+    else:
+        from discopt.doe.fim import _prior_matrix
+
+        P = _prior_matrix(prior_fim, results[0].parameter_names)
     n = float(n_runs)
 
     def solve(cands, infos, w_init):

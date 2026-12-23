@@ -31,7 +31,8 @@ from typing import Mapping, Sequence, cast
 
 import numpy as np
 
-_BOOKKEEPING = {"replicate", "run_order", "is_center", "block"}
+from discopt.doe._columns import DESIGN_BOOKKEEPING_COLUMNS as _BOOKKEEPING
+
 _TOL = 1e-9
 # Enumerating every column subset is exact but exponential; beyond this many
 # factors only words up to _MAX_WORD_LEN are searched.

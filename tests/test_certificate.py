@@ -382,3 +382,21 @@ def test_determinant_certificate_stops_when_log_det_is_zero():
     assert a.value == pytest.approx(0.0, abs=1e-6)
     assert a.iterations < 2000
     assert a.gap <= 1e-6
+
+
+def test_a_fim_result_prior_is_reordered_by_name():
+    # A FIMResult prior from an experiment that orders the parameters the
+    # other way round must give the same approximate design as the array prior.
+    res = compute_fim(Decay(), DT, {"t": 0.3})
+    order = [res.parameter_names.index(n) for n in reversed(res.parameter_names)]
+    flipped = type(res)(**{**res.__dict__})
+    flipped.parameter_names = list(reversed(res.parameter_names))
+    flipped.fim = res.fim[np.ix_(order, order)]
+    target = Target.parameters(["k"])
+    a = approximate_targeted_design(
+        Decay(), DT, target, design_bounds=DB, n_runs=1, prior_fim=res.fim
+    )
+    b = approximate_targeted_design(
+        Decay(), DT, target, design_bounds=DB, n_runs=1, prior_fim=flipped
+    )
+    assert b.value == pytest.approx(a.value, rel=1e-9)

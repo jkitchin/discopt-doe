@@ -60,10 +60,17 @@ def _version() -> str:
 
 
 def digest_rows(rows: Iterable[Mapping[str, Any]]) -> str:
-    """A short, order-independent digest of the runs a model was fitted to.
+    """A short digest of the runs a model was fitted to.
 
     Not a substitute for keeping the data: it identifies which data, so a card
     and a workbook can be matched up long after both were written.
+
+    The digest does not depend on the order of the keys within a row, but it
+    does depend on the order of the rows and on each value's JSON type: ``1``
+    and ``1.0`` digest differently (numpy scalars are converted to their Python
+    equivalents first). To compare against a card, pass the rows in the same
+    order and with the same types as when it was made (e.g. as read back from
+    the workbook). These rules are kept so that existing cards still match.
     """
     payload = json.dumps(
         [{k: _plain(v) for k, v in sorted(row.items())} for row in rows],
