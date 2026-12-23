@@ -65,6 +65,7 @@ from typing import Any
 import numpy as np
 
 from discopt.doe.design import (
+    _compile,
     DesignCriterion,
     DesignResult,
     _is_maximization,
@@ -297,7 +298,7 @@ def design_tradeoff(
         with one generator give two different results). Must be non-negative.
     **optimal_experiment_kwargs
         Passed to every :func:`optimal_experiment` call (``prior_fim``,
-        ``response_bounds``, ``n_starts``, ``scale_parameters``, ...).
+        ``response_bounds``, ``constraints``, ``n_starts``, ``scale_parameters``, ...).
 
     Returns
     -------
@@ -314,8 +315,9 @@ def design_tradeoff(
 
     With ``prior_fim`` the criterion, and so the efficiency, is that of the prior
     plus the new design: the precision the campaign ends up with, not what the
-    new experiment alone adds. ``response_bounds`` hold at every level, and the
-    automatic level range is taken over designs that satisfy them.
+    new experiment alone adds. ``response_bounds`` and ``constraints`` hold at
+    every level, and the automatic level range is taken over designs that
+    satisfy them.
     """
     seed = normalize_seed(seed)
     if sense not in ("minimize", "maximize"):
@@ -331,6 +333,13 @@ def design_tradeoff(
         # Applied here rather than passed through, so that the automatic level
         # range is taken over designs that satisfy them too.
         base_ineq += _response_bound_constraints(experiment, param_values, response_bounds)
+    compiled = _compile(
+        optimal_experiment_kwargs.pop("constraints", None),
+        design_bounds,
+        experiment,
+        param_values,
+        optimal_experiment_kwargs.get("prior_fim"),
+    )
 
     def solve(level: float | None, starts: list[dict[str, float]]) -> DesignResult:
         ineq = list(base_ineq)
@@ -344,13 +353,23 @@ def design_tradeoff(
             inequality_constraints=ineq or None,
             initial_designs=starts or None,
             seed=seed,
+            constraints=compiled,
             **optimal_experiment_kwargs,
         )
 
     reference = solve(None, [])
     g_ref = g(reference.design)
     if levels is None:
-        sample = _multi_start_candidates(design_bounds, 512, seed)
+        if compiled is None:
+            sample = _multi_start_candidates(design_bounds, 512, seed)
+        else:
+            names = compiled.names
+
+            def draw(box: np.ndarray, k: int) -> np.ndarray:
+                found = _multi_start_candidates(dict(zip(names, map(tuple, box))), k, seed)
+                return np.array([[d[n] for n in names] for d in found])
+
+            sample = [dict(zip(names, map(float, x))) for x in compiled.sample(512, draw)]
         feasible = [d for d in sample if all(h(d) >= 0.0 for h in base_ineq)]
         best = min(sign * g(d) for d in feasible or sample)
         if best >= sign * g_ref:

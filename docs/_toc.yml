@@ -22,6 +22,7 @@ parts:
     chapters:
       - file: notebooks/model_based_doe
       - file: notebooks/stiff-ode-diffrax
+      - file: notebooks/designing-with-constraints
       - file: targeted-design
       - file: notebooks/targeted-design-example
       - file: notebooks/identifiability-estimability

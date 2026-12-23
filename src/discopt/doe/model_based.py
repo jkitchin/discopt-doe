@@ -101,6 +101,7 @@ References
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -108,12 +109,26 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from discopt.doe.acquisition import call_acquisition, resolve_acquisition
+from discopt.doe.constraints import (
+    CompiledConstraints,
+    Constraint,
+    ResponseLimit,
+    as_list,
+    compile_constraints,
+)
 from discopt.doe.optimize import (
     OptimizationCriterion,
+    _as_matrix,
     _chebyshev_scalarization,
+    _compile_for_pool,
+    _feasibility_probability,
+    _measured,
     _objective_matrix,
     _pareto_mask,
+    _rows_from_candidates,
     _sample_candidates,
+    _satisfying,
+    _within_batch_limits,
 )
 from discopt.doe.workbook import Workbook
 from discopt.estimate import Experiment
@@ -150,6 +165,9 @@ class ModelBasedRoundResult:
     extrapolation, to be trusted as far as the model is."""
     scalarization_weights: list[list[float]] | None = None
     """The objective weights drawn for each recommended run (ParEGO)."""
+    feasibility: list[float] | None = None
+    """Estimated probability of feasibility of each recommended run, when
+    failed runs were marked; otherwise None."""
 
 
 @dataclass
@@ -533,7 +551,10 @@ class MultiResponseParametricSurrogate:
         inv_sd = jnp.asarray(1.0 / np.sqrt(self.measurement_noise_var))
 
         def residuals(theta_vec, D, Y):
-            return jnp.ravel((jax.vmap(y_vec, in_axes=(0, None))(D, theta_vec) - Y) * inv_sd)
+            # A response not measured in a run (NaN) contributes nothing.
+            known = jnp.isfinite(Y)
+            r = jax.vmap(y_vec, in_axes=(0, None))(D, theta_vec) - jnp.where(known, Y, 0.0)
+            return jnp.ravel(jnp.where(known, r, 0.0) * inv_sd)
 
         self._residuals = jax.jit(residuals)
         self._residuals_jac = jax.jit(jax.jacrev(residuals, argnums=0))
@@ -544,7 +565,10 @@ class MultiResponseParametricSurrogate:
         return np.array([self.parameters_[n] for n in self.parameter_names_], dtype=float)
 
     def fit(self, X: np.ndarray, Y: np.ndarray) -> "MultiResponseParametricSurrogate":
-        """Joint weighted least squares over every response; FIM and covariance at the fit."""
+        """Joint weighted least squares over every response; FIM and covariance at the fit.
+
+        ``NaN`` in ``Y`` marks a response that was not measured in that run.
+        """
         from discopt.doe.fim import _require_jax
 
         _, jnp = _require_jax()
@@ -557,9 +581,10 @@ class MultiResponseParametricSurrogate:
                 f"Y has shape {Y.shape}; expected ({X.shape[0]}, {len(self.response_names)})"
             )
         n_par = len(self.parameter_names_)
-        if Y.size < n_par:
+        n_known = int(np.isfinite(Y).sum())
+        if n_known < n_par:
             raise ValueError(
-                f"cannot fit {n_par} parameter(s) from {Y.size} measurement(s): "
+                f"cannot fit {n_par} parameter(s) from {n_known} measurement(s): "
                 f"need at least {n_par}. Complete more runs before designing the next batch."
             )
         if self.parameters_ is not None:
@@ -612,6 +637,183 @@ class MultiResponseParametricSurrogate:
         return mu, np.sqrt(np.clip(var, 0.0, None)), J
 
 
+class _FirstResponse:
+    """The first response of a jointly fitted model, as the surrogate to optimize.
+
+    Used when a limited response was measured too: it shares the parameters, so
+    it belongs in the fit.
+    """
+
+    _is_discopt_surrogate = True
+    mode = "parametric"
+
+    def __init__(self, model: MultiResponseParametricSurrogate) -> None:
+        self.model = model
+
+    def predict_latent(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mu, se, _ = self.model.predict_all(X)
+        return mu[:, 0], se[:, 0]
+
+    def predict(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mu, se = self.predict_latent(X)
+        return mu, np.sqrt(se**2 + self.model.measurement_noise_var[0])
+
+    def fit(self, X: np.ndarray, Y: np.ndarray) -> "_FirstResponse":
+        self.model.fit(X, Y)
+        return self
+
+
+class _FittedResponses:
+    """Limited responses at the fitted parameters, for the constraints; vectorized.
+
+    Holds its own copy of the estimates, so refits on imputed runs while a batch
+    is being chosen do not move the limits.
+    """
+
+    n_probe = 512
+
+    def __init__(
+        self,
+        experiment: Experiment,
+        input_names: Sequence[str],
+        responses: Sequence[str],
+        fitted: Any,
+    ) -> None:
+        self.responses = list(responses)
+        self.input_names = list(input_names)
+        self.model = MultiResponseParametricSurrogate(
+            experiment,
+            input_names=input_names,
+            response_names=responses,
+            initial_guess=dict(fitted.parameters_),
+            measurement_noise_var=[1.0] * len(self.responses),  # not used to predict
+        )
+        self.model.parameters_ = dict(fitted.parameters_)
+        self.model.covariance_ = np.array(fitted.covariance_, copy=True)
+
+    def predict(
+        self, X: np.ndarray, names: Sequence[str], response: str, need_std: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
+        order = [list(names).index(n) for n in self.input_names]
+        mu, se, _ = self.model.predict_all(np.asarray(X, dtype=float)[:, order])
+        j = self.responses.index(response)
+        return mu[None, :, j], se[None, :, j]
+
+
+def _limited_responses(rules: Sequence[Constraint], known: Sequence[str]) -> list[str]:
+    """The responses named by the response limits, checked against the model's."""
+    limits = [c for c in rules if isinstance(c, ResponseLimit)]
+    for c in limits:
+        if c.response not in known:
+            raise ValueError(
+                f"constraint {str(c)!r}: unknown response {c.response!r}; the responses "
+                f"are {list(known)}"
+            )
+    return list(dict.fromkeys(c.response for c in limits))
+
+
+def _runs_meeting(
+    rules: Sequence[Constraint],
+    rows: Sequence[Mapping[str, Any]],
+    X: np.ndarray,
+    names: Sequence[str],
+    bounds_arr: np.ndarray,
+    predictor: _FittedResponses | None,
+) -> np.ndarray:
+    """Which completed runs satisfied the constraints on a run.
+
+    A response limit is judged by the measured value where there is one,
+    otherwise by the model.
+    """
+    met = np.ones(len(rows), dtype=bool)
+    box = {n: (float(lo), float(hi)) for n, (lo, hi) in zip(names, bounds_arr)}
+    for c in rules:
+        compiled = compile_constraints([c], box, require_feasible=False, predictor=predictor)
+        assert compiled is not None
+        satisfied = compiled.per_run().mask(X)
+        if isinstance(c, ResponseLimit):
+            for i, row in enumerate(rows):
+                value = _measured(row, c.response)
+                if value is not None:
+                    satisfied[i] = (c.lower is None or value >= c.lower) and (
+                        c.upper is None or value <= c.upper
+                    )
+        met &= satisfied
+    return met
+
+
+class _Pool:
+    """The candidate runs of one round, and which are still open to choose."""
+
+    def __init__(
+        self,
+        X: np.ndarray,
+        names: Sequence[str],
+        constraints: CompiledConstraints | None,
+        p_feasible: np.ndarray | None,
+        batch_size: int,
+    ) -> None:
+        self.X = X
+        self.constraints = constraints
+        self.p_feasible = p_feasible
+        self.n_picks = min(batch_size, len(X))
+        if self.n_picks < batch_size:
+            warnings.warn(
+                f"only {self.n_picks} candidate(s) to propose; batch_size={batch_size} "
+                "was shortened",
+                stacklevel=4,
+            )
+        self.rows = [{n: float(v) for n, v in zip(names, x)} for x in X]
+        self.chosen: list[int] = []
+        self.scores: list[float] = []
+
+    def pick(self, scores: np.ndarray, mean: Callable[[], np.ndarray]) -> int | None:
+        """The best open candidate, or None when no other fits the batch limits.
+
+        ``mean()`` is the predicted objective, larger better. It decides when the
+        constraints leave no candidate the acquisition prefers over another.
+        """
+        scores = np.asarray(scores, dtype=float).ravel()
+        if self.p_feasible is not None:
+            if np.all(scores >= 0.0):  # EI, max_variance: weight by P(feasible)
+                scores = scores * self.p_feasible
+            else:  # signed scores: drop likely failures
+                scores = np.where(self.p_feasible >= 0.5, scores, -np.inf)
+        available = np.ones(len(self.X), dtype=bool)
+        available[self.chosen] = False
+        if self.constraints is not None and self.constraints.batch_limits:
+            available &= _within_batch_limits(
+                self.constraints,
+                self.rows,
+                [self.rows[i] for i in self.chosen],
+                self.n_picks - len(self.chosen),
+            )
+            if not available.any():
+                limits = "; ".join(str(c) for c in self.constraints.batch_limits)
+                warnings.warn(
+                    f"only {len(self.chosen)} run(s) proposed: no candidate left fits the "
+                    f"batch limits [{limits}]",
+                    stacklevel=4,
+                )
+                return None
+        open_idx = np.flatnonzero(available)
+        rank = scores
+        if self.constraints is not None and np.unique(scores[open_idx]).size == 1:
+            rank = mean()
+        pick = int(open_idx[np.argmax(rank[open_idx])])
+        self.chosen.append(pick)
+        self.scores.append(float(scores[pick]))
+        return pick
+
+    def designs(self) -> list[dict[str, float]]:
+        return [dict(self.rows[i]) for i in self.chosen]
+
+    def feasibility(self) -> list[float] | None:
+        if self.p_feasible is None:
+            return None
+        return [float(self.p_feasible[i]) for i in self.chosen]
+
+
 class _ChebyshevScalarizedModel:
     """The ParEGO scalarization of a multi-response model, as one surrogate.
 
@@ -644,6 +846,8 @@ class _ChebyshevScalarizedModel:
 
     def _mean_and_gradient(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         mu, _, J = self.model.predict_all(X)
+        m = len(self.weights)  # further responses are only limited, not optimized
+        mu, J = mu[:, :m], J[:, :m]
         cost = 1.0 - (self.signs * mu - self.lo) / self.span
         weighted = cost * self.weights
         g = -(np.max(weighted, axis=1) + self.rho * np.sum(weighted, axis=1))
@@ -663,7 +867,7 @@ class _ChebyshevScalarizedModel:
         g, dg_df, J = self._mean_and_gradient(X)
         grad = np.einsum("km,kmp->kp", dg_df, J)
         var = np.einsum("ki,ij,kj->k", grad, self.model.covariance_, grad)
-        var = var + (dg_df**2) @ self.model.measurement_noise_var
+        var = var + (dg_df**2) @ self.model.measurement_noise_var[: len(self.weights)]
         return g, np.sqrt(np.clip(var, 0.0, None))
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> "_ChebyshevScalarizedModel":
@@ -687,6 +891,9 @@ def model_based_optimize_round(
     acquisition_kwargs: dict[str, Any] | None = None,
     measurement_noise_override: float | Mapping[str, float] | None = None,
     objectives: Sequence[str] | Mapping[str, str] | None = None,
+    constraints: Constraint | Sequence[Constraint] | None = None,
+    candidates: Any = None,
+    infeasible_runs: Sequence[int] | None = None,
 ) -> ModelBasedRoundResult:
     """Propose the next batch of experiments using a parametric model.
 
@@ -741,6 +948,23 @@ def model_based_optimize_round(
         then carries ``pareto_front`` (measured), ``predicted_front`` (the
         model's whole trade-off curve) and ``scalarization_weights`` instead of
         a single incumbent.
+    constraints : Limit, ResponseLimit, NotTogether, or a list of them, optional
+        What every proposed run must satisfy. A
+        :class:`~discopt.doe.ResponseLimit` applies to any response of the
+        experiment, as the fitted model predicts it; with ``confidence`` the
+        prediction stays that far inside, by the standard error the fit implies.
+        If the workbook has a numeric column of that name, its measurements join
+        the fit. The incumbent and ``pareto_front`` consist of runs that met the
+        constraints: a response limit by its measured value or, where that is
+        blank, by the model. ``over="batch"`` limits apply to the ``batch_size`` new runs.
+    candidates : array or sequence of mapping, optional
+        Choose from these runs (an ``(n, d)`` array ordered like the inputs, or
+        mappings of input values) instead of a sampled pool. Those that break
+        ``constraints`` are left out.
+    infeasible_runs : sequence of int, optional
+        Run ids that failed for a reason the model does not describe (a clogged
+        line, say). They are kept out of the fit, and proposals steer away from
+        them with a classifier (needs scikit-learn).
     """
     seed = normalize_seed(seed)
     crit = OptimizationCriterion(criterion) if isinstance(criterion, str) else criterion
@@ -769,7 +993,13 @@ def model_based_optimize_round(
     if bounds_arr.shape != (len(names), 2):
         raise ValueError(f"bounds shape {bounds_arr.shape} does not match {len(names)} input(s)")
 
-    completed = wb.completed_runs()
+    rules = as_list(constraints)
+    failed_ids = {int(r) for r in (infeasible_runs or [])}
+    failed = [r for r in wb.all_runs() if int(r["run_id"]) in failed_ids]
+    completed = [r for r in wb.completed_runs() if int(r["run_id"]) not in failed_ids]
+    if rules and objectives is None:
+        # A limited column may have been measured where the response was not.
+        completed = [r for r in completed if _measured(r, response_name) is not None]
     if not completed:
         raise ValueError(
             "no completed runs in workbook -- fill in at least one response "
@@ -777,6 +1007,37 @@ def model_based_optimize_round(
         )
 
     X = np.array([[float(r[n]) for n in names] for r in completed], dtype=float)
+
+    def make_pool(predictor: _FittedResponses | None, rng: np.random.Generator) -> _Pool:
+        compiled = _compile_for_pool(
+            rules, names, bounds_arr, set(), candidates, int(batch_size), predictor
+        )
+        if candidates is not None:
+            matrix = _as_matrix(_rows_from_candidates(candidates, names), names)
+            if not len(matrix):
+                raise ValueError("the candidate pool is empty")
+            if compiled is not None:
+                matrix = matrix[_satisfying(matrix, compiled.per_run())]
+        elif compiled is not None:
+
+            def draw(box: np.ndarray, k: int) -> np.ndarray:
+                return _sample_candidates(box, k, candidate_sampler, rng)
+
+            matrix = compiled.sample(n_candidates, draw)
+            if compiled.batch_limits:
+                # Runs beyond the even share, for when earlier ones leave more of it.
+                matrix = np.vstack([matrix, compiled.per_run().sample(n_candidates, draw)])
+        else:
+            matrix = _sample_candidates(bounds_arr, n_candidates, candidate_sampler, rng)
+        p_feasible = None
+        if failed:
+            lo, width = bounds_arr[:, 0], np.ptp(bounds_arr, axis=1)
+            width = np.where(width > 0, width, 1.0)
+            X_failed = np.array([[float(r[n]) for n in names] for r in failed])
+            p_feasible = _feasibility_probability(
+                (X - lo) / width, (X_failed - lo) / width, (matrix - lo) / width, seed
+            )
+        return _Pool(matrix, names, compiled, p_feasible, int(batch_size))
 
     if objectives is not None:
         if isinstance(objectives, Mapping):
@@ -803,9 +1064,9 @@ def model_based_optimize_round(
             acquisition=acquisition,
             acq_kwargs=acq_kwargs,
             batch_size=int(batch_size),
-            candidates=_sample_candidates(
-                bounds_arr, n_candidates, candidate_sampler, np.random.default_rng(seed)
-            ),
+            make_pool=lambda predictor: make_pool(predictor, np.random.default_rng(seed)),
+            rules=rules,
+            bounds_arr=bounds_arr,
             rng=np.random.default_rng(None if seed is None else seed + 1),
         )
     if isinstance(measurement_noise_override, Mapping):
@@ -813,63 +1074,94 @@ def model_based_optimize_round(
 
     y = np.array([float(r[response_name]) for r in completed], dtype=float)
 
-    s = ParametricSurrogate(
-        experiment,
-        input_names=names,
-        response_name=response_name,
-        initial_guess=initial_guess,
-        measurement_noise_var=float(sigma) ** 2,
-    )
-    s.fit(X, y)
+    limited: list[str] = []
+    extra: list[str] = []
+    if any(isinstance(c, ResponseLimit) for c in rules):
+        em = experiment.create_model(**(initial_guess or {}))
+        limited = _limited_responses(rules, list(em.responses))
+        extra = [
+            n
+            for n in limited
+            if n != response_name and any(_measured(r, n) is not None for r in completed)
+        ]
+    s: Any
+    fitted: Any
+    if extra:
+        fitted = MultiResponseParametricSurrogate(
+            experiment,
+            input_names=names,
+            response_names=[response_name, *extra],
+            initial_guess=initial_guess,
+            measurement_noise_var=[
+                float(sigma) ** 2,
+                *(float(em.measurement_error[n]) ** 2 for n in extra),
+            ],
+        )
+        s = _FirstResponse(fitted)
+        others = [[_measured(r, n) for n in extra] for r in completed]
+        targets = np.column_stack([y, np.array(others, dtype=float)])  # None becomes NaN
+    else:
+        s = fitted = ParametricSurrogate(
+            experiment,
+            input_names=names,
+            response_name=response_name,
+            initial_guess=initial_guess,
+            measurement_noise_var=float(sigma) ** 2,
+        )
+        targets = y
+    s.fit(X, targets)
 
     # Snapshot the real-data fit for reporting. The batch loop below refits the
     # surrogate on fantasy (mean-imputed) phantom points to diversify picks;
     # reporting from that contaminated fit would shrink the standard errors and
     # inflate fim_log_det (extra rows, ~zero fantasy residuals), corrupting the
     # very diagnostics used to judge convergence.
-    assert s.covariance_ is not None and s.fim_ is not None and s.parameters_ is not None
-    real_parameters = dict(s.parameters_)
-    real_parameter_names = list(s.parameter_names_)
-    real_covariance = np.array(s.covariance_, copy=True)
-    real_fim = np.array(s.fim_, copy=True)
+    assert fitted.covariance_ is not None and fitted.fim_ is not None
+    assert fitted.parameters_ is not None
+    real_parameters = dict(fitted.parameters_)
+    real_parameter_names = list(fitted.parameter_names_)
+    real_covariance = np.array(fitted.covariance_, copy=True)
+    real_fim = np.array(fitted.fim_, copy=True)
 
-    rng = np.random.default_rng(seed)
-    candidates = _sample_candidates(bounds_arr, n_candidates, candidate_sampler, rng)
+    predictor = _FittedResponses(experiment, names, limited, fitted) if limited else None
+    pool = make_pool(predictor, np.random.default_rng(seed))
+    met = _runs_meeting(rules, completed, X, names, bounds_arr, predictor)
 
-    incumbent_idx = int(np.argmax(direction * y))
-    incumbent_y = float(y[incumbent_idx])
-    incumbent_x = {n: float(X[incumbent_idx, i]) for i, n in enumerate(names)}
+    incumbent_x = incumbent_y = None
+    # Without a run that met the constraints any allowed one is an improvement;
+    # measured against the worst response, the predictions rank them.
+    incumbent_for_acq = float(y[int(np.argmin(direction * y))])
+    if met.any():
+        incumbent_idx = int(np.argmax(np.where(met, direction * y, -np.inf)))
+        incumbent_for_acq = incumbent_y = float(y[incumbent_idx])
+        incumbent_x = {n: float(X[incumbent_idx, i]) for i, n in enumerate(names)}
 
-    chosen_idx: list[int] = []
-    chosen_scores: list[float] = []
     X_fantasy = X.copy()
-    y_fantasy = y.copy()
-    incumbent_for_acq = incumbent_y
+    y_fantasy = targets.copy()
 
-    for _ in range(int(batch_size)):
+    for _ in range(pool.n_picks):
         scores = call_acquisition(
             acq_fn,
             s,
-            candidates,
+            pool.X,
             direction=direction,
             y_best=incumbent_for_acq,
             acq_kwargs=acq_kwargs,
         )
-        scores = np.asarray(scores, dtype=float).ravel()
-        if chosen_idx:
-            scores[chosen_idx] = -np.inf
-        pick = int(np.argmax(scores))
-        chosen_idx.append(pick)
-        chosen_scores.append(float(scores[pick]))
+        pick = pool.pick(scores, lambda s=s: direction * s.predict_latent(pool.X)[0])
+        if pick is None:
+            break
 
-        mu_pick, _ = s.predict(candidates[pick : pick + 1])
-        X_fantasy = np.vstack([X_fantasy, candidates[pick : pick + 1]])
-        y_fantasy = np.concatenate([y_fantasy, mu_pick])
+        here = pool.X[pick : pick + 1]
+        mu_pick, _ = s.predict(here)
+        X_fantasy = np.vstack([X_fantasy, here])
+        imputed = fitted.predict_all(here)[0] if extra else mu_pick
+        y_fantasy = np.concatenate([y_fantasy, imputed])
         if direction * float(mu_pick[0]) > direction * incumbent_for_acq:
             incumbent_for_acq = float(mu_pick[0])
         s.fit(X_fantasy, y_fantasy)
 
-    next_designs = [{n: float(candidates[i, j]) for j, n in enumerate(names)} for i in chosen_idx]
+    next_designs = pool.designs()
     batch_idx = wb.next_batch_index()
     new_run_ids = wb.append_runs(batch_idx, next_designs)
 
@@ -887,10 +1179,12 @@ def model_based_optimize_round(
         f"criterion={crit.value}, acquisition={acq_name}, batch_size={int(batch_size)}",
         f"recommended runs {new_run_ids}",
         f"fim_log_det={fim_log_det:.6g}",
+        *_constraint_log(rules, met, failed),
     ]
     wb.log(
         "model_based_optimize",
         {
+            **({"constraints": [str(c) for c in rules]} if rules else {}),
             "criterion": crit.value,
             "acquisition": acq_name,
             "batch_size": int(batch_size),
@@ -905,7 +1199,8 @@ def model_based_optimize_round(
         new_run_ids=new_run_ids,
         incumbent_x=incumbent_x,
         incumbent_y=incumbent_y,
-        acquisition_scores=chosen_scores,
+        acquisition_scores=pool.scores,
+        feasibility=pool.feasibility(),
         surrogate_mode="parametric",
         n_completed=len(completed),
         workbook_path=str(wb.path),
@@ -914,6 +1209,17 @@ def model_based_optimize_round(
         fim_log_det=fim_log_det,
         log=log_lines,
     )
+
+
+def _constraint_log(
+    rules: Sequence[Constraint], met: np.ndarray, failed: Sequence[Any]
+) -> list[str]:
+    lines = [f"constraint: {c}" for c in rules]
+    if rules:
+        lines.append(f"{int(met.sum())} of {len(met)} completed run(s) met the constraints")
+    if failed:
+        lines.append(f"{len(failed)} run(s) marked infeasible, kept out of the fit")
+    return lines
 
 
 def _multi_objective_round(
@@ -930,7 +1236,9 @@ def _multi_objective_round(
     acquisition: str | Callable,
     acq_kwargs: dict[str, Any],
     batch_size: int,
-    candidates: np.ndarray,
+    make_pool: Callable[[_FittedResponses | None], _Pool],
+    rules: Sequence[Constraint],
+    bounds_arr: np.ndarray,
     rng: np.random.Generator,
 ) -> ModelBasedRoundResult:
     """The ``objectives=`` branch of :func:`model_based_optimize_round`."""
@@ -942,11 +1250,18 @@ def _multi_objective_round(
             f"objective(s) {unknown} are not responses of the experiment; "
             f"its responses are {list(em.responses)}"
         )
-    sigma = {n: float(em.measurement_error[n]) for n in response_names}
+    limited = _limited_responses(rules, list(em.responses))
+    extra = [
+        n
+        for n in limited
+        if n not in response_names and any(_measured(r, n) is not None for r in completed)
+    ]
+    fit_names = [*response_names, *extra]
+    sigma = {n: float(em.measurement_error[n]) for n in fit_names}
     if isinstance(noise_override, Mapping):
         sigma.update({str(k): float(v) for k, v in noise_override.items()})
     elif noise_override is not None:
-        sigma = {n: float(noise_override) for n in response_names}
+        sigma.update({n: float(noise_override) for n in response_names})
 
     signs = np.array(
         [
@@ -956,66 +1271,70 @@ def _multi_objective_round(
     )
     Y_signed = _objective_matrix(completed, senses)
     Y = Y_signed * signs  # back to natural units, for the fit
+    if extra:
+        others = [[_measured(r, n) for n in extra] for r in completed]
+        Y = np.column_stack([Y, np.array(others, dtype=float)])  # None becomes NaN
 
     model = MultiResponseParametricSurrogate(
         experiment,
         input_names=names,
-        response_names=response_names,
+        response_names=fit_names,
         initial_guess=initial_guess,
-        measurement_noise_var=[sigma[n] ** 2 for n in response_names],
+        measurement_noise_var=[sigma[n] ** 2 for n in fit_names],
     )
     model.fit(X, Y)
     assert model.covariance_ is not None and model.fim_ is not None
+
+    predictor = _FittedResponses(experiment, names, limited, model) if limited else None
+    pool = make_pool(predictor)
+    met = _runs_meeting(rules, completed, X, names, bounds_arr, predictor)
 
     lo = Y_signed.min(axis=0)
     hi = Y_signed.max(axis=0)
     span = np.where(hi > lo, hi - lo, 1.0)
 
-    chosen_idx: list[int] = []
-    chosen_scores: list[float] = []
     weights_used: list[list[float]] = []
-    for _ in range(batch_size):
+    for _ in range(pool.n_picks):
         # A fresh weight vector per run: the batch spreads along the trade-off
         # because its weights do. No fantasy refit -- the model, unlike a GP fit
         # to scalarized data, does not change with the weights.
         w = rng.dirichlet(np.ones(len(response_names)))
-        weights_used.append([float(v) for v in w])
         scalarized = _ChebyshevScalarizedModel(model, w, signs, lo, span)
+        observed = _chebyshev_scalarization(Y_signed, w)
         scores = call_acquisition(
             acq_fn,
             scalarized,
-            candidates,
+            pool.X,
             direction=1.0,
-            y_best=float(np.max(_chebyshev_scalarization(Y_signed, w))),
+            # As for one response: without a run that met the constraints, the worst.
+            y_best=float(np.max(observed[met]) if met.any() else np.min(observed)),
             acq_kwargs=acq_kwargs,
         )
-        scores = np.asarray(scores, dtype=float).ravel()
-        if chosen_idx:
-            scores[chosen_idx] = -np.inf
-        pick = int(np.argmax(scores))
-        chosen_idx.append(pick)
-        chosen_scores.append(float(scores[pick]))
+        if pool.pick(scores, lambda m=scalarized: m.predict_latent(pool.X)[0]) is None:
+            break
+        weights_used.append([float(v) for v in w])
 
     def _inputs(row: np.ndarray) -> dict[str, float]:
         return {n: float(row[j]) for j, n in enumerate(names)}
 
     pareto_front = [
         {**_inputs(X[i]), **{n: float(completed[i][n]) for n in response_names}}
-        for i in np.flatnonzero(_pareto_mask(Y_signed))
+        for i in np.flatnonzero(met)[_pareto_mask(Y_signed[met])]
     ]
-    mu, se, _ = model.predict_all(candidates)
+    mu, se, _ = model.predict_all(pool.X)
+    mu, se = mu[:, : len(response_names)], se[:, : len(response_names)]
     front_idx = np.flatnonzero(_pareto_mask(mu * signs))
     front_idx = front_idx[np.argsort(mu[front_idx, 0])]
     predicted_front = [
         {
-            **_inputs(candidates[i]),
+            **_inputs(pool.X[i]),
             **{n: float(mu[i, j]) for j, n in enumerate(response_names)},
             **{f"{n}_se": float(se[i, j]) for j, n in enumerate(response_names)},
         }
         for i in front_idx
     ]
 
-    next_designs = [_inputs(candidates[i]) for i in chosen_idx]
+    next_designs = pool.designs()
     new_run_ids = wb.append_runs(wb.next_batch_index(), next_designs)
 
     cov = model.covariance_
@@ -1033,10 +1352,12 @@ def _multi_objective_round(
         f"{len(pareto_front)} measured run(s) on the Pareto front; "
         f"{len(predicted_front)} candidate(s) on the predicted front",
         f"fim_log_det={fim_log_det:.6g}",
+        *_constraint_log(rules, met, []),
     ]
     wb.log(
         "model_based_optimize",
         {
+            **({"constraints": [str(c) for c in rules]} if rules else {}),
             "objectives": senses,
             "acquisition": acq_name,
             "batch_size": batch_size,
@@ -1051,7 +1372,8 @@ def _multi_objective_round(
         new_run_ids=new_run_ids,
         incumbent_x=None,
         incumbent_y=None,
-        acquisition_scores=chosen_scores,
+        acquisition_scores=pool.scores,
+        feasibility=pool.feasibility(),
         surrogate_mode="parametric",
         n_completed=len(completed),
         workbook_path=str(wb.path),

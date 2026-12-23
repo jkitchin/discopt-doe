@@ -252,6 +252,48 @@ for crit in ["determinant", "trace", "min_eigenvalue", "condition_number"]:
     print(f"{crit:>20s}: design={d.design}, criterion={d.criterion_value:.4g}")
 ```
 
+### Constraints on the runs
+
+When the user says a run may cost at most so much, or two things must never be
+mixed, pass `constraints=` (data, not functions):
+
+```python
+from discopt.doe import Limit, NotTogether, ResponseLimit
+
+constraints = [
+    Limit("3*A + 12*B", upper=50, name="cost"),  # also lower=; equal values = equality
+    Limit("B", upper=6, over="batch"),           # total over the runs designed together
+    ResponseLimit("viscosity", lower=200),       # a predicted (or measured) response
+    NotTogether("A", "B"),                       # at most one of them per run
+]
+design = optimal_experiment(experiment, params, bounds, constraints=constraints)
+design.active_constraints                        # the ones that restrict this run
+```
+
+- The same list works in the batch, sequential, robust, linear, exchange, trade-off,
+  discrimination and optimize-round functions, and in `experiment_region`.
+- CLI: `--constraint "cost: 3*A + 12*B <= 50"`, `--constraint "not together: A, B"`,
+  `--constraint "viscosity >= 200 (confidence 0.95)"` on `new`, `extend`, `optimize`.
+  The workbook stores them; new ones replace them all; `--clear-constraints` drops
+  them. Fixed designs (factorials, Latin squares, ...) refuse them at `new`.
+- `parse_constraint(text)` reads that text in Python; `constraints_to_spec` and
+  `constraints_from_spec` convert to and from JSON-able data.
+- Absent means exactly zero. `NotTogether("A", "B", tol=0.1)` allows up to 0.1.
+  The factor's bounds must reach zero (or `tol`).
+- With three or more factors still at most *one* is present. To forbid only
+  some pairs, give one `NotTogether` per pair.
+- Constraints no run can satisfy raise `ValueError` naming those that conflict.
+- `ResponseLimit(..., confidence=0.95)` adds a margin for *parameter* uncertainty
+  (per run, per side, first order; not measurement noise). It needs data
+  (`prior_fim`), so use it from the second batch on.
+- In `optimize_round`, `ResponseLimit` names a measured column of the workbook (add it
+  with `--extra-column`). A second surrogate learns it. The best run so far is then
+  the best one that *met* the limits, or none.
+- Factors that are never together have no estimable interaction: use a model
+  without the `A*B` term (a warning names the lost parameters).
+- "Absent, or between 5 and 20" is not supported; each factor of a
+  `NotTogether` ranges from zero to its upper bound.
+
 ### 5. Present results
 
 Summarize:

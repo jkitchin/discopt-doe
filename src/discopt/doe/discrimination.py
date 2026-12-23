@@ -44,11 +44,19 @@ import warnings
 from dataclasses import dataclass
 from enum import Enum
 from itertools import combinations
-from typing import Callable
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from discopt.doe.design import DesignCriterion
+from discopt.doe.constraints import (
+    CompiledConstraints,
+    Constraint,
+    ResponsePredictor,
+    _nearest,
+    compile_constraints,
+    has_response_limit,
+)
+from discopt.doe.design import DesignCriterion, _response_predictor
 from discopt.doe._fd import adaptive_fd_step, minimize_in_box
 from discopt.doe.fim import FIMResult
 from discopt.estimate import Experiment
@@ -99,6 +107,8 @@ class DiscriminationDesignResult:
         Ordered names of candidate models.
     warnings : list[str]
         Human-readable flags surfaced during optimisation.
+    active_constraints : list[str] or None
+        The ``constraints`` that limit this design; None if none were given.
     """
 
     design: dict[str, float]
@@ -110,6 +120,7 @@ class DiscriminationDesignResult:
     pairwise_divergence: np.ndarray | None
     model_names: list[str]
     warnings: list[str]
+    active_constraints: list[str] | None = None
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -180,6 +191,7 @@ def discriminate_design(
     n_starts: int = 10,
     local_refine: bool = True,
     mi_samples: int = 2000,
+    constraints: Sequence[Constraint] | Constraint | None = None,
     seed: SeedLike = None,
 ) -> DiscriminationDesignResult:
     """Find the design that best separates the candidate models.
@@ -216,6 +228,11 @@ def discriminate_design(
         result. If False, the best sampled point is returned as-is.
     mi_samples : int, default 2000
         Outer sample count for the MI nested Monte Carlo estimator.
+    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+        Rules the run must satisfy; see :mod:`discopt.doe.constraints`. A
+        :class:`ResponseLimit` must hold for *every* candidate model, because it is
+        not known which one is right; with ``confidence`` it needs ``prior_fims``
+        for all of them. A limit over the batch applies to this one run.
     seed : int or numpy.random.Generator, optional
         RNG seed for reproducibility (used by multi-start sampling and
         the MI estimator).
@@ -243,6 +260,9 @@ def discriminate_design(
     # Build and compile every model once; the optimiser then only swaps design
     # values (see _Predictor). Rebuilding per design point dominated the cost.
     predict = _Predictor(experiments, param_estimates, prior_fims)
+    compiled = _compile_for_models(
+        constraints, design_bounds, experiments, param_estimates, prior_fims
+    )
     last_exc: list[BaseException] = []
 
     def objective(design: dict[str, float]) -> float:
@@ -265,6 +285,7 @@ def discriminate_design(
         local_refine=local_refine,
         seed=rng_seed,
         fd_eps=adaptive_fd_step(*experiments.values()),
+        compiled=compiled,
     )
     if best_design is None:
         msg = "No feasible design found for discrimination"
@@ -288,6 +309,7 @@ def discriminate_design(
         pairwise_divergence=pairwise,
         model_names=model_names,
         warnings=[],
+        active_constraints=None if compiled is None else compiled.active(best_design),
     )
 
 
@@ -306,6 +328,7 @@ def discriminate_compound(
     n_starts: int = 10,
     local_refine: bool = True,
     mi_samples: int = 2000,
+    constraints: Sequence[Constraint] | Constraint | None = None,
     seed: SeedLike = None,
 ) -> DiscriminationDesignResult:
     r"""DT-compound design balancing precision and discrimination.
@@ -360,6 +383,9 @@ def discriminate_compound(
         discrimination term uses the prediction covariances of
         :func:`discriminate_design`, so ``λ = 1`` reproduces its design.
         Without it both terms treat the candidate run as the only data.
+    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+        As in :func:`discriminate_design`. With ``normalize=True`` each term's own
+        optimum is the best one the constraints allow.
     \*\*kwargs : dict
         Additional parameters; see :func:`discriminate_design`.
 
@@ -392,6 +418,9 @@ def discriminate_compound(
     rng_seed = int(rng.integers(0, 2**31 - 1))
     lam = float(discrimination_weight)
     predict = _Predictor(experiments, param_estimates, prior_fims)
+    compiled = _compile_for_models(
+        constraints, design_bounds, experiments, param_estimates, prior_fims
+    )
 
     def precision(pred: _ModelPrediction) -> float:
         return _precision_value(_with_prior(pred.fim_result, prior_prec), precision_criterion)
@@ -428,6 +457,7 @@ def discriminate_compound(
             local_refine,
             rng_seed,
             adaptive_fd_step(*experiments.values()),
+            compiled,
         )
         ref_disc = _reference_optimum(
             lambda d: (lambda t: -t[1] if t else _SINGULAR_SENTINEL)(_terms(d)),
@@ -438,6 +468,7 @@ def discriminate_compound(
             local_refine,
             rng_seed,
             adaptive_fd_step(*experiments.values()),
+            compiled,
         )
         if ref_disc is None or ref_disc <= 0.0:
             raise ValueError(
@@ -466,6 +497,7 @@ def discriminate_compound(
         local_refine=local_refine,
         seed=rng_seed,
         fd_eps=adaptive_fd_step(*experiments.values()),
+        compiled=compiled,
     )
     if best_design is None:
         raise RuntimeError("No feasible design found for compound discrimination")
@@ -489,6 +521,7 @@ def discriminate_compound(
         pairwise_divergence=pairwise,
         model_names=model_names,
         warnings=warnings_out,
+        active_constraints=None if compiled is None else compiled.active(best_design),
     )
 
 
@@ -1062,6 +1095,7 @@ def _reference_optimum(
     local_refine: bool,
     seed: int,
     fd_eps: float | None = None,
+    compiled: CompiledConstraints | None = None,
 ) -> float | None:
     """Best achievable value of one term on its own, for log-efficiencies.
 
@@ -1075,11 +1109,54 @@ def _reference_optimum(
         local_refine=local_refine,
         seed=seed,
         fd_eps=fd_eps,
+        compiled=compiled,
     )
     if best is None:
         return None
     pair = terms(best)
     return None if pair is None else float(pair[which])
+
+
+def _compile_for_models(
+    constraints: Any,
+    design_bounds: Mapping[str, tuple[float, float]],
+    experiments: Mapping[str, Experiment],
+    param_estimates: Mapping[str, dict[str, float]],
+    prior_fims: Mapping[str, np.ndarray] | None,
+) -> CompiledConstraints | None:
+    """The constraints, with a response limit judged by the predictions of every model."""
+    predictor = None
+    if has_response_limit(constraints):
+        fims = prior_fims or {}
+        each = {
+            name: _response_predictor(exp, param_estimates[name], fims.get(name))
+            for name, exp in experiments.items()
+        }
+
+        def evaluate(design: dict[str, float], need_std: bool) -> list:
+            out: list = []
+            for name, one in each.items():
+                try:
+                    out += one._evaluate(design, need_std)
+                except ValueError as e:
+                    raise ValueError(f"model {name!r}: {e} (here: prior_fims[{name!r}])") from None
+            return out
+
+        predictor = ResponsePredictor(next(iter(each.values())).responses, evaluate)
+    return compile_constraints(constraints, design_bounds, predictor=predictor)
+
+
+def _starting_points(
+    design_bounds: Mapping[str, tuple[float, float]], n_starts: int, rng: np.random.Generator
+) -> list[dict[str, float]]:
+    """Random points, and the center of the box moved to each bound in turn."""
+    points = [
+        {n: float(rng.uniform(*design_bounds[n])) for n in design_bounds} for _ in range(n_starts)
+    ]
+    center = {n: 0.5 * (lo + hi) for n, (lo, hi) in design_bounds.items()}
+    for n, bounds in design_bounds.items():
+        points += [{**center, n: float(val)} for val in bounds]
+    return points
 
 
 def _optimize_over_design(
@@ -1090,24 +1167,94 @@ def _optimize_over_design(
     local_refine: bool,
     seed: int,
     fd_eps: float | None = None,
+    compiled: CompiledConstraints | None = None,
 ) -> dict[str, float] | None:
-    """Multi-start + optional L-BFGS-B over a scalar minimisation objective.
+    """Multi-start + optional local descent over a scalar minimisation objective.
 
     ``fd_eps`` (from :func:`~discopt.doe._fd.adaptive_fd_step`) sets a
-    finite-difference step above an adaptive ODE solver's noise.
+    finite-difference step above an adaptive ODE solver's noise. With
+    ``compiled`` constraints every branch is searched, from points moved onto
+    the allowed region, and only runs that satisfy them are returned.
     """
-    design_names = list(design_bounds.keys())
     rng = np.random.default_rng(seed)
+    if compiled is None:
+        starts = _starting_points(design_bounds, n_starts, rng)
+        found = _search_box(objective, design_bounds, starts, local_refine, fd_eps)
+        return None if found is None else found[1]
 
-    candidates: list[dict[str, float]] = []
-    for _ in range(n_starts):
-        candidates.append({n: float(rng.uniform(*design_bounds[n])) for n in design_names})
-    for n in design_names:
-        lo, hi = design_bounds[n]
-        for val in (lo, hi):
-            point = {nn: 0.5 * (design_bounds[nn][0] + design_bounds[nn][1]) for nn in design_names}
-            point[n] = float(val)
-            candidates.append(point)
+    best: tuple[float, dict[str, float]] | None = None
+    undefined: list[dict[str, float]] = []
+    for branch, witness in zip(compiled.branches, compiled.witnesses):
+        box = np.array([branch[n] for n in compiled.names], dtype=float)
+        rows = [[witness[n] for n in compiled.names]]
+        for start in _starting_points(branch, n_starts, rng):
+            x = np.array([start[n] for n in compiled.names])
+            if not compiled.mask(x[None, :])[0]:
+                x = _nearest(x, box, compiled.equality, compiled.inequality)
+            if x is not None:
+                rows.append([float(v) for v in x])
+        unique = [dict(zip(compiled.names, row)) for row in dict.fromkeys(map(tuple, rows))]
+        found = _search_box(objective, branch, unique, local_refine, fd_eps, compiled)
+        if found is None:
+            undefined.append(witness)
+        elif best is None or found[0] < best[0]:
+            best = found
+    if best is None:
+        return None
+    if undefined:
+        warnings.warn(
+            "a combination that NotTogether allows was skipped, because the criterion "
+            f"could not be evaluated there (for example at {undefined[0]})",
+            stacklevel=3,
+        )
+    return best[1]
+
+
+def _constrained_descent(
+    fun: Callable[[np.ndarray], float],
+    x0: np.ndarray,
+    bounds: Sequence[tuple[float, float]],
+    names: Sequence[str],
+    compiled: CompiledConstraints,
+    fd_eps: float | None,
+) -> tuple[float, np.ndarray]:
+    """SLSQP over the unit box, so that neither the units nor the scale of ``fun`` matter."""
+    lo = np.array([b[0] for b in bounds], dtype=float)
+    span = np.array([b[1] for b in bounds], dtype=float) - lo
+    scale = max(abs(fun(x0)), 1e-12)
+
+    def to_x(z: np.ndarray) -> np.ndarray:
+        return lo + np.where(z < 1e-12, 0.0, np.minimum(z, 1.0)) * span
+
+    def limit(kind: str, residual: Callable[[Mapping[str, float]], float]) -> dict:
+        return {"type": kind, "fun": lambda z: residual(dict(zip(names, map(float, to_x(z)))))}
+
+    res = minimize_in_box(
+        lambda z: fun(to_x(z)) / scale,
+        (x0 - lo) / np.where(span > 0, span, 1.0),
+        method="SLSQP",
+        bounds=[(0.0, 1.0 if width > 0 else 0.0) for width in span],
+        constraints=[limit("eq", r) for r in compiled.equality]
+        + [limit("ineq", r) for r in compiled.inequality],
+        fd_eps=fd_eps or 1e-6,
+        options={"ftol": 1e-10, "maxiter": 200},
+    )
+    x = to_x(np.asarray(res.x, dtype=float))
+    if not np.all(np.isfinite(x)) or not compiled.mask(x[None, :])[0]:
+        return np.inf, x
+    return float(fun(x)), x
+
+
+def _search_box(
+    objective: Callable[[dict[str, float]], float],
+    design_bounds: Mapping[str, tuple[float, float]],
+    candidates: Sequence[dict[str, float]],
+    local_refine: bool,
+    fd_eps: float | None,
+    compiled: CompiledConstraints | None = None,
+) -> tuple[float, dict[str, float]] | None:
+    """Best ``(value, design)`` in one box, descending from every usable candidate."""
+    design_names = list(design_bounds)
 
     # Score every candidate and keep the feasible ones, best first. A value at
     # (or above) the sentinel means the objective could not be evaluated there.
@@ -1154,13 +1301,21 @@ def _optimize_over_design(
         for _, cand in scored:
             x0 = np.array([cand[n] for n in design_names], dtype=float)
             try:
-                res = minimize_in_box(_wrapped, x0, method="L-BFGS-B", bounds=bounds, fd_eps=fd_eps)
+                if compiled is not None:
+                    value, x = _constrained_descent(
+                        _wrapped, x0, bounds, design_names, compiled, fd_eps
+                    )
+                else:
+                    res = minimize_in_box(
+                        _wrapped, x0, method="L-BFGS-B", bounds=bounds, fd_eps=fd_eps
+                    )
+                    value, x = res.fun, res.x
             except Exception as e:  # noqa: BLE001
                 failures.append(str(e))
                 continue
-            if np.isfinite(res.fun) and res.fun < best_value:
-                best_value = float(res.fun)
-                best_design = {n: float(v) for n, v in zip(design_names, res.x)}
+            if np.isfinite(value) and value < best_value:
+                best_value = float(value)
+                best_design = {n: float(v) for n, v in zip(design_names, x)}
         if failures:
             fell_back = "the best sampled point" if len(failures) == len(scored) else "the best"
             warnings.warn(
@@ -1169,7 +1324,7 @@ def _optimize_over_design(
                 stacklevel=2,
             )
 
-    return best_design
+    return best_value, best_design
 
 
 def _logdet(M: np.ndarray) -> float:

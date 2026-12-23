@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Constraints on the runs, stated as data (#97). `constraints=[...]` takes three kinds:
+  - `Limit("3*A + 12*B", upper=50)` bounds a known function of the settings, per run
+    or, with `over="batch"`, as a total over the runs designed together.
+  - `ResponseLimit("viscosity", lower=200, confidence=0.95)` bounds a response. With
+    `confidence`, a run is kept only if the prediction meets the limit with that
+    probability, given how well the data determine the parameters.
+  - `NotTogether("A", "B")` allows at most one of its factors per run, the others
+    being exactly zero (or within `tol=`). Runs of one batch may use different factors.
+
+  Results list `active_constraints` for each run and `batch_constraints`. Constraints
+  that no run can satisfy raise an error naming the ones that conflict.
+- `constraints=` works in optimal, batch, sequential, robust, linear, exchange and
+  trade-off designs, in model discrimination, in certificates, and in both optimize
+  rounds. In `optimize_round` a `ResponseLimit` names a measured column: a second
+  surrogate learns it, and runs that break a constraint never count as the best so far.
+- `discopt doe new`, `extend` and `optimize` take `--constraint TEXT` (repeatable),
+  e.g. `"cost: 3*A + 12*B <= 50"`, `"not together: A, B"` or
+  `"viscosity >= 200 (confidence 0.95)"`. The workbook stores the constraints, later
+  rounds reuse them, and `--clear-constraints` drops them. The GUI and the browser app
+  have a box for the same text. `parse_constraint`, `constraints_to_spec` and
+  `constraints_from_spec` convert them in Python.
+- A notebook, *Designing with constraints*, and a section in *Choosing a design*.
+- `experiment_region(constraints=)`, also used for the default region of the I and G
+  criteria when `constraints` is given, so that they only count predictions at
+  allowed runs.
+
+### Fixed
+- `batch_optimal_experiment` with callable constraints could return runs that break
+  them: `strategy="penalized"` ignored them when choosing among the candidates, and
+  `strategy="joint"` could keep an infeasible starting batch.
+- An input fixed by equal lower and upper bounds could move off that value when a
+  constrained search projected its starting points, or in the final polish of the
+  E and ME criteria.
+
 ## [0.9.1] - 2026-12-21
 
 ### Fixed

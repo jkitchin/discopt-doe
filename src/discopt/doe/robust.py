@@ -42,6 +42,12 @@ from typing import Any
 
 import numpy as np
 
+from discopt.doe.constraints import (
+    Constraint,
+    ResponsePredictor,
+    compile_constraints,
+    has_response_limit,
+)
 from discopt.doe.simplex import DesignConstraint
 from discopt.estimate import Experiment
 from discopt.doe._seed import IntSeedLike, normalize_seed
@@ -90,6 +96,10 @@ class RobustDesignResult:
     n_parameters: int
     target_names: list[str] | None = None
     target_std_errors: np.ndarray | None = None
+    #: Per run, the ``constraints=`` that restrict it (None when there are none).
+    active_constraints: list[list[str]] | None = None
+    #: The limits on the batch as a whole, each with the total reached.
+    batch_constraints: list[str] | None = None
 
     def summary(self) -> str:
         lines = [f"robust design ({self.robust}), {len(self.designs)} run(s)"]
@@ -111,6 +121,9 @@ class RobustDesignResult:
                     f"  SE({n}) over the samples: median {np.median(se[:, j]):.4g}, "
                     f"worst {np.max(se[:, j]):.4g}"
                 )
+        for i, active in enumerate(self.active_constraints or []):
+            lines.extend(f"  run {i + 1} is limited by {c}" for c in active)
+        lines.extend(f"  batch limit {c}" for c in self.batch_constraints or [])
         return "\n".join(lines)
 
 
@@ -263,12 +276,9 @@ def _maximin_epigraph(
     designs_of,
     bounds,
     constraints,
-    lbs,
-    ubs,
-    n_exp: int,
+    draw: Callable[[], np.ndarray],
     n_samples: int,
     n_starts: int,
-    rng,
     feasible,
     extra_starts: Sequence[np.ndarray] = (),
 ) -> np.ndarray:
@@ -277,11 +287,15 @@ def _maximin_epigraph(
     The optimization variable is ``[design..., t]``. This replaces the
     non-smooth ``min`` in the objective with one smooth constraint per sample,
     which is what lets SLSQP carry the user's own constraints at the same time.
+
+    ``draw()`` returns a random start; ``feasible(z)`` returns ``z``, moved onto
+    the constraints if need be, or None.
     """
     cons = list(constraints) + [
         {"type": "ineq", "fun": lambda u, s=s: float(efficiencies(scores(u[:-1]))[s] - u[-1])}
         for s in range(n_samples)
     ]
+    lo, hi = np.array(bounds, dtype=float).T
     box = list(bounds) + [(0.0, None)]
     # SLSQP's default tolerance stops early on this problem: the objective is a
     # single variable t and the information is all in the constraints, so the
@@ -298,18 +312,15 @@ def _maximin_epigraph(
             constraints=cons,
             options=options,
         )
-        z = np.clip(np.asarray(res.x)[:-1], np.tile(lbs, n_exp), np.tile(ubs, n_exp))
-        return z if feasible(z) else None
+        z = np.clip(np.asarray(res.x)[:-1], lo, hi)
+        return feasible(z)
 
     # The worst-case surface is multimodal, and random starts land in the same
     # basin over and over: on the book's reactor schedule, 4, 12 and 24 starts
     # all return the same design. The pseudo-Bayesian optimum is a much better
     # place to start from than any random point, so it is always tried.
     starts = [np.asarray(z) for z in extra_starts]
-    starts += [
-        np.concatenate([rng.uniform(lbs, ubs) for _ in range(n_exp)])
-        for _ in range(max(1, n_starts))
-    ]
+    starts += [draw() for _ in range(max(1, n_starts))]
     best_u, best_f = None, np.inf
     for z0 in starts:
         z = solve(z0)
@@ -354,6 +365,7 @@ def robust_optimal_experiment(
     n_starts: int = 10,
     seed: IntSeedLike = 0,
     target: Any = None,
+    constraints: Constraint | Sequence[Constraint] | None = None,
 ) -> RobustDesignResult:
     """Design experiments that are good across a set of parameter values.
 
@@ -409,6 +421,12 @@ def robust_optimal_experiment(
         parameters (see :class:`~discopt.doe.Target`): ``"D"`` is then ``D_s``
         on the targets, ``"A"`` the weighted sum of their variances, ``"E"``
         the worst weighted target direction. ``K`` is resolved at each sample.
+    constraints : Limit, ResponseLimit, NotTogether or a list of them, optional
+        Constraints given as data; see :mod:`discopt.doe.constraints`. A
+        :class:`~discopt.doe.ResponseLimit` applies to the mean of the
+        predictions over ``param_samples``, and its ``confidence`` to their
+        spread. The efficiency references stay unconstrained, as for the
+        callable constraints, so the efficiency shows what a constraint costs.
 
     Returns
     -------
@@ -452,12 +470,21 @@ def robust_optimal_experiment(
         reference_scores = reference_log_dets
     equality_constraints = list(equality_constraints or ())
     inequality_constraints = list(inequality_constraints or ())
-    constrained = bool(equality_constraints or inequality_constraints)
     samples = _as_samples(param_samples)
     names = list(design_bounds)
     lbs = np.array([float(design_bounds[n][0]) for n in names])
     ubs = np.array([float(design_bounds[n][1]) for n in names])
     n_exp = int(n_experiments)
+    compiled = compile_constraints(
+        constraints,
+        design_bounds,
+        n_runs=n_exp,
+        predictor=(
+            _sample_predictor(experiment, samples) if has_response_limit(constraints) else None
+        ),
+    )
+    alone = None if compiled is None else compiled.per_run()
+    constrained = bool(equality_constraints or inequality_constraints or compiled is not None)
     fims = _fim_functions(experiment, samples)
     p = fims[0]({n: float((lo + hi) / 2) for n, lo, hi in zip(names, lbs, ubs)}).shape[0]
     prior = np.zeros((p, p)) if prior_fim is None else np.asarray(prior_fim, dtype=float)
@@ -498,7 +525,71 @@ def robust_optimal_experiment(
         return np.asarray([_logdet(m) for m in total_fims(z, which)])
 
     rng = np.random.default_rng(seed)
-    bounds = [(lo, hi) for _ in range(n_exp) for lo, hi in zip(lbs, ubs)]
+
+    def bounds_of(share: Sequence[int] | None) -> list[tuple[float, float]]:
+        """The box of every run: the branch ``share`` gives it, else the whole box."""
+        if share is None or compiled is None:
+            return [(lo, hi) for _ in range(n_exp) for lo, hi in zip(lbs, ubs)]
+        return [compiled.branches[b][n] for b in share for n in names]
+
+    def draw_start(share: Sequence[int] | None) -> np.ndarray:
+        if share is None or compiled is None:
+            return np.concatenate([rng.uniform(lbs, ubs) for _ in range(n_exp)])
+
+        def uniform(box: np.ndarray, k: int) -> np.ndarray:
+            return rng.uniform(box[:, 0], box[:, 1], (k, len(box)))
+
+        return np.concatenate([compiled.sample_branch(b, 1, uniform)[0] for b in share])
+
+    def is_feasible(z: np.ndarray) -> bool:
+        ds = designs_of(z)
+        if _violations(ds, equality_constraints, inequality_constraints):
+            return False
+        if compiled is None or alone is None:
+            return True
+        return bool(alone.mask(z.reshape(n_exp, -1)).all()) and compiled.batch_ok(ds)
+
+    def feasible(z: np.ndarray, share: Sequence[int] | None) -> np.ndarray | None:
+        """``z``, or the nearest allowed runs where SLSQP stopped just outside, or None."""
+        if is_feasible(z):
+            return z
+        if compiled is None or alone is None or share is None:
+            return None
+        # The branches of ``alone`` need not be numbered like those of ``compiled``.
+        moved = [
+            alone.nearest(alone.branch_of(d), x)
+            for d, x in zip(designs_of(z), z.reshape(n_exp, -1))
+        ]
+        if any(x is None for x in moved):
+            return None
+        z = np.concatenate(moved)  # type: ignore[arg-type]
+        return z if is_feasible(z) else None
+
+    def over_shares(
+        solve: Callable[[Sequence[int] | None], tuple[np.ndarray, float] | None],
+    ) -> tuple[np.ndarray, float] | None:
+        """The best ``(z, value)``, smaller better, over the branches the runs can take."""
+        if compiled is None:
+            return solve(None)
+        from discopt.doe.design import _branch_shares
+
+        n_branches = len(compiled.branches)
+        best: tuple[np.ndarray, float] | None = None
+        at = [i % n_branches for i in range(n_exp)]
+        seen: set[tuple[int, ...]] = set()
+        while True:
+            improved = False
+            # All ways to share the runs out, or, when they are many, those next to ``at``.
+            for share in _branch_shares(n_exp, n_branches, at):
+                key = tuple(sorted(share))
+                if key in seen:
+                    continue
+                seen.add(key)
+                found = solve(share)
+                if found is not None and (best is None or found[1] < best[1]):
+                    best, at, improved = found, list(share), True
+            if not improved:
+                return best
 
     def scipy_constraints(offset: int = 0, n_extra: int = 0) -> list[dict]:
         """The per-run constraints, over the flat design vector.
@@ -521,6 +612,20 @@ def robust_optimal_experiment(
                 {"type": "ineq", "fun": lambda z, h=h, row=row: float(h(row(z)))}
                 for h in inequality_constraints
             ]
+            if alone is not None:
+                for kind, residuals in (("eq", alone.equality), ("ineq", alone.inequality)):
+                    cons += [
+                        {"type": kind, "fun": lambda z, r=r, row=row: float(r(row(z)))}
+                        for r in residuals
+                    ]
+        if compiled is not None:
+            for kind, total in compiled.batch_residuals():
+
+                def on_batch(z: np.ndarray, total=total) -> float:
+                    head = z[: len(z) - n_extra] if n_extra else z
+                    return float(total(designs_of(np.asarray(head))))
+
+                cons.append({"type": kind, "fun": on_batch})
         return cons
 
     def best_of(
@@ -535,25 +640,32 @@ def robust_optimal_experiment(
         cons = scipy_constraints() if apply_cons else []
         if apply_cons:
             method = "SLSQP"
-        best_z, best_f = None, np.inf
-        for _ in range(max(1, int(n_starts))):
-            z0 = np.concatenate([rng.uniform(lbs, ubs) for _ in range(n_exp)])
-            res = minimize(obj, z0, method=method, bounds=bounds, constraints=cons)
-            z = np.clip(np.asarray(res.x), np.tile(lbs, n_exp), np.tile(ubs, n_exp))
-            if apply_cons and _violations(
-                designs_of(z), equality_constraints, inequality_constraints
-            ):
-                continue  # an infeasible refinement is not a candidate at all
-            value = float(obj(z))
-            if value < best_f:
-                best_f, best_z = value, z
-        if best_z is None:
+
+        def solve(share: Sequence[int] | None) -> tuple[np.ndarray, float] | None:
+            box = bounds_of(share)
+            lo, hi = np.array(box, dtype=float).T
+            best: tuple[np.ndarray, float] | None = None
+            for _ in range(max(1, int(n_starts))):
+                z0 = draw_start(share)
+                res = minimize(obj, z0, method=method, bounds=box, constraints=cons)
+                z: np.ndarray | None = np.clip(np.asarray(res.x), lo, hi)
+                if apply_cons:
+                    z = feasible(z, share)  # type: ignore[arg-type]
+                    if z is None:
+                        continue  # an infeasible refinement is not a candidate at all
+                value = float(obj(z))
+                if value < (np.inf if best is None else best[1]):
+                    best = (z, value)
+            return best
+
+        best = over_shares(solve) if use_constraints else solve(None)
+        if best is None:
             raise ValueError(
                 "no feasible design found: every start refined to a point violating the "
                 "constraints. Check that the constraints are satisfiable inside "
                 "design_bounds, or raise n_starts."
             )
-        return best_z
+        return best[0]
 
     ref = None
     if robust == "maximin" or reference_scores is not None:
@@ -598,35 +710,51 @@ def robust_optimal_experiment(
             warm = [best_of(lambda z: -float(np.mean(scores(z))), "L-BFGS-B")]
         except ValueError:  # no feasible expected design; random starts only
             warm = []
-        z = _maximin_epigraph(
-            minimize,
-            scores=scores,
-            efficiencies=lambda sc: _efficiencies(sc, ref, crit, p_eff),
-            designs_of=designs_of,
-            bounds=bounds,
-            constraints=scipy_constraints(n_extra=1),
-            lbs=lbs,
-            ubs=ubs,
-            n_exp=n_exp,
-            n_samples=len(samples),
-            n_starts=int(n_starts),
-            rng=rng,
-            feasible=lambda zz: (
-                not _violations(designs_of(zz), equality_constraints, inequality_constraints)
-            ),
-            extra_starts=warm,
-        )
+        warm_share = None
+        if warm and compiled is not None:
+            warm_share = sorted(compiled.branch_of(d) for d in designs_of(warm[0]))
+        failure: list[ValueError] = []
+
+        def solve_maximin(share: Sequence[int] | None) -> tuple[np.ndarray, float] | None:
+            here = warm
+            if share is not None:
+                here = warm if warm_share == sorted(share) else []
+            if here and share is not None and compiled is not None:
+                share = [compiled.branch_of(d) for d in designs_of(warm[0])]
+            try:
+                z = _maximin_epigraph(
+                    minimize,
+                    scores=scores,
+                    efficiencies=lambda sc: _efficiencies(sc, ref, crit, p_eff),
+                    designs_of=designs_of,
+                    bounds=bounds_of(share),
+                    constraints=scipy_constraints(n_extra=1),
+                    draw=lambda: draw_start(share),
+                    n_samples=len(samples),
+                    n_starts=int(n_starts),
+                    feasible=lambda zz: feasible(zz, share),
+                    extra_starts=here,
+                )
+            except ValueError as e:
+                failure.append(e)
+                return None
+            return z, -float(np.min(_efficiencies(scores(z), ref, crit, p_eff)))
+
+        found = over_shares(solve_maximin)
+        if found is None:
+            raise failure[0]
+        z = found[0]
         value = float(np.min(_efficiencies(scores(z), ref, crit, p_eff)))
 
     ld = log_dets(z)
     final_scores = ld if crit == "D" else scores(z)
     eff = None if ref is None else _efficiencies(final_scores, ref, crit, p_eff)
-    if constrained:
+    if constrained and not is_feasible(z):  # pragma: no cover - best_of already rejects those
         broken = _violations(designs_of(z), equality_constraints, inequality_constraints)
-        if broken:  # pragma: no cover - best_of already rejects infeasible designs
-            raise ValueError("the best design found violates its constraints: " + "; ".join(broken))
+        raise ValueError("the best design found violates its constraints: " + "; ".join(broken))
+    designs = designs_of(z)
     return RobustDesignResult(
-        designs=designs_of(z),
+        designs=designs,
         robust=robust,
         criterion_value=value,
         log_dets=ld,
@@ -645,7 +773,37 @@ def robust_optimal_experiment(
                 ]
             )
         ),
+        active_constraints=None if compiled is None else [compiled.active(d) for d in designs],
+        batch_constraints=(compiled and compiled.batch_report(designs)) or None,
     )
+
+
+def _sample_predictor(
+    experiment: Experiment, samples: Sequence[Mapping[str, float]]
+) -> ResponsePredictor:
+    """Predictions for the response limits: mean and spread over the parameter samples."""
+    from discopt.doe.design import predict_responses
+    from discopt.doe.fim import ParameterScaledExperiment
+
+    if isinstance(experiment, ParameterScaledExperiment):
+        experiment = experiment.experiment
+    names = list(experiment.create_model(**samples[0]).response_names)
+
+    def evaluate(design: dict[str, float], need_std: bool) -> list[dict[str, tuple[float, float]]]:
+        if need_std and len(samples) < 2:
+            raise ValueError(
+                "a ResponseLimit with confidence needs at least two param_samples here: their "
+                "spread is the uncertainty"
+            )
+        try:
+            rows = [predict_responses(experiment, dict(theta), design) for theta in samples]
+        except (ArithmeticError, RuntimeError, np.linalg.LinAlgError):
+            return [{n: (np.nan, np.nan) for n in names}]  # undefined there: violated
+        values = {n: np.array([float(r[n]) for r in rows]) for n in names}
+        spread = {n: float(np.std(v, ddof=1)) if need_std else 0.0 for n, v in values.items()}
+        return [{n: (float(np.mean(v)), spread[n]) for n, v in values.items()}]
+
+    return ResponsePredictor(names, evaluate)
 
 
 _TARGET_CRITERION = {"D": "determinant", "A": "trace", "E": "min_eigenvalue"}

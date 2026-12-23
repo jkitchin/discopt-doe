@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence, Union
 
 import numpy as np
 
+from discopt.doe.constraints import Constraint, ResponseLimit, as_list, compile_constraints
 from discopt.doe.design import (
     BatchDesignResult,
     BatchStrategy,
@@ -77,6 +78,7 @@ def _round_design(
     experiments_per_round: int,
     batch_strategy: str,
     target: Target | None,
+    constraints: Any = None,
 ) -> tuple[DesignResult | BatchDesignResult, list[dict[str, float]], TargetPrecision | None]:
     """One round's recommendation, with the target re-resolved at the new estimate."""
     resolved = None if target is None else target.resolve(experiment, est.parameters)
@@ -90,6 +92,7 @@ def _round_design(
             criterion=criterion,
             prior_fim=est.fim,
             target=resolved,
+            constraints=constraints,
         )
         return design, [design.design], precision
     design = batch_optimal_experiment(
@@ -101,6 +104,7 @@ def _round_design(
         strategy=batch_strategy,
         prior_fim=est.fim,
         target=resolved,
+        constraints=constraints,
     )
     return design, list(design.designs), precision
 
@@ -133,6 +137,7 @@ def sequential_doe(
     target: Target | None = None,
     stop_at_tolerance: bool = False,
     estimator_kwargs: Mapping[str, Any] | None = None,
+    constraints: Sequence[Constraint] | None = None,
 ) -> list[DoERound]:
     """Run the full sequential MBDoE loop.
 
@@ -213,6 +218,9 @@ def sequential_doe(
         ``{"solver_options": {"pounce_options": {"hessian_approximation":
         "limited-memory"}}}``. ``initial_guess`` is set by the loop and may not
         appear.
+    constraints : sequence of Limit, ResponseLimit or NotTogether, optional
+        Every recommended run satisfies these; see :func:`optimal_experiment`.
+        The runs already made need not.
 
     Returns
     -------
@@ -228,6 +236,14 @@ def sequential_doe(
     if stop_at_tolerance and target is None:
         raise ValueError("stop_at_tolerance needs a target with tolerances")
     opts = _validate_estimator_kwargs(estimator_kwargs, reserved=("initial_guess",))
+    # Now, so that constraints no run can satisfy fail before the first fit. The
+    # response limits wait for it: each round predicts at its own estimates.
+    constraints = as_list(constraints)
+    compile_constraints(
+        [c for c in constraints if not isinstance(c, ResponseLimit)],
+        design_bounds,
+        n_runs=experiments_per_round,
+    )
     if initial_runs is not None:
         if initial_data:
             raise ValueError("pass either initial_data or initial_runs, not both")
@@ -245,6 +261,7 @@ def sequential_doe(
             target=target,
             stop_at_tolerance=stop_at_tolerance,
             estimator_kwargs=opts,
+            constraints=constraints,
         )
     if initial_data is None:
         raise ValueError("initial_data is required unless initial_runs is given")
@@ -274,6 +291,7 @@ def sequential_doe(
             experiments_per_round=experiments_per_round,
             batch_strategy=batch_strategy,
             target=target,
+            constraints=constraints,
         )
         stop = _should_stop(precision, stop_at_tolerance)
 
@@ -349,6 +367,7 @@ def _sequential_runs(
     target: Target | None = None,
     stop_at_tolerance: bool = False,
     estimator_kwargs: Mapping[str, Any] | None = None,
+    constraints: Any = None,
 ) -> list[DoERound]:
     """The loop on runs-with-conditions: refit the campaign, design, run, repeat."""
     from discopt.doe.runs import campaign_experiment, symbolic_experiment
@@ -380,6 +399,7 @@ def _sequential_runs(
             experiments_per_round=experiments_per_round,
             batch_strategy=batch_strategy,
             target=target,
+            constraints=constraints,
         )
         stop = _should_stop(precision, stop_at_tolerance)
 
