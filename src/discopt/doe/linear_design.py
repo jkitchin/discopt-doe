@@ -440,6 +440,35 @@ def normalize_criterion(criterion: str) -> str:
     return name
 
 
+def numerically_singular(fim: np.ndarray) -> bool:
+    """Rank-deficient up to round-off, judged on the correlation-scaled matrix.
+
+    The scaling makes the answer independent of the parameters' units.
+    """
+    fim = np.asarray(fim, dtype=float)
+    d = np.sqrt(np.clip(np.diag(fim), 0.0, None))
+    if not np.all(np.isfinite(fim)) or np.any(d == 0):
+        return True
+    return int(np.linalg.matrix_rank(fim / d[:, None] / d)) < fim.shape[0]
+
+
+def log_det(fim: np.ndarray) -> float:
+    """``log det(FIM)``, or ``-inf`` unless the FIM is positive definite beyond round-off.
+
+    ``slogdet`` stays finite where ``det`` over- or underflows, but its sign is
+    no test of singularity: the determinant of a rank-deficient FIM is round-off
+    of either sign, so about half of such designs got a finite value (which
+    half depends on the platform's BLAS).
+    """
+    fim = np.asarray(fim, dtype=float)
+    if not np.all(np.isfinite(fim)):
+        return float("-inf")
+    sign, value = np.linalg.slogdet(fim)
+    if sign <= 0 or not np.isfinite(value) or numerically_singular(fim):
+        return float("-inf")
+    return float(value)
+
+
 def trace_inverse(fim: np.ndarray) -> float:
     """A-optimality ``trace(FIM^{-1})``, or ``inf`` unless the FIM is positive definite.
 
@@ -469,9 +498,8 @@ def evaluate_criterion(
     """Evaluate a design criterion on a FIM.
 
     Matches :func:`discopt.doe.design._evaluate_criterion` term for term:
-    D is ``log det`` (via ``slogdet``, which stays finite for badly scaled
-    FIMs where ``det`` would overflow), A is ``trace(FIM⁻¹)``, E is the
-    minimum eigenvalue, and ME is the condition number.
+    D is ``log det`` (:func:`log_det`, ``-inf`` for a singular FIM), A is
+    ``trace(FIM⁻¹)``, E is the minimum eigenvalue, and ME is the condition number.
 
     The prediction criteria need ``region``: I is the average of
     ``f(x)ᵀ FIM⁻¹ f(x)`` over the region, ``trace(FIM⁻¹ W)`` with ``W`` the
@@ -485,10 +513,7 @@ def evaluate_criterion(
         return region.criterion(fim, target_criterion_name(criterion))
     criterion = normalize_criterion(criterion)
     if criterion == D_OPTIMAL:
-        sign, logdet = np.linalg.slogdet(fim)
-        if sign <= 0 or not np.isfinite(logdet):
-            return -np.inf
-        return float(logdet)
+        return log_det(fim)
     if criterion == A_OPTIMAL:
         return trace_inverse(fim)
     if criterion == E_OPTIMAL:

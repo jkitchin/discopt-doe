@@ -30,7 +30,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from discopt.doe.linear_design import trace_inverse
+from discopt.doe.linear_design import log_det, trace_inverse
 from discopt.estimate import Experiment, ExperimentModel
 
 
@@ -104,12 +104,9 @@ class FIMResult:
         Uses ``slogdet`` rather than ``log(det(...))``: for badly-scaled FIMs
         (parameters spanning many decades) ``det`` overflows to inf or
         underflows to 0, whereas ``slogdet`` computes the log-determinant
-        directly and stably.
+        directly and stably. A FIM that is singular up to round-off gives ``-inf``.
         """
-        sign, logdet = np.linalg.slogdet(self.fim)
-        if sign <= 0 or not np.isfinite(logdet):
-            return -np.inf
-        return float(logdet)
+        return log_det(self.fim)
 
     @property
     def a_optimal(self) -> float:

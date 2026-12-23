@@ -52,6 +52,7 @@ from discopt.doe.constraints import (
     has_response_limit,
     undefined,
 )
+from discopt.doe.linear_design import log_det
 from discopt.doe.simplex import DesignConstraint
 from discopt.estimate import Experiment
 from discopt.doe._seed import IntSeedLike, normalize_seed
@@ -176,8 +177,8 @@ def _fim_functions(
 
 
 def _logdet(m: np.ndarray) -> float:
-    sign, val = np.linalg.slogdet(m)
-    return float(val) if sign > 0 and np.isfinite(val) else _SINGULAR
+    value = log_det(m)
+    return value if np.isfinite(value) else _SINGULAR
 
 
 _CRITERION_ALIASES = {

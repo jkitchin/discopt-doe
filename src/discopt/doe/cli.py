@@ -44,7 +44,7 @@ from discopt.doe.templates import (
     template_parameter_names,
 )
 from discopt.doe.anova import _effect_coded
-from discopt.doe.linear_design import design_row
+from discopt.doe.linear_design import design_row, log_det
 from discopt.doe.workbook import (
     BOOKKEEPING_COLUMNS,
     RESERVED_COLUMN_NAMES,
@@ -2264,7 +2264,6 @@ def _do_fit_symbolic(
     )
     wb.save()
 
-    log_det = float(np.linalg.slogdet(design_fim)[1])
     return {
         "workbook_path": str(wb.path),
         "parameters": [
@@ -2283,7 +2282,7 @@ def _do_fit_symbolic(
         "sigma": float(out["sigma"]),
         "sigma_source": str(out["sigma_source"]),
         "degrees_of_freedom": int(out["degrees_of_freedom"]),
-        "log_det_fim": log_det,
+        "log_det_fim": log_det(design_fim),
         "coefficients": coefficients,
         "regression_anova": anova_rows,
         "summary": dict(fit_summary),
@@ -2400,7 +2399,6 @@ def _do_fit_module(
     # unidentifiable parameters and parameters on bounds.
     warnings_out = list(report.warnings) + setup_warnings
 
-    sign, logdet = np.linalg.slogdet(fim)
     return {
         "workbook_path": str(wb.path),
         "parameters": [
@@ -2425,7 +2423,7 @@ def _do_fit_module(
         "sigma": declared,
         "sigma_source": "declared",
         "degrees_of_freedom": max(0, dof),
-        "log_det_fim": float(logdet) if sign > 0 else float("-inf"),
+        "log_det_fim": log_det(fim),
         "covariance": np.asarray(est.covariance, dtype=np.float64).tolist(),
         "coefficients": coefficients,
         "regression_anova": [],
@@ -4704,8 +4702,7 @@ def _do_fit(wb: Workbook, params: dict[str, Any]) -> dict[str, Any]:
     wb.log("fit", {"n_completed": n_obs})
     wb.save()
 
-    sign, logdet = np.linalg.slogdet(cum_fim)
-    log_det_fim = float(logdet) if sign > 0 else float("-inf")
+    log_det_fim = log_det(cum_fim)
 
     return {
         "workbook_path": str(wb.path),
@@ -6351,9 +6348,8 @@ def _do_extend_classical(wb: Workbook, params: ExtendParams) -> dict[str, Any]:
     # shrink on average, from the change in log det of the information.
     gain = None
     if prior is not None:
-        s0, ld0 = np.linalg.slogdet(prior)
-        s1, ld1 = np.linalg.slogdet(np.asarray(result.joint_fim, dtype=float))
-        if s0 > 0 and s1 > 0:
+        ld0, ld1 = log_det(prior), log_det(result.joint_fim)
+        if np.isfinite(ld0) and np.isfinite(ld1):
             gain = float(np.exp((ld1 - ld0) / (2 * len(names))))
 
     return {

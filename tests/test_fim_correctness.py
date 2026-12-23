@@ -263,12 +263,38 @@ class TestSingularOptimumWarning:
     def test_batch_still_warns_when_the_whole_batch_is_singular(self):
         from discopt.doe import batch_optimal_experiment
 
-        # The joint strategy is the one that returns a design here; greedy and
-        # penalized give up on the second pick, when every candidate is singular.
         with pytest.warns(UserWarning, match="numerically singular"):
             batch_optimal_experiment(
                 self._experiment(), {"a": 1.0, "b": 2.0}, {"x": (0.1, 2.0)}, 3, strategy="joint"
             )
+
+    def test_singular_designs_are_ranked_by_what_they_do_identify(self):
+        # Every FIM is singular, so every log det is -inf. The design should still
+        # be the one that says most about a*b (the largest x), not an arbitrary one.
+        from discopt.doe import Limit, batch_optimal_experiment
+
+        exp, theta, box = self._experiment(), {"a": 1.0, "b": 2.0}, {"x": (0.1, 2.0)}
+        with pytest.warns(UserWarning, match="numerically singular"):
+            res = optimal_experiment(exp, theta, box)
+        assert res.design["x"] == pytest.approx(2.0, abs=1e-6)
+        assert res.criterion_value == -np.inf
+        exact = compute_fim(exp, theta, res.design).fim
+        np.testing.assert_allclose(res.fim_result.fim, exact, rtol=1e-12)
+
+        with pytest.warns(UserWarning, match="numerically singular"):
+            res = optimal_experiment(exp, theta, box, constraints=Limit("x", upper=1.5))
+        assert res.design["x"] == pytest.approx(1.5, abs=1e-5)
+        assert res.criterion_value == -np.inf
+
+        for strategy in ("greedy", "joint", "penalized"):
+            with pytest.warns(UserWarning, match="numerically singular"):
+                batch = batch_optimal_experiment(exp, theta, box, 2, strategy=strategy)
+            assert batch.criterion_value == -np.inf
+            np.testing.assert_allclose(
+                batch.joint_fim, sum(r.fim for r in batch.fim_results), rtol=1e-12
+            )
+            if strategy != "penalized":
+                assert [d["x"] for d in batch.designs] == pytest.approx([2.0, 2.0], abs=1e-5)
 
 
 class TestOtherJacobianPathsWithStates:
@@ -680,3 +706,24 @@ class TestResponseBounds:
                 {"x": (0.1, 5.0)},
                 response_bounds={"nope": (0, 1)},
             )
+
+
+def test_log_det_of_a_fim_singular_up_to_round_off():
+    """The sign of the determinant is round-off here, so it cannot be the test."""
+    from discopt.doe.design import _metrics_from_fim
+    from discopt.doe.linear_design import evaluate_criterion, log_det
+    from discopt.doe.robust import _SINGULAR, _logdet
+
+    # Rank 1 up to one unit in the last place; det = +2.2e-16 on every platform.
+    singular = np.array([[1.0, 1.0], [1.0, 1.0 + np.finfo(float).eps]])
+    assert np.linalg.slogdet(singular)[0] > 0
+    for units in (np.eye(2), np.diag([1e-6, 1e8])):
+        M = units @ singular @ units
+        assert log_det(M) == -np.inf
+        assert evaluate_criterion(M, "D") == -np.inf
+        assert _metrics_from_fim(M)["log_det_fim"] == -np.inf
+        assert _logdet(M) == _SINGULAR
+    # Units decades apart, and strong but real correlation, are not singular.
+    assert log_det(np.diag([1e-200, 1e200])) == pytest.approx(0.0, abs=1e-9)
+    r = 1 - 1e-10
+    assert log_det(np.array([[1.0, r], [r, 1.0]])) == pytest.approx(np.log(1 - r**2), rel=1e-5)
