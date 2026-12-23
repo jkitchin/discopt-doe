@@ -158,6 +158,8 @@ class _CompiledPredictor:
     parameter_bounds: list[tuple[float, float]]
     y_vec: Callable[[Any, Any], Any]
     """``y_vec(design_vector, theta_vector)`` -> the responses, in the order asked for."""
+    measurement_error: dict[str, float] | None = None
+    """The experiment's measurement standard deviation per requested response."""
 
 
 def _compile_predictor(
@@ -226,7 +228,8 @@ def _compile_predictor(
         x_flat = x_flat.at[p_idx].set(theta_vec)
         return jnp.stack([jnp.reshape(fn(x_flat, p_flat_const), ()) for fn in response_fns])
 
-    return _CompiledPredictor(parameter_names, parameter_bounds, y_vec)
+    sigma = {n: float(em.measurement_error[n]) for n in response_names}
+    return _CompiledPredictor(parameter_names, parameter_bounds, y_vec, sigma)
 
 
 class ParametricSurrogate:
@@ -256,9 +259,11 @@ class ParametricSurrogate:
     initial_guess : dict[str, float], optional
         Starting values for the parameter NLS. Defaults to 1.0 for any
         parameter not provided.
-    measurement_noise_var : float
-        ``σ²_meas`` -- variance of the measurement noise. Added in
-        quadrature to the linearized predictive variance.
+    measurement_noise_var : float, optional
+        ``σ²_meas`` -- the *variance* (not the standard deviation) of the
+        measurement noise. It weights the fit's FIM and is added in quadrature
+        to the linearized predictive variance. Defaults to the square of the
+        experiment's ``measurement_error`` for ``response_name``.
     regularize : float, default 1e-12
         Ridge added to the FIM before inversion to keep the covariance
         well-defined in the early rounds.
@@ -273,14 +278,13 @@ class ParametricSurrogate:
         input_names: Sequence[str],
         response_name: str,
         initial_guess: dict[str, float] | None = None,
-        measurement_noise_var: float = 1.0,
+        measurement_noise_var: float | None = None,
         regularize: float = 1e-12,
     ) -> None:
         self.experiment = experiment
         self.input_names = list(input_names)
         self.response_name = response_name
         self.initial_guess = dict(initial_guess or {})
-        self.measurement_noise_var = float(measurement_noise_var)
         self.regularize = float(regularize)
         self.mode = "parametric"
 
@@ -290,6 +294,15 @@ class ParametricSurrogate:
         self.fim_: np.ndarray | None = None
 
         self._compile()
+        if measurement_noise_var is None:
+            # The experiment already states its noise; a silent unit variance
+            # would make the predictive sd ~1 whatever the data look like.
+            measurement_noise_var = self._measurement_error**2
+        if not float(measurement_noise_var) > 0.0:
+            raise ValueError(
+                f"measurement_noise_var must be a positive variance, got {measurement_noise_var!r}"
+            )
+        self.measurement_noise_var = float(measurement_noise_var)
 
     @classmethod
     def from_symbolic(
@@ -349,6 +362,7 @@ class ParametricSurrogate:
         )
         self.parameter_names_ = compiled.parameter_names
         self.parameter_bounds_ = compiled.parameter_bounds
+        self._measurement_error = float(compiled.measurement_error[self.response_name])
         y_vec = compiled.y_vec
 
         def y_one(d_vec, theta_vec):

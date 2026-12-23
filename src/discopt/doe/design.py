@@ -571,7 +571,7 @@ def optimal_experiment(
         )
         return dataclasses.replace(res, fim_result=wrapped.unscaled(res.fim_result))
     design_names = list(design_bounds.keys())
-    _validate_design_problem(experiment, param_values, design_bounds, prior_fim)
+    prior_fim = _validate_design_problem(experiment, param_values, design_bounds, prior_fim)
     eq = list(equality_constraints) if equality_constraints else []
     ineq = list(inequality_constraints) if inequality_constraints else []
     constrained = bool(eq or ineq)
@@ -755,6 +755,7 @@ def optimal_experiment(
         _warn_if_target_not_estimable(best_fim_result.fim, resolved)
     else:
         _warn_if_singular(best_fim_result.fim, best_fim_result.parameter_names)
+    _warn_if_integration_inaccurate(experiment, param_values, [best_design])
 
     return DesignResult(
         design=best_design,
@@ -808,6 +809,70 @@ def _warn_if_singular(fim: np.ndarray, parameter_names: Sequence[str], stackleve
         )
 
 
+# Relative change of the FIM, on doubling a fixed-step integrator's n_steps,
+# above which the design an optimizer returned is reported as unreliable.
+_INTEGRATION_FIM_RTOL = 1e-2
+
+
+def _warn_if_integration_inaccurate(
+    experiment: Experiment,
+    param_values: Mapping[str, float],
+    designs: Sequence[Mapping[str, float]],
+    stacklevel: int = 3,
+) -> None:
+    """Warn when a fixed-step ODE integration is not converged at a returned design.
+
+    A design search maximizes the FIM *as integrated*. With the fixed-step
+    ``"rk4"`` (or ``"trapezoid"``) methods a design input that speeds the
+    dynamics up (a temperature, a dose) can push the step outside the
+    integrator's stability region, where the computed sensitivities blow up
+    and look like enormous information: a search then "finds" its optimum
+    there. One extra FIM per returned design, with twice the steps, exposes
+    that. ``method="diffrax"`` (adaptive) is not checked here.
+    """
+    import warnings
+
+    from discopt.doe.dynamic import ODEExperiment
+
+    ode = experiment
+    for _ in range(8):
+        if ode is None or isinstance(ode, ODEExperiment):
+            break
+        ode = getattr(ode, "experiment", None)
+    if not isinstance(ode, ODEExperiment) or ode.method == "diffrax":
+        return
+    try:
+        fine = dataclasses.replace(ode, n_steps=2 * int(ode.n_steps))
+        theta = {n: float(param_values[n]) for n in ode.parameter_names}
+    except Exception:  # noqa: BLE001 - nothing to check against
+        return
+    for design in designs:
+        try:
+            coarse_fim = ode.fim(theta, design)
+            fine_fim = fine.fim(theta, design)
+        except Exception:  # noqa: BLE001 - a check must never break a search
+            continue
+        if np.all(np.isfinite(coarse_fim)) and np.all(np.isfinite(fine_fim)):
+            scale = max(float(np.max(np.abs(fine_fim))), float(np.max(np.abs(coarse_fim))))
+            change = float(np.max(np.abs(coarse_fim - fine_fim))) / max(scale, 1e-300)
+        else:
+            change = float("inf")
+        if change > _INTEGRATION_FIM_RTOL:
+            shown = {k: float(v) for k, v in design.items()}
+            warnings.warn(
+                f"the returned design {shown} is unreliable: its FIM changes by "
+                f"{change:.2g} (relative) when the ODE's n_steps={ode.n_steps} is doubled, "
+                f"so the fixed-step {ode.method!r} integration is not converged -- or is "
+                "unstable -- there, and the optimizer may have chosen it for the integration "
+                "error rather than the information. Increase n_steps or use "
+                "method='diffrax' (pip install discopt-doe[diffrax]), then re-run the "
+                "design; experiment.check_accuracy(theta, design) checks a single design.",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+            return
+
+
 def _response_bound_constraints(
     experiment: Experiment,
     param_values: Mapping[str, float],
@@ -843,8 +908,11 @@ def _validate_design_problem(
     param_values: Mapping[str, float],
     design_bounds: Mapping[str, tuple[float, float]],
     prior_fim: np.ndarray | None,
-) -> None:
+) -> np.ndarray | None:
     """Refuse inputs the searches would otherwise mis-handle silently.
+
+    Returns ``prior_fim`` as an array in the experiment's parameter order (a
+    :class:`~discopt.doe.fim.FIMResult` prior is reordered by name).
 
     * A vector-valued design input (one ``Variable`` of size n): the searches
       treat every design input as one scalar, so its n entries were all set to
@@ -858,7 +926,7 @@ def _validate_design_problem(
     try:
         em = experiment.create_model(**dict(param_values))
     except Exception:  # noqa: BLE001 - let the search surface a build failure
-        return
+        return prior_fim
     for name in design_bounds:
         var = em.design_inputs.get(name)
         size = int(getattr(var, "size", 1) or 1) if var is not None else 1
@@ -869,7 +937,8 @@ def _validate_design_problem(
                 f"value. Declare them as separate scalar inputs ({name}0, {name}1, ...)."
             )
     if prior_fim is not None:
-        check_prior_fim(prior_fim, fim_parameter_names(em))
+        return check_prior_fim(prior_fim, fim_parameter_names(em))
+    return None
 
 
 # An input whose bounds span at least this ratio (lower bound > 0) also gets
@@ -1697,7 +1766,7 @@ def batch_optimal_experiment(
         return dataclasses.replace(
             res, fim_results=pieces, joint_fim=res.joint_fim / sc[:, None] / sc[None, :]
         )
-    _validate_design_problem(experiment, param_values, design_bounds, prior_fim)
+    prior_fim = _validate_design_problem(experiment, param_values, design_bounds, prior_fim)
     eq = list(equality_constraints) if equality_constraints else []
     ineq = list(inequality_constraints) if inequality_constraints else []
 
@@ -1793,6 +1862,7 @@ def batch_optimal_experiment(
         raise ValueError(f"Unknown batch strategy: {strategy!r}")
     # Judged on the whole batch: the runs picked on the way there are
     # singular by construction until there are as many as parameters.
+    _warn_if_integration_inaccurate(experiment, param_values, res.designs)
     if resolved is not None:
         _warn_if_target_not_estimable(res.joint_fim, resolved)
         return dataclasses.replace(res, target=resolved)

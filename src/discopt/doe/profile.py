@@ -627,13 +627,26 @@ def _profile_combination(
                     )
                     break
                 continue
-            y, obj_new = out
+            y_new, obj_new = out
+            if obj_new > threshold:
+                # Tighten a wide crossing bracket before it is interpolated.
+                def evaluate(c: float, guess: Any):
+                    got = solve(c, guess)
+                    return None if got is None else (got[1], got[0])
+
+                for c_mid, o_mid in _refine_crossing(
+                    evaluate, c_cur, obj_cur, y, c_new, obj_new, threshold, threshold_offset
+                ):
+                    cs.append(c_mid)
+                    objs.append(o_mid)
+                cs.append(c_new)
+                objs.append(obj_new)
+                break
+            y = y_new
             cs.append(c_new)
             objs.append(obj_new)
             delta = obj_new - obj_cur
             c_cur, obj_cur = c_new, obj_new
-            if obj_new > threshold:
-                break
             factor = target / delta if delta > 0 else 10.0
             step *= max(0.1, min(10.0, factor))
         return cs, objs
@@ -716,6 +729,40 @@ def _profile_direction(
                 break
             continue
 
+        if new_obj > threshold:
+            # The step crossed the threshold. When it did so in one big jump
+            # (the step grows 10x while the profile is flat, and is clipped to
+            # the bound) a straight line through the two ends puts the crossing
+            # anywhere in between; refit inside the bracket until it is tight.
+            def evaluate(theta: float, guess: dict[str, float]):
+                try:
+                    r = estimate_parameters(
+                        experiment,
+                        data,
+                        initial_guess={k: v for k, v in guess.items() if k != name},
+                        fixed_parameters={name: theta},
+                        **(extra or {}),
+                    )
+                except (RuntimeError, ValueError, np.linalg.LinAlgError):
+                    return None
+                return float(r.objective), dict(r.parameters)
+
+            for t, o in _refine_crossing(
+                evaluate,
+                current_theta,
+                current_obj,
+                warm,
+                proposal,
+                new_obj,
+                threshold,
+                threshold - objective_hat,
+            ):
+                theta_vals.append(t)
+                obj_vals.append(o)
+            theta_vals.append(proposal)
+            obj_vals.append(new_obj)
+            break
+
         theta_vals.append(proposal)
         obj_vals.append(new_obj)
         warm = dict(res.parameters)
@@ -725,8 +772,6 @@ def _profile_direction(
         current_obj = new_obj
 
         # Stopping conditions.
-        if new_obj > threshold:
-            break
         if abs(proposal - bound) < 1e-12:
             break
 
@@ -743,6 +788,56 @@ def _profile_direction(
         step = max(step, 1e-12 * max(abs(theta_hat), 1.0))
 
     return theta_vals, obj_vals
+
+
+def _refine_crossing(
+    evaluate: Callable[[float, Any], tuple[float, Any] | None],
+    t_lo: float,
+    o_lo: float,
+    w_lo: Any,
+    t_hi: float,
+    o_hi: float,
+    threshold: float,
+    offset: float,
+    *,
+    max_iter: int = 30,
+    rtol: float = 1e-3,
+) -> list[tuple[float, float]]:
+    """Bisect a threshold-crossing bracket until linear interpolation is safe.
+
+    ``(t_lo, o_lo)`` is the last point below ``threshold`` (``w_lo`` its fitted
+    parameters, used as the warm start), ``(t_hi, o_hi)`` the first above it.
+    Refits inside the bracket until the deviance changes by at most half the
+    threshold offset across it, or its width is within ``rtol`` of the
+    parameter's magnitude. A bracket spanning more than a factor of 4 on one
+    side of zero is split geometrically, since it usually came from stepping
+    towards a bound decades away. ``evaluate(theta, warm)`` returns
+    ``(objective, fitted_parameters)`` or ``None`` on failure (which stops the
+    refinement). Returns the new ``(theta, objective)`` points ordered from
+    ``t_lo`` towards ``t_hi``, so the arm stays in step order.
+    """
+    below: list[tuple[float, float]] = []
+    above: list[tuple[float, float]] = []
+    for _ in range(max_iter):
+        if o_hi - o_lo <= 0.5 * offset:
+            break
+        if abs(t_hi - t_lo) <= rtol * max(abs(t_lo), abs(t_hi), 1e-300):
+            break
+        if t_lo * t_hi > 0 and max(abs(t_lo), abs(t_hi)) > 4.0 * min(abs(t_lo), abs(t_hi)):
+            mid = float(np.sign(t_lo) * np.sqrt(abs(t_lo) * abs(t_hi)))
+        else:
+            mid = 0.5 * (t_lo + t_hi)
+        out = evaluate(mid, w_lo)
+        if out is None or not np.isfinite(out[0]):
+            break
+        o_mid, w_mid = out
+        if o_mid >= threshold:
+            above.append((mid, o_mid))
+            t_hi, o_hi = mid, o_mid
+        else:
+            below.append((mid, o_mid))
+            t_lo, o_lo, w_lo = mid, o_mid, w_mid
+    return below + above[::-1]
 
 
 def _interp_crossing(
