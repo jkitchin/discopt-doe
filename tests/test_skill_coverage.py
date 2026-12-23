@@ -56,6 +56,7 @@ ALLOWLIST = {
     "BlockedFactorialDesign",  # blocked_factorial_design
     "SplitPlotDesign",  # split_plot_design
     "PlateLayout",  # plate_layout
+    "DoseResponse",  # dose_response
     "PlateAnalysis",  # plate_analysis
     "SplitPlotAnovaTable",  # split_plot_anova
     "AliasStructure",  # alias_structure

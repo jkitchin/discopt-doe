@@ -31,7 +31,7 @@ meant to be used together: analyse a balanced layout with its position terms.
 
 Row and column effects cost degrees of freedom (18 on a full 96-well plate). When
 few wells are used, drop them with ``position=()`` or keep only the ones that
-matter, e.g. ``position=("edge",)``.
+matter, e.g. ``position=("edge",)``, or fit a smooth ``position=("surface",)``.
 
 :meth:`PlateLayout.worklist` lists the transfers for a liquid handler, and
 :func:`z_prime` scores an assay from its controls (Zhang, Chung & Oldenburg 1999).
@@ -44,6 +44,7 @@ import json
 import math
 import re
 import warnings
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -84,7 +85,11 @@ _BOOKKEEPING = {
     "batch",
     "measured_at",
 }
-_POSITION = ("row", "column", "edge")
+_POSITION = ("row", "column", "edge", "surface")
+
+# Cost of two touching wells with the same content, over the number of wells. One
+# misplaced replicate costs the balance criterion a few tenths of the same unit.
+_APART = 0.4
 
 Well = tuple[int, int]
 
@@ -109,8 +114,12 @@ def _well_name(w: Well, pad: bool = False) -> str:
     return f"{_row_name(w[0])}{w[1] + 1:02d}" if pad else f"{_row_name(w[0])}{w[1] + 1}"
 
 
+def _edge_distance(w: Well, shape: tuple[int, int]) -> int:
+    return min(w[0], w[1], shape[0] - 1 - w[0], shape[1] - 1 - w[1])
+
+
 def _is_edge(w: Well, shape: tuple[int, int]) -> bool:
-    return w[0] in (0, shape[0] - 1) or w[1] in (0, shape[1] - 1)
+    return _edge_distance(w, shape) == 0
 
 
 def _parse_well(text: str, shape: tuple[int, int]) -> Well:
@@ -124,14 +133,15 @@ def _parse_well(text: str, shape: tuple[int, int]) -> Well:
 
 
 def _expand_wells(spec: str | Iterable[str], shape: tuple[int, int]) -> list[Well]:
-    """Wells named by ``"A1"``, ``"A1:B12"``, a row ``"A"``, a column ``"12"``, ``"edge"``."""
+    """Wells named by ``"A1"``, ``"A1:B12"``, ``"A"``, ``"12"``, ``"edge"`` or ``"edge:2"``."""
     items = [spec] if isinstance(spec, str) else list(spec)
     out: list[Well] = []
     for item in items:
         for part in str(item).split(","):
             p = part.strip()
-            if p.lower() == "edge":
-                wells = [w for w in np.ndindex(*shape) if _is_edge(w, shape)]
+            if ring := re.fullmatch(r"edge(?::([1-9]\d*))?", p.lower()):
+                depth = int(ring[1] or 1)
+                wells = [w for w in np.ndindex(*shape) if _edge_distance(w, shape) < depth]
             elif ":" in p:
                 a, b = (_parse_well(q, shape) for q in p.split(":", 1))
                 wells = [
@@ -234,13 +244,16 @@ def _balance(
     groupings: Sequence[np.ndarray],
     blocks: np.ndarray,
     rng: np.random.Generator,
+    near: np.ndarray | None = None,
+    apart: np.ndarray | None = None,
     max_sweeps: int = 30,
 ) -> tuple[np.ndarray, float]:
     """Order the contents over the slots so that position explains little of them.
 
     The criterion is the sum of squares between the levels of each grouping (row,
     column, ...), over the weighted indicators of ``treatment`` and the columns of
-    ``F``. Contents are exchanged only between slots of one block. Returns the
+    ``F``. ``apart`` adds a cost, per treatment, for each pair of neighbouring slots that
+    hold it; ``near`` lists the neighbours of each slot, padded with -1. Contents are exchanged only between slots of one block. Returns the
     content of each slot and the criterion.
     """
     n = len(treatment)
@@ -257,6 +270,11 @@ def _balance(
     for g, N, S in zip(used, counts, sums):
         np.add.at(N, (g, t), 1.0)
         np.add.at(S, g, X)
+    touching = np.zeros((n + 1, len(weight)))  # neighbours of a slot, by treatment
+    if near is not None and apart is not None:
+        for i in range(n):
+            touching[near[i], t[i]] += 1.0
+        touching[-1] = 0.0
     for _ in range(max_sweeps):
         moved = False
         for s in slots:
@@ -274,6 +292,14 @@ def _balance(
                     delta += (2 * D @ S[a] + d2) / m[a]
                     delta += (d2 - 2 * np.einsum("ij,ij->i", D, S[b])) / m[b]
                     gain += np.where(a == b, 0.0, delta)
+                if near is not None and apart is not None:
+                    adjacent = np.isin(s, near[i])
+                    gain += np.where(
+                        ti == tj,
+                        0.0,
+                        apart[ti] * (touching[s, ti] - adjacent - touching[i, ti])
+                        + apart[tj] * (touching[i, tj] - adjacent - touching[s, tj]),
+                    )
                 k = int(np.argmin(gain))
                 if gain[k] >= -1e-10:
                     continue
@@ -286,6 +312,11 @@ def _balance(
                     N[b, t[j]] -= 1
                     S[a] += X[j] - X[i]
                     S[b] += X[i] - X[j]
+                if near is not None:
+                    for a, b in ((i, j), (j, i)):
+                        touching[near[a], t[a]] -= 1.0
+                        touching[near[a], t[b]] += 1.0
+                    touching[-1] = 0.0
                 for arr in (order, t, X):
                     arr[[i, j]] = arr[[j, i]]
                 moved = True
@@ -294,7 +325,18 @@ def _balance(
     score = 0.0
     for m, N, S in zip(sizes, counts, sums):
         score += float(((N**2) @ weight / m).sum() + ((S**2).sum(axis=1) / m).sum())
+    if near is not None and apart is not None:
+        score += float(apart[t] @ touching[np.arange(n), t]) / 2
     return order, score
+
+
+def _neighbours(slots: Sequence[tuple[int, Well]]) -> np.ndarray:
+    """The up to 8 wells touching each slot on its plate, as indices padded with -1."""
+    at = {slot: k for k, slot in enumerate(slots)}
+    steps = [(a, b) for a in (-1, 0, 1) for b in (-1, 0, 1) if (a, b) != (0, 0)]
+    return np.array(
+        [[at.get((p, (r + a, c + b)), -1) for a, b in steps] for p, (r, c) in slots], dtype=int
+    ).reshape(len(slots), 8)
 
 
 def _contents(
@@ -472,6 +514,7 @@ class PlateLayout:
             f"{n_s} sample wells ({n_c} conditions), {len(self.rows) - n_s} control wells, "
             f"{len(self.empty_wells)} empty, {len(self.excluded)} excluded per plate"
         ]
+        lines.append(f"touching wells with the same content: {self.neighbour_pairs()} pair(s)")
         eff = self.efficiency()
         if eff is not None:
             lines.append(f"efficiency after adjusting for plate, row and column: {eff:.3f}")
@@ -512,26 +555,73 @@ class PlateLayout:
                     lookup[p - 1, i, j] = float(x)
         return replace(self, rows=[{**r, name: lookup.get(self._index(r))} for r in self.rows])
 
+    def neighbour_pairs(self) -> int:
+        """Pairs of touching wells (diagonals included) with the same condition or control."""
+        at = {self._index(r): r["condition"] or r["role"] for r in self.rows}
+        steps = ((0, 1), (1, -1), (1, 0), (1, 1))
+        return sum(at.get((p, i + a, j + b)) == x for (p, i, j), x in at.items() for a, b in steps)
+
+    def plot(self, column: str = "condition", plate: int = 1, ax: Any = None) -> Any:
+        """Draw one column of a plate, as a heat map if it is numeric. Returns the axes."""
+        import matplotlib.pyplot as plt
+
+        grid = self.grid(column, plate)
+        flat = [v for line in grid for v in line if v is not None]
+        numeric = all(_is_number(v) for v in flat) and column not in ("condition", "run")
+        if numeric:
+            values = np.array(grid, dtype=float)
+        else:
+            order = {v: k for k, v in enumerate(sorted(set(flat), key=lambda v: (str(type(v)), v)))}
+            values = np.array(
+                [[math.nan if v is None else order[v] for v in line] for line in grid]
+            )
+        if ax is None:
+            ax = plt.subplots(figsize=(0.45 * self.shape[1] + 1.5, 0.45 * self.shape[0] + 0.8))[1]
+        im = ax.imshow(values, cmap="viridis" if numeric else "Pastel1", aspect="equal")
+        if numeric:
+            ax.figure.colorbar(im, ax=ax, label=column)
+        elif self.shape[0] * self.shape[1] <= 384:
+            for i, line in enumerate(grid):
+                for j, v in enumerate(line):
+                    if v is not None:
+                        ax.text(j, i, str(v), ha="center", va="center", fontsize=7)
+        ax.set_xticks(range(self.shape[1]), [str(c + 1) for c in range(self.shape[1])])
+        ax.set_yticks(range(self.shape[0]), [_row_name(r) for r in range(self.shape[0])])
+        ax.tick_params(length=0, labelsize=7, top=True, labeltop=True, bottom=False,
+                       labelbottom=False)  # fmt: skip
+        ax.set_title(f"{column}, plate {plate}")
+        return ax
+
     def worklist(
         self,
-        volumes: Sequence[str] | Mapping[str, str],
+        volumes: Sequence[str] | Mapping[str, str] = (),
         *,
+        stocks: Mapping[str, float | Sequence[float]] | None = None,
         fill: str | None = None,
         total: float | None = None,
         min_volume: float = 0.0,
+        control_settings: Mapping[str, Mapping[str, float]] | None = None,
         pad: bool = False,
     ) -> list[dict[str, Any]]:
-        """The transfers that make up the sample wells, one per source and well.
+        """The transfers that make up the wells, one per source and well.
 
         Parameters
         ----------
         volumes : sequence of str, or mapping factor -> source name
             The factors that are volumes. Their values are used as they are.
+        stocks : mapping factor -> concentration(s), optional
+            The factors that are final concentrations, with the concentration of their
+            stock in the same unit: the volume is ``value * total / stock``. With several
+            stocks of one factor, each well uses the most concentrated one whose volume
+            can be dispensed, which leaves the most room for the rest.
         fill, total : str and float, optional
-            Bring every well to ``total`` with this source.
+            The final volume, and the source that brings every well up to it.
         min_volume : float, default 0
             Smallest volume the instrument can dispense. A smaller transfer (other
             than zero) raises an error naming the wells.
+        control_settings : mapping control -> {factor: value}, optional
+            What the wells of a control contain, in the units of the factors (those not
+            named are zero). Controls that are not listed get no transfers.
         pad : bool, default False
             Write wells as ``A01`` rather than ``A1``.
 
@@ -539,42 +629,92 @@ class PlateLayout:
         -------
         list of dict
             ``source``, ``plate``, ``well``, ``volume``, source by source and down the
-            columns, as a multichannel head moves. Control wells are left out: the
-            layout does not know what is in them.
+            columns, as a multichannel head moves.
         """
-        if (fill is None) != (total is None):
-            raise ValueError("fill and total go together")
         sources = dict(volumes) if isinstance(volumes, Mapping) else {v: v for v in volumes}
-        unknown = [f for f in sources if f not in self.factors]
-        if unknown:
+        levels = {
+            f: sorted((float(c) for c in np.atleast_1d(np.asarray(v, dtype=float))), reverse=True)
+            for f, v in (stocks or {}).items()
+        }
+        if both := [f for f in levels if f in sources]:
+            raise ValueError(f"{both} cannot be both a volume and a concentration")
+        if fill is not None and total is None:
+            raise ValueError("fill needs total")
+        if total is not None and fill is None and not levels:
+            raise ValueError("total needs fill, or factors given as stocks")
+        if levels and total is None:
+            raise ValueError("stocks need total, the final volume of a well")
+        if any(c <= 0 or not math.isfinite(c) for v in levels.values() for c in v):
+            raise ValueError("stock concentrations must be positive")
+        asked = [*sources, *levels]
+        settings = {k: dict(v) for k, v in (control_settings or {}).items()}
+        asked += [f for v in settings.values() for f in v if f not in asked]
+        if unknown := [f for f in asked if f not in sources and f not in levels]:
+            raise ValueError(f"control_settings names {unknown}, which has no volume or stock")
+        if unknown := [f for f in asked if f not in self.factors]:
             raise ValueError(f"{unknown} are not factors of the layout {list(self.factors)}")
-        rows = sorted(
-            (r for r in self.rows if r["role"] == SAMPLE),
-            key=lambda r: (r["plate"], r["column"], self._index(r)[1]),
-        )
-        amounts = {src: [float(r[f]) for r in rows] for f, src in sources.items()}
-        if len(amounts) != len(sources):
-            raise ValueError("two factors have the same source name")
-        if fill is not None and total is not None:
-            if fill in amounts:
-                raise ValueError(f"{fill!r} is already a source")
-            left = [total - math.fsum(v[i] for v in amounts.values()) for i in range(len(rows))]
-            amounts[fill] = [0.0 if abs(x) < 1e-9 * max(1.0, total) else x for x in left]
-        out, bad = [], []
-        for src, values in amounts.items():
-            for r, v in zip(rows, values):
-                if v < 0 or 0 < v < min_volume or not math.isfinite(v):
+        if unknown := [c for c in settings if c not in self.controls]:
+            raise ValueError(f"{unknown} are not controls of the layout {list(self.controls)}")
+        if len(set(sources.values())) != len(sources) or fill in sources.values():
+            raise ValueError("two transfers have the same source name")
+
+        order: list[str] = list(sources.values())
+        for f, conc in levels.items():
+            order += [f"{f} {c:g}" if len(conc) > 1 else f for c in conc]
+        if fill is not None:
+            order.append(fill)
+        found: dict[str, list[dict[str, Any]]] = {src: [] for src in order}
+        if len(found) != len(order):
+            raise ValueError("two transfers have the same source name")
+        bad = []
+        for r in sorted(self.rows, key=lambda r: (r["plate"], r["column"], self._index(r)[1])):
+            if r["role"] != SAMPLE and r["role"] not in settings:
+                continue
+            value = r if r["role"] == SAMPLE else settings[r["role"]]
+            parts = [(src, float(value.get(f, 0.0))) for f, src in sources.items()]
+            for f, conc in levels.items():
+                amounts = [float(value.get(f, 0.0)) * float(total or 0.0) / c for c in conc]
+                k = next((k for k, v in enumerate(amounts) if v >= min_volume), len(conc) - 1)
+                parts.append((f"{f} {conc[k]:g}" if len(conc) > 1 else f, amounts[k]))
+            if total is not None:
+                left = total - math.fsum(v for _, v in parts)
+                left = 0.0 if abs(left) < 1e-9 * max(1.0, total) else left
+                if fill is not None:
+                    parts.append((fill, left))
+                elif left < 0:
+                    bad.append(f"{-left:g} over the total in plate {r['plate']} {r['well']}")
+            for src, v in parts:
+                if v < 0 or 0 < v < min_volume * (1 - 1e-9) or not math.isfinite(v):
                     bad.append(f"{src} {v:g} in plate {r['plate']} {r['well']}")
                 elif v > 0:
                     well = _well_name(self._index(r)[1:], pad)
-                    out.append({"source": src, "plate": r["plate"], "well": well, "volume": v})
+                    found[src].append(
+                        {"source": src, "plate": r["plate"], "well": well, "volume": v}
+                    )
         if bad:
             more = f" and {len(bad) - 5} more" if len(bad) > 5 else ""
             raise ValueError(
                 f"volumes that cannot be dispensed (negative, or below min_volume={min_volume:g}): "
                 f"{'; '.join(bad[:5])}{more}"
             )
-        return out
+        return [t for src in order for t in found[src]]
+
+    def to_plate_csv(self, path: str | Path, columns: Sequence[str] = ("condition",)) -> None:
+        """Write columns as plate-shaped tables, readable by :func:`~discopt.doe.read_plates`.
+
+        One table per plate and column, headed ``column`` (or ``column plate 2``), with a
+        blank line between them. For one plate, the R package ``plater`` reads the same file.
+        """
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            for p in range(1, self.n_plates + 1):
+                for column in columns:
+                    if p > 1 or column != columns[0]:
+                        writer.writerow([])
+                    name = column if self.n_plates == 1 else f"{column} plate {p}"
+                    writer.writerow([name, *range(1, self.shape[1] + 1)])
+                    for i, line in enumerate(self.grid(column, p)):
+                        writer.writerow([_row_name(i), *("" if v is None else v for v in line)])
 
     def to_csv(self, path: str | Path) -> None:
         """Write ``rows`` as a table, one line per filled well."""
@@ -605,8 +745,12 @@ def plate_layout(
     exclude: str | Sequence[str] = (),
     n_plates: int | None = None,
     plate_by: str | Sequence[str] = (),
+    keep_together: str | Sequence[str] = (),
+    spread_copies: bool = True,
+    empty: str = "edge",
     factors: Sequence[str] | None = None,
     balance: bool = True,
+    separate: bool = True,
     seed: SeedLike = None,
 ) -> PlateLayout:
     """Assign the runs of a design to the wells of one or more plates.
@@ -627,8 +771,8 @@ def plate_layout(
         column 1) are fixed; a control confined to one column shares that column's
         bias, so prefer a count unless the instrument needs fixed wells.
     exclude : str or sequence of str, optional
-        Wells to leave empty on every plate: ``"edge"``, ``"A1"``, a range
-        ``"A1:B12"``, a row ``"A"`` or a column ``"12"``.
+        Wells to leave empty on every plate: ``"edge"``, ``"edge:2"`` (the two outermost
+        rings), ``"A1"``, a range ``"A1:B12"``, a row ``"A"`` or a column ``"12"``.
     n_plates : int, optional
         Plates to use; by default as few as possible. Wells are shared out evenly.
     plate_by : str or sequence of str, optional
@@ -636,12 +780,26 @@ def plate_layout(
         incubation temperature), or the ``block`` of a blocked design. Ask for at
         least two plates per setting with ``n_plates``. With one, the effect of such
         a factor cannot be told from the difference between two plates.
+    keep_together : str or sequence of str, optional
+        Columns whose value must not be split over plates, e.g. ``"compound"`` to have
+        every dose of a compound on one plate, so that no dose-response curve
+        depends on the difference between plates.
+    spread_copies : bool, default True
+        With ``keep_together``: put the replicate copies of a set on different plates
+        where possible. False keeps all copies of a set on one plate.
+    empty : ``"edge"`` or ``"spread"``, default ``"edge"``
+        Where wells that are not needed go: the edge first, or evenly over the plate.
     factors : sequence of str, optional
         The columns that define a condition. By default the design's factors, or every
         column that is not bookkeeping (``run_order``, ``replicate``, ``block``, ...).
     balance : bool, default True
         Balance conditions and factor settings over plates, rows, columns and the edge.
-        False places everything completely at random (within ``plate_by``).
+        False places everything completely at random (within ``plate_by`` and
+        ``keep_together``).
+    separate : bool, default True
+        Also avoid touching wells (diagonals included) with the same condition or
+        control, so that a local disturbance does not hit several replicates. It is a
+        preference that is traded against balance, not a guarantee.
     seed : int or numpy.random.Generator, optional
         Reproducible layout. An integer, or a ``numpy.random.Generator`` from which one
         integer is drawn (so two calls with one generator give two different layouts).
@@ -653,7 +811,6 @@ def plate_layout(
 
     Notes
     -----
-    When fewer wells are needed than there are, edge wells are left empty first.
     Balancing minimizes how much of the conditions and of the factors' main effects
     plate, row, column and edge can explain (the (M, S) idea for block designs). Wells
     of one plate are treated as interchangeable: the layout does not know that a
@@ -693,7 +850,10 @@ def plate_layout(
         ]
     factors = tuple(str(f) for f in factors)
     by = (plate_by,) if isinstance(plate_by, str) else tuple(plate_by)
-    missing = [c for c in (*factors, *by) if c not in runs[0]]
+    together = (keep_together,) if isinstance(keep_together, str) else tuple(keep_together)
+    if empty not in ("edge", "spread"):
+        raise ValueError(f"empty must be 'edge' or 'spread', got {empty!r}")
+    missing = [c for c in (*factors, *by, *together) if c not in runs[0]]
     if missing:
         raise ValueError(f"column(s) {missing} are not in the design; it has {list(runs[0])}")
     if not factors:
@@ -734,7 +894,16 @@ def plate_layout(
     condition = _number_by_first_use(_key(r, factors) for r in runs)
     items = [i for i in range(len(runs)) for _ in range(replicates)]
     group = np.array(_number_by_first_use(_key(r, by) for r in runs))[items]
-    plate_group = _plates_per_group(np.bincount(group), capacity, n_plates, by)
+    units: list[tuple[Any, Any]] | None = None
+    if together:
+        copy_of: Counter[int] = Counter()
+        units = []
+        for i in items:
+            units.append((_key(runs[i], together), copy_of[condition[i]] if spread_copies else 0))
+            copy_of[condition[i]] += 1
+        plate_group, slot_plate = _pack(units, group, capacity, n_plates, rng)
+    else:
+        plate_group = _plates_per_group(np.bincount(group), capacity, n_plates, by)
     P = len(plate_group)
     varied = [f for f in by if f in factors]
     if varied and np.any(np.bincount(plate_group) < 2) and group.max() > 0:
@@ -744,14 +913,17 @@ def plate_layout(
             f"{2 * (group.max() + 1)} for two plates per setting",
             stacklevel=2,
         )
-    plate_group = rng.permutation(plate_group)
-    slot_plate = np.zeros(len(items), dtype=int)
-    for g in range(group.max() + 1):
-        plates = rng.permutation(np.flatnonzero(plate_group == g))
-        slot_plate[group == g] = np.resize(plates, np.count_nonzero(group == g))
+    if units is None:
+        plate_group = rng.permutation(plate_group)
+        slot_plate = np.zeros(len(items), dtype=int)
+        for g in range(group.max() + 1):
+            plates = rng.permutation(np.flatnonzero(plate_group == g))
+            slot_plate[group == g] = np.resize(plates, np.count_nonzero(group == g))
     item_rows = [runs[i] for i in items]
     free = [f for f in factors if f not in by]
-    if balance and P > 1:
+    if units is not None:
+        content = np.arange(len(items))
+    elif balance and P > 1:
         problem = _contents(item_rows, [condition[i] for i in items], free)
         content = _best_balance(1, *problem, [slot_plate], group, rng)
     else:
@@ -760,12 +932,15 @@ def plate_layout(
             content[group == g] = rng.permutation(content[group == g])
 
     # Contents to wells. Each entry is a run index, or the name of a control.
-    entries: list[int | str] = []
+    entries: list[int | str | None] = []  # None is a well left empty
     slots: list[tuple[int, Well]] = []
     for p in range(P):
-        here: list[int | str] = [items[k] for k in content[slot_plate == p]] + list(placed)
+        here: list[int | str | None] = [items[k] for k in content[slot_plate == p]] + list(placed)
         order_in = [open_wells[k] for k in rng.permutation(len(open_wells))]
-        order_in.sort(key=lambda w: _is_edge(w, shape))  # interior first; ties stay random
+        if empty == "edge":
+            order_in.sort(key=lambda w: _is_edge(w, shape))  # interior first; ties stay random
+        elif balance:
+            here += [None] * (len(open_wells) - len(here))
         slots += [(p, w) for w in order_in[: len(here)]]
         entries += here
     s_plate = np.array([p for p, _ in slots])
@@ -773,21 +948,30 @@ def plate_layout(
         r = np.array([w[0] for _, w in slots])
         c = np.array([w[1] for _, w in slots])
         e = np.array([int(_is_edge(w, shape)) for _, w in slots])
-        groupings = [s_plate * 1000 + r, s_plate * 1000 + c, s_plate * 1000 + e]
+        q = 2 * (2 * r >= shape[0]) + (2 * c >= shape[1])  # quarter of the plate
+        groupings = [s_plate * 1000 + g for g in (r, c, e, q)]
         if P > 1:  # also over the plates together, so no condition keeps its well
-            groupings += [r, c, e]
+            groupings += [r, c, e, q]
         problem = _contents(
             [runs[x] if isinstance(x, int) else None for x in entries],
-            [condition[x] if isinstance(x, int) else x for x in entries],
+            [condition[x] if isinstance(x, int) else ("role", x) for x in entries],
             free,
         )
-        starts = 4 if len(slots) <= 200 else 1
-        filled = _best_balance(starts, *problem, groupings, s_plate, rng)
+        near = apart = None
+        if separate:
+            near = _neighbours(slots)
+            apart = np.full(len(problem[1]), _APART / len(slots))
+            if None in entries:  # empty wells may touch
+                apart[problem[0][entries.index(None)]] = 0.0
+        starts = 8 if len(slots) <= 200 else 2 if len(slots) <= 400 else 1
+        filled = _best_balance(starts, *problem, groupings, s_plate, rng, near, apart)
     else:
         filled = np.arange(len(slots))
         for p in range(P):
             filled[s_plate == p] = rng.permutation(filled[s_plate == p])
-    where: dict[tuple[int, Well], int | str] = {slot: entries[k] for slot, k in zip(slots, filled)}
+    where: dict[tuple[int, Well], int | str] = {
+        slot: x for slot, k in zip(slots, filled) if (x := entries[k]) is not None
+    }
     where.update({(p, w): name for p in range(P) for w, name in fixed.items()})
 
     rows = []
@@ -837,6 +1021,63 @@ def _plates_per_group(
     return np.repeat(np.arange(len(sizes)), need)
 
 
+def _pack(
+    units: Sequence[tuple[Any, Any]],
+    group: np.ndarray,
+    capacity: int,
+    n_plates: int | None,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Whole ``(set, copy)`` units onto plates: ``(group of each plate, plate of each item)``.
+
+    Largest unit first, onto the plate with the fewest copies of that set, then the
+    emptiest. Plates are added until everything fits.
+    """
+    sizes = Counter(units)
+    groups: dict[Any, set[int]] = {}
+    for u, g in zip(units, group):
+        groups.setdefault(u, set()).add(int(g))
+    if any(len(g) > 1 for g in groups.values()):
+        raise ValueError("keep_together and plate_by contradict each other: a set has several "
+                         "plate_by settings")  # fmt: skip
+    if max(sizes.values()) > capacity:
+        raise ValueError(
+            f"a keep_together set needs {max(sizes.values())} wells, and a plate has {capacity} free"
+        )
+    load = np.bincount(group)
+    least = int(np.ceil(load / capacity).sum())
+    for P in range(least, len(sizes) + 1) if n_plates is None else [n_plates]:
+        if P < least or P > len(sizes):
+            break
+        plate_group = _plates_per_group(load, capacity, P, ())
+        used = np.zeros(P, dtype=int)
+        copies: Counter[tuple[Any, int]] = Counter()
+        where: dict[Any, int] = {}
+        todo = [list(sizes)[k] for k in rng.permutation(len(sizes))]
+        for u in sorted(todo, key=lambda u: -sizes[u]):
+            (g,) = groups[u]
+            fits = [
+                int(p)
+                for p in rng.permutation(np.flatnonzero(plate_group == g))
+                if used[p] + sizes[u] <= capacity
+            ]
+            if not fits:
+                break
+            p = min(fits, key=lambda p: (copies[u[0], p], used[p]))
+            where[u] = p
+            used[p] += sizes[u]
+            copies[u[0], p] += 1
+        if len(where) == len(sizes) and used.min() > 0:
+            shuffle = rng.permutation(P)
+            out = np.empty(P, dtype=int)
+            out[shuffle] = plate_group
+            return out, np.array([shuffle[where[u]] for u in units])
+    raise ValueError(
+        f"cannot share the keep_together sets over n_plates={n_plates} plates with {capacity} "
+        "free wells each; use another n_plates"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Analysis
 # ---------------------------------------------------------------------------
@@ -863,6 +1104,16 @@ def _position_matrix(
     }
     blocks, where, at = [], {}, 0
     for term in ("plate", *position):
+        if term == "surface":
+            u = 2 * idx[:, 1] / max(layout.shape[0] - 1, 1) - 1
+            v = 2 * idx[:, 2] / max(layout.shape[1] - 1, 1) - 1
+            S = np.column_stack([u, v, u * u, v * v, u * v])
+            if per_plate:
+                S = np.hstack([S * (idx[:, 0] == p)[:, None] for p in np.unique(idx[:, 0])])
+            blocks.append(S)
+            where[term] = slice(at, at + S.shape[1])
+            at += S.shape[1]
+            continue
         k = keys[term] + (1000 * idx[:, 0] if per_plate and term != "plate" else 0)
         levels, codes = np.unique(k, return_inverse=True)
         blocks.append(np.eye(len(levels))[codes])
@@ -947,6 +1198,31 @@ class PlateAnalysis:
             "p": float(2 * t_dist.sf(abs(t), self.df)),
         }
 
+    def comparisons(self, reference: Any, *, adjust: str = "holm") -> list[dict[str, Any]]:
+        """Every condition minus ``reference`` (a label), most significant first.
+
+        ``p_adjusted`` corrects for the number of comparisons: ``"holm"`` controls the
+        chance of any false hit, ``"bh"`` (Benjamini-Hochberg) the expected share of
+        false hits, which suits a screen; ``"none"`` leaves ``p`` as it is.
+        """
+        if adjust not in ("holm", "bh", "none"):
+            raise ValueError(f"adjust must be 'holm', 'bh' or 'none', got {adjust!r}")
+        rows = [
+            {"label": m["label"], **self.difference(m["label"], reference)}
+            for m in self.means
+            if m["label"] != reference
+        ]
+        rows.sort(key=lambda r: math.inf if math.isnan(r["p"]) else r["p"])
+        p = np.array([r["p"] for r in rows if not math.isnan(r["p"])])
+        k = len(p)
+        if adjust == "holm":
+            p = np.minimum(np.maximum.accumulate(p * np.arange(k, 0, -1)), 1.0)
+        elif adjust == "bh":
+            p = np.minimum.accumulate((p * k / np.arange(1, k + 1))[::-1])[::-1]
+        for i, r in enumerate(rows):
+            r["p_adjusted"] = float(p[i]) if i < k else math.nan
+        return rows
+
     def summary(self) -> str:
         lines = [self.anova.summary(), "", f"well-to-well SD {self.sigma:.4g} ({self.df} df)"]
         for m in self.plate_means:
@@ -1030,8 +1306,10 @@ def plate_analysis(
         wells. For designs with few or no replicates use a polynomial in the factors
         (``"quadratic"`` includes the two-factor interactions), or a callable that
         maps a row to ``{term: value}`` (without a constant).
-    position : sequence of ``"row"``, ``"column"``, ``"edge"``
+    position : sequence of ``"row"``, ``"column"``, ``"edge"``, ``"surface"``
         Position effects besides the plate itself, which is always included.
+        ``"surface"`` is a quadratic surface over the plate: 5 degrees of freedom for a
+        smooth gradient or bowl, where rows and columns take 18 on a 96-well plate.
     per_plate : bool, default True
         Give each plate its own position effects. False shares them over the plates,
         which saves degrees of freedom when the pattern comes from the instrument.

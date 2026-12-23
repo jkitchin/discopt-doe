@@ -38,7 +38,14 @@ code(
     r"""import matplotlib.pyplot as plt
 import numpy as np
 
-from discopt.doe import full_factorial_design, plate_analysis, plate_layout, z_prime"""
+from discopt.doe import (
+    dose_response,
+    full_factorial_design,
+    normalize_plates,
+    plate_analysis,
+    plate_layout,
+    plate_quality,
+)"""
 )
 
 md(
@@ -96,7 +103,7 @@ def reader(layout, value, noise=1.0):
 def signal(r):
     if r["role"] == "sample":
         return effect[r["catalyst"]]
-    return {"blank": 0.0, "pos": 25.0}[r["role"]]
+    return {"blank": 5.0, "pos": 30.0}[r["role"]]
 
 
 data = layout.with_response(reader(layout, signal))
@@ -109,13 +116,12 @@ code(
 for name, result in {"ignoring position": naive, "adjusted": fit}.items():
     d = result.difference(7, 1)  # condition numbers: G is 7, A is 1
     print(f"{name:>18}: G - A = {d['difference']:.2f} +/- {d['se']:.2f}, p = {d['p']:.3f}")
-print("Z' per plate:", z_prime(data, positive="pos", negative="blank"))"""
+print({k: round(v, 2) for k, v in plate_quality(data, positive="pos", negative="blank")[0].items()})"""
 )
 
 md(
     r"""Both analyses are fair, because the layout is balanced, but the unadjusted one
-carries the position effects as noise, and its standard error is almost twice as large.
-(Even so, 12 wells each are too few to be sure of a difference of one noise SD.) Z' {cite:p}`Zhang1999-zfactor` is computed from
+carries the position effects as noise, and its standard error is almost twice as large. Z' {cite:p}`Zhang1999-zfactor` is computed from
 the raw controls, so it includes the position effects.
 
 The corrected readings are in the returned layout:"""
@@ -188,10 +194,65 @@ md(
 hundreds of wells. Treating each well as a replicate would mistake the ordinary
 differences between plates for a temperature effect.
 
-## Volumes for a liquid handler
+## Dose-response curves
+
+`keep_together` puts all doses of a compound on one plate, and `spread_copies` (the default)
+puts its replicates on different plates. `dose_response` fits the curves and the position
+effects in one problem, so the limits of the EC50 include the uncertainty of the correction."""
+)
+
+code(
+    r"""doses = [0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30]
+runs = [{"compound": c, "dose": d} for c in ["K1", "K2", "K3", "K4", "K5", "K6"] for d in doses]
+curves = plate_layout(
+    runs, replicates=2, n_plates=2, keep_together="compound",
+    controls={"dmso": 8, "kill": 8}, seed=0,
+)
+true_ec50 = dict(zip(["K1", "K2", "K3", "K4", "K5", "K6"], [0.1, 0.2, 0.5, 1, 2, 5]))
+
+
+def inhibition(r):
+    if r["role"] != "sample":
+        return {"dmso": 100.0, "kill": 0.0}[r["role"]]
+    return 100 / (1 + r["dose"] / true_ec50[r["compound"]])
+
+
+curves = curves.with_response(reader(curves, inhibition, noise=3))
+result = dose_response(
+    curves, dose="dose", group="compound", shared=["bottom", "top"],
+    use_controls={"dmso": "bottom", "kill": "top"},
+)
+print("true EC50:", true_ec50)
+print(result)"""
+)
+
+md(
+    r"""## Screens
+
+For a primary screen, with one well per compound and mostly inactive compounds,
+`normalize_plates` offers the usual scales, including the B-score
+{cite:p}`Brideau2003-bscore`. Files from a plate reader come in through `read_plates`."""
+)
+
+code(
+    r"""library = plate_layout([{"compound": k} for k in range(80)], controls={"dmso": 16}, seed=0)
+active = {7, 33, 61}
+library = library.with_response(
+    reader(library, lambda r: 100.0 - 8 * (r["compound"] in active), noise=1)
+)
+scored = normalize_plates(library, method="bscore")
+samples = [r for r in scored.rows if r["role"] == "sample"]
+for r in sorted(samples, key=lambda r: r["y_bscore"])[:5]:
+    print(r["compound"], r["well"], round(r["y_bscore"], 1))"""
+)
+
+md(
+    r"""## Volumes for a liquid handler
 
 When the factors are volumes, `worklist` lists the transfers, tops every well up to a
-total, and refuses volumes that the instrument cannot dispense."""
+total, and refuses volumes that the instrument cannot dispense. When the factors are final
+concentrations, pass the concentration of each stock instead, as in
+`stocks={"drug": [0.1, 10]}`; each well then uses the strongest stock it can."""
 )
 
 code(
@@ -212,7 +273,10 @@ md(
 * Row and column effects are additive. For a bias that scales the signal, analyse the
   logarithm.
 * A full 96-well plate spends 18 degrees of freedom on rows and columns. With few wells
-  use `position=("edge",)`, or share the pattern over plates with `per_plate=False`.
+  use `position=("surface",)`, a smooth surface with 5, or share the pattern over plates with
+  `per_plate=False`.
+* Keeping replicates apart is a preference, not a guarantee; `layout.neighbour_pairs()` counts
+  the exceptions. PLAID {cite:p}`Francisco2023-plaid` enforces such rules by constraint programming.
 * Repeated reads of one well are not replicates. Summarize each well first (a rate, an
   end point) and analyse that.
 """

@@ -267,7 +267,7 @@ def test_worklist():
         lay.worklist(["A", "B"], fill="water", total=20)
     with pytest.raises(ValueError, match="not factors"):
         lay.worklist(["C"])
-    with pytest.raises(ValueError, match="go together"):
+    with pytest.raises(ValueError, match="total needs fill"):
         lay.worklist(["A"], total=5)
 
 
@@ -424,3 +424,118 @@ def test_z_prime():
     assert z_prime(_with(lay, y), positive="pos", negative="neg") == {1: pytest.approx(0.4)}
     with pytest.raises(ValueError, match="not a control"):
         z_prime(_with(lay, y), positive="pos", negative="blank")
+
+
+# ---------------------------------------------------------------- placement options
+
+
+def test_replicates_do_not_touch():
+    lay = plate_layout(
+        [{"t": i} for i in range(20)], replicates=4, controls={"neg": 8, "pos": 8}, seed=0
+    )
+    assert lay.neighbour_pairs() == 0
+    loose = [
+        plate_layout(EIGHT, replicates=12, balance=False, seed=s).neighbour_pairs()
+        for s in range(5)
+    ]
+    assert plate_layout(EIGHT, replicates=12, seed=0).neighbour_pairs() <= 3 < min(loose)
+
+
+def test_neighbour_pairs_counts_each_pair_once():
+    rows = [
+        {"plate": 1, "well": w, "row": w[0], "column": int(w[1]), "role": "sample",
+         "condition": c, "run": 0, "a": c}
+        for w, c in (("A1", 1), ("A2", 1), ("B1", 2), ("B2", 1), ("B3", 1))
+    ]  # fmt: skip
+    # A1-A2, A1-B2, A2-B2, A2-B3, B2-B3
+    assert PlateLayout(rows, ("a",), (2, 3), 1).neighbour_pairs() == 5
+
+
+def test_edge_rings_and_spread_empty_wells():
+    lay = plate_layout(EIGHT, replicates=4, exclude="edge:2", seed=0)
+    assert len(lay.excluded) == 96 - 4 * 8
+    lay = plate_layout(EIGHT, replicates=9, empty="spread", seed=0)
+    rows = Counter(w[0] for _, w in lay.empty_wells)
+    assert len(rows) == 8 and set(rows.values()) <= {2, 3, 4}
+    with pytest.raises(ValueError, match="empty must be"):
+        plate_layout(EIGHT, empty="corner")
+
+
+def test_keep_together():
+    runs = [{"compound": c, "dose": d} for c in range(20) for d in (1, 3, 10, 30, 100, 300)]
+    lay = plate_layout(runs, replicates=2, keep_together="compound", exclude="edge", seed=0)
+    where: dict[tuple, Counter] = {}
+    for r in lay.rows:
+        where.setdefault((r["compound"], r["plate"]), Counter())[r["dose"]] += 1
+    assert len(where) == 40 and lay.n_plates >= 4  # each copy of a curve is on its own plate
+    assert all(c == dict.fromkeys((1, 3, 10, 30, 100, 300), 1) for c in where.values())
+
+    lay = plate_layout(
+        runs, replicates=2, keep_together="compound", spread_copies=False, exclude="edge", seed=0
+    )
+    assert all(len({r["plate"] for r in lay.rows if r["compound"] == c}) == 1 for c in range(20))
+    with pytest.raises(ValueError, match="needs 12 wells"):
+        plate_layout(runs, replicates=2, keep_together="compound", spread_copies=False, wells=6)
+    with pytest.raises(ValueError, match="contradict"):
+        plate_layout(runs, keep_together="compound", plate_by="dose")
+    with pytest.raises(ValueError, match="cannot share"):
+        plate_layout(runs, keep_together="compound", n_plates=1)
+
+
+def test_surface_removes_a_bowl():
+    lay = plate_layout(EIGHT, replicates=12, seed=0)
+    y = []
+    for r in lay.rows:
+        _, i, j = lay._index(r)
+        y.append(0.2 * (i - 3) ** 2 + 0.1 * (j - 5) ** 2 + 0.05 * i * j + (r["trt"] == "h"))
+    fit = plate_analysis(_with(lay, y), position="surface")
+    assert fit.sigma < 1e-6 and fit.df == 96 - 1 - 7 - 5
+    assert fit.difference(8, 1)["difference"] == pytest.approx(1)
+
+
+def test_comparisons_adjust_for_multiplicity():
+    lay = plate_layout(EIGHT, replicates=6, controls={"ref": 6}, seed=0)
+    y = np.random.default_rng(0).normal(size=54) + [2.0 * (r["trt"] == "c") for r in lay.rows]
+    fit = plate_analysis(_with(lay, y), position=(), use_controls="ref")
+    raw = [r["p"] for r in fit.comparisons("ref", adjust="none")]
+    assert raw == sorted(raw) and len(raw) == 8
+    holm = [r["p_adjusted"] for r in fit.comparisons("ref")]
+    assert holm[0] == pytest.approx(min(1, 8 * raw[0]))
+    assert holm == sorted(holm)
+    from scipy.stats import false_discovery_control
+
+    bh = [r["p_adjusted"] for r in fit.comparisons("ref", adjust="bh")]
+    assert bh == pytest.approx(list(false_discovery_control(raw)))
+    with pytest.raises(ValueError, match="adjust must be"):
+        fit.comparisons("ref", adjust="tukey")
+
+
+def test_worklist_from_stocks():
+    runs = [{"drug": c} for c in (0.0, 0.001, 0.1, 10.0)]
+    lay = plate_layout(runs, wells=24, controls={"pos": 1, "neg": 1}, seed=0)
+    work = lay.worklist(
+        stocks={"drug": [0.1, 1000]}, fill="buffer", total=100, min_volume=1,
+        control_settings={"pos": {"drug": 100}, "neg": {}},
+    )  # fmt: skip
+    got = {}
+    names = {r["well"]: r["drug"] if r["role"] == "sample" else r["role"] for r in lay.rows}
+    for w in work:
+        got.setdefault(names[w["well"]], {})[w["source"]] = pytest.approx(w["volume"])
+    assert got[0.0] == got["neg"] == {"buffer": 100}
+    assert got[0.001] == {"drug 0.1": 1, "buffer": 99}
+    assert got[10.0] == {"drug 1000": 1, "buffer": 99}
+    assert got["pos"] == {"drug 1000": 10, "buffer": 90}
+    assert got[0.1] == {"drug 0.1": 100}
+    with pytest.raises(ValueError, match="cannot be dispensed"):
+        lay.worklist(stocks={"drug": 1000}, total=100, min_volume=1)
+    with pytest.raises(ValueError, match="over the total"):
+        lay.worklist(stocks={"drug": 5}, total=100)
+    with pytest.raises(ValueError, match="need total"):
+        lay.worklist(stocks={"drug": 5})
+
+
+def test_plot():
+    pytest.importorskip("matplotlib").use("Agg")
+    lay = plate_layout(EIGHT, wells=24, replicates=2, seed=0)
+    assert "plate 1" in lay.plot().get_title()
+    assert lay.with_response(np.ones((4, 6))).plot("y").figure is not None

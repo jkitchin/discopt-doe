@@ -18,7 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or a polynomial model, and returns adjusted means, comparisons and corrected
   readings. Factors that are constant on a plate are tested between plates.
   `z_prime` gives the Z'-factor of each plate from two controls.
-- A notebook, *Designs on well plates*.
+- `plate_layout` also keeps replicates and controls from touching (`separate`), keeps a
+  dose series on one plate (`keep_together`, `spread_copies`), leaves a border of any
+  width empty (`exclude="edge:2"`) and can spread empty wells (`empty="spread"`).
+  `plate_analysis` accepts a smooth `position=("surface",)`, and `comparisons` tests every
+  condition against a control with Holm or Benjamini-Hochberg correction. Worklists
+  compute volumes from stock concentrations.
+- Assay tools: `read_plates` reads plate-shaped files and most reader exports,
+  `normalize_plates` computes percent of control, percent inhibition, z-scores and
+  B-scores, `plate_quality` reports Z', SSMD and related measures, and `dose_response`
+  fits four-parameter logistic curves together with the position effects.
+- A notebook, *Designs on well plates*, and `benchmarks/plate_layouts`, which compares
+  layouts and lists what other plate tools offer.
 - Constraints on the runs, stated as data (#97). `constraints=[...]` takes three kinds:
   - `Limit("3*A + 12*B", upper=50)` bounds a known function of the settings, per run
     or, with `over="batch"`, as a total over the runs designed together.
