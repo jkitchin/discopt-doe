@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 pytestmark = pytest.mark.smoke
@@ -540,3 +541,159 @@ def test_app_shows_analysis_notes(monkeypatch, tmp_path: Path) -> None:
     assert not at.exception, [str(e) for e in at.exception]
     assert any("least-squares adjusted" in m.value for m in at.markdown)
     assert any("not orthogonal" in w.value for w in at.warning)
+
+
+# ──────────────────────────────────────────────────────────────────
+# The well-plate panel
+# ──────────────────────────────────────────────────────────────────
+
+
+def _plate_app(tmp_path: Path, monkeypatch, n: int = 12):
+    """A response-surface workbook with `n` pending runs, opened in the app."""
+    pytest.importorskip("streamlit.testing.v1")
+    from discopt.doe.cli import NewParams, do_new
+    from streamlit.testing.v1 import AppTest
+
+    wb_path = tmp_path / "plates.xlsx"
+    do_new(
+        NewParams(
+            output=wb_path,
+            n=n,
+            inputs=[("T", 20.0, 60.0), ("conc", 0.1, 10.0)],
+            response_name="y",
+            measurement_error=0.5,
+            criterion="determinant",
+            seed=0,
+            n_starts=3,
+            template="response-surface-2d",
+        )
+    )
+    monkeypatch.setenv("DISCOPT_DOE_WORKBOOK", str(wb_path))
+    app_path = importlib.util.find_spec("discopt.doe.gui.app").origin
+    at = AppTest.from_file(str(app_path), default_timeout=180)
+    at.run()
+    return at, wb_path
+
+
+def _widget(seq, label):
+    return next(w for w in seq if w.label == label)
+
+
+def _place(at, controls: str = "blank:4; ref:4", replicates: int = 4, exclude: str = "edge"):
+    _widget(at.number_input, "Replicates").set_value(replicates)
+    _widget(at.text_area, "Controls").set_value(controls)
+    _widget(at.text_input, "Leave empty").set_value(exclude).run()
+    _widget(at.button, "Place on plates").click().run()
+    return at
+
+
+def _fill_readings(layout_path: Path, response: str = "y") -> None:
+    """Readings with a row gradient, as if the plate reader had written them."""
+    from discopt.doe.plate import PlateLayout
+
+    layout = PlateLayout.load(layout_path)
+    rng = np.random.default_rng(0)
+    values = {}
+    for r in layout.rows:
+        if r["role"] == "blank":
+            signal = 5.0
+        elif r["role"] == "ref":
+            signal = 80.0
+        else:
+            signal = 100 - 0.05 * (r["T"] - 45) ** 2 - 2 * (r["conc"] - 6) ** 2
+        values[r["well"]] = signal + 0.4 * (ord(r["row"]) - 66) + rng.normal(0, 1)
+    layout.with_response(values, response).save(layout_path)
+
+
+def test_gui_places_the_pending_runs_on_plates(tmp_path: Path, monkeypatch) -> None:
+    at, wb_path = _plate_app(tmp_path, monkeypatch)
+    assert "Place on plates" in {b.label for b in at.button}
+    # Nothing downstream is offered until the runs have been placed.
+    assert any("Place the runs on plates first" in i.value for i in at.info)
+
+    _place(at)
+    assert not at.exception, [str(e) for e in at.exception]
+    assert not at.error, [e.value for e in at.error]
+
+    layout_path = tmp_path / "plates.plate.json"
+    assert layout_path.is_file()
+    from discopt.doe.plate import PlateLayout
+
+    layout = PlateLayout.load(layout_path)
+    assert len(layout) == 12 * 4 + 8
+    assert layout.excluded  # the edge
+    assert layout.neighbour_pairs() == 0
+    metrics = {m.label: m.value for m in at.metric}
+    assert metrics["Wells"] == str(len(layout))
+    assert metrics["Plates"] == "1"
+    assert {"Download layout (JSON)", "Download wells (CSV)"} <= {
+        d.label for d in at.get("download_button")
+    }
+    # The map names the controls rather than showing them as empty wells.
+    from discopt.doe.gui.app import _plate_map_df
+
+    cells = set(_plate_map_df(layout, "condition", 1).to_numpy().ravel())
+    assert {"blank", "ref", ""} <= cells
+
+
+def test_gui_plate_panel_reports_a_bad_control(tmp_path: Path, monkeypatch) -> None:
+    at, _ = _plate_app(tmp_path, monkeypatch)
+    _place(at, controls="blank")
+    assert not at.exception, [str(e) for e in at.exception]
+    assert any("NAME:COUNT" in e.value for e in at.error)
+    assert not (tmp_path / "plates.plate.json").exists()
+
+
+def test_gui_builds_a_worklist(tmp_path: Path, monkeypatch) -> None:
+    at, _ = _plate_app(tmp_path, monkeypatch)
+    _place(at)
+    _widget(at.text_area, "Stock concentrations").set_value("conc=100")
+    _widget(at.text_input, "Fill source").set_value("buffer")
+    _widget(at.number_input, "Total volume").set_value(200.0)
+    _widget(at.text_area, "What the controls contain").set_value("ref.conc=5").run()
+    _widget(at.button, "Build worklist").click().run()
+    assert not at.exception, [str(e) for e in at.exception]
+    assert not at.error, [e.value for e in at.error]
+    assert any("transfers" in s.value for s in at.success)
+    assert "Download worklist (CSV)" in {d.label for d in at.get("download_button")}
+
+
+def test_gui_analyses_plate_readings(tmp_path: Path, monkeypatch) -> None:
+    at, _ = _plate_app(tmp_path, monkeypatch)
+    _place(at)
+    _fill_readings(tmp_path / "plates.plate.json")
+    at.run()  # the layout on disk now holds the readings
+
+    _widget(at.multiselect, "Compare controls too").set_value(["ref"]).run()
+    _widget(at.selectbox, "Compare every condition with").set_value("ref")
+    _widget(at.selectbox, "Normalize").set_value("percent_control")
+    _widget(at.selectbox, "Positive control").set_value("blank")
+    _widget(at.selectbox, "Negative control").set_value("ref").run()
+    _widget(at.button, "Analyse readings").click().run()
+
+    assert not at.exception, [str(e) for e in at.exception]
+    assert not at.error, [e.value for e in at.error]
+    metrics = {m.label: m.value for m in at.metric}
+    # The row gradient goes into the row effects, not the residual.
+    assert 0.5 < float(metrics["Well-to-well SD"]) < 1.6
+    assert int(metrics["Residual df"]) > 10
+    headings = {m.value for m in at.markdown if m.value.startswith("**")}
+    assert "**ANOVA**" in headings
+    assert "**Position-adjusted means**" in headings
+    assert "**Against ref** (holm-adjusted)" in headings
+    assert "**Assay quality**" in headings
+
+    # The analysis writes its columns back, so the map can show them next.
+    at.run()
+    assert {"y", "y_corrected", "y_percent_control"} <= set(_widget(at.selectbox, "Column").options)
+
+
+def test_gui_plate_tables_survive_mixed_labels() -> None:
+    """A control's label is text where a condition's is a number; Arrow needs one type."""
+    from discopt.doe.gui.app import _plate_df
+
+    df = _plate_df([{"label": 1, "mean": 2.0}, {"label": "ref", "mean": 3.0}])
+    assert list(df["label"]) == ["1", "ref"]
+    assert df["mean"].dtype.kind == "f"
+    untouched = _plate_df([{"label": 1, "se": None}, {"label": 2, "se": 0.5}])
+    assert list(untouched["label"]) == [1, 2]

@@ -48,7 +48,7 @@ designs in detail). Read the relevant section before acting on those topics.
   discopt doe plate layout c.xlsx --control blank:8 --exclude edge  # put the pending runs on well plates
   discopt doe plate worklist c.plate.json --stock drug=10 --fill buffer --total 200
   discopt doe plate analyze c.plate.json --readings reader.csv --compare "drug=0" --quality
-  discopt doe gui c.xlsx                       # Streamlit GUI (needs discopt-doe[gui])
+  discopt doe gui c.xlsx                       # Streamlit GUI (plate panel included; needs discopt-doe[gui])
   ```
   Mixed-level fractions and Taguchi robust designs are templates too
   (`new generalized-subset`, `new orthogonal-array`, `new taguchi`; Python

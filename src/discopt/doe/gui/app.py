@@ -13,6 +13,7 @@ fit results, or a workbook that was edited in Excel underneath us.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -29,12 +30,18 @@ from discopt.doe.cli import (
     ExtendParams,
     NewParams,
     OptimizeParams,
+    PlateAnalyzeParams,
+    PlateLayoutParams,
+    PlateWorklistParams,
     _design_row,
     do_add_factor,
     do_extend,
     do_fit,
     do_new,
     do_optimize,
+    do_plate_analyze,
+    do_plate_layout,
+    do_plate_worklist,
     do_shift,
     do_status,
 )
@@ -1534,6 +1541,7 @@ def _main_pane() -> None:
         _extend_panel(path, status)
         if template == "doehlert":
             _doehlert_panel(path, status)
+    _plate_panel(path, status)
     _history_panel(path)
     _download_panel(path)
 
@@ -2845,6 +2853,542 @@ def _download_panel(path: str) -> None:
         data=p.read_bytes(),
         file_name=p.name,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+# ──────────────────────────────────────────────────────────────────
+# Well plates
+# ──────────────────────────────────────────────────────────────────
+
+_PLATE_SIZES = [6, 12, 24, 48, 96, 384, 1536]
+_CONTROL_HELP = (
+    "One per line, or separated by ';'. `blank:8` spreads 8 control wells over every "
+    "plate with the samples; `pos:A1,H12` fixes the wells, which makes the control share "
+    "that position's bias, so prefer a count unless the instrument needs fixed wells."
+)
+
+
+def _plate_path(path: str) -> Path:
+    """Where the layout for this workbook lives, as the CLI writes it."""
+    return Path(path).with_suffix(".plate.json")
+
+
+def _plate_items(text: str) -> list[str]:
+    """Split a textarea into items on newlines and semicolons, keeping commas."""
+    out: list[str] = []
+    for line in str(text or "").replace(";", "\n").splitlines():
+        if line.strip():
+            out.append(line.strip())
+    return out
+
+
+def _plate_load(path: str) -> Any:
+    """The layout saved beside this workbook, or None."""
+    from discopt.doe.plate import PlateLayout
+
+    layout_path = _plate_path(path)
+    if not layout_path.is_file():
+        return None
+    try:
+        return PlateLayout.load(layout_path)
+    except (ValueError, KeyError, TypeError, OSError):
+        return None
+
+
+def _plate_map_df(layout: Any, column: str, plate: int) -> pd.DataFrame:
+    """The plate as a table, row letters down the side and well numbers across."""
+    from discopt.doe.plate import SAMPLE, _row_name
+
+    grid = layout.grid(column, plate)
+    roles = layout.grid("role", plate)
+
+    def cell(value: Any, role: Any) -> str:
+        # Every cell is text: one column of a plate map holds condition numbers and
+        # control names together, which no single Arrow type can carry.
+        if role is None:
+            return ""
+        if role != SAMPLE:
+            return str(role)
+        if value is None:
+            return "?"
+        return f"{value:.4g}" if isinstance(value, float) else str(value)
+
+    rows = {
+        _row_name(i): {str(j + 1): cell(v, r) for j, (v, r) in enumerate(zip(line, role_line))}
+        for i, (line, role_line) in enumerate(zip(grid, roles))
+    }
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def _plate_df(rows: Any) -> pd.DataFrame:
+    """A table of plate results that Arrow can carry.
+
+    A condition label is a number, a control's is its name, and both land in one
+    column once a control is compared with the conditions; Arrow refuses the mixture,
+    so any column of mixed types becomes text.
+    """
+    df = pd.DataFrame(rows)
+    for name in df.columns:
+        if df[name].dtype != object:
+            continue
+        kinds = {type(v) for v in df[name] if v is not None}
+        if len(kinds) > 1:
+            df[name] = df[name].map(lambda v: "" if v is None else str(v))
+    return df
+
+
+def _plate_chart(layout: Any, column: str, plate: int) -> Any:
+    """A heat map of one column, controls labelled."""
+    import altair as alt
+
+    from discopt.doe.plate import SAMPLE
+
+    rows = [r for r in layout.rows if r["plate"] == plate]
+    numeric = [r for r in rows if r["role"] == SAMPLE and isinstance(r.get(column), (int, float))]
+    df = pd.DataFrame(
+        [
+            {
+                "row": r["row"],
+                "column": int(r["column"]),
+                "well": r["well"],
+                "role": r["role"],
+                column: r.get(column),
+                "label": "" if r["role"] == SAMPLE else str(r["role"]),
+            }
+            for r in rows
+        ]
+    )
+    if df.empty:
+        return None
+    order = sorted(df["row"].unique(), key=lambda x: (len(x), x))
+    base = alt.Chart(df).encode(
+        x=alt.X("column:O", title=None, axis=alt.Axis(orient="top")),
+        y=alt.Y("row:O", title=None, sort=order),
+    )
+    encoding = (
+        alt.Color(f"{column}:Q", title=column, scale=alt.Scale(scheme="viridis"))
+        if numeric
+        else alt.Color(f"{column}:N", title=column)
+    )
+    cells = base.mark_rect(stroke="white", strokeWidth=1).encode(
+        color=encoding,
+        tooltip=["well", "role", alt.Tooltip(f"{column}:N", title=column)],
+    )
+    text = base.mark_text(fontSize=9, color="black").encode(text="label:N")
+    return (cells + text).properties(height=28 * len(order) + 40)
+
+
+def _plate_panel(path: str, status: dict[str, Any]) -> None:
+    """Place the runs on well plates, build a worklist, read the plates back."""
+    if not (status.get("n_completed") or status.get("n_pending")):
+        return
+    layout = _plate_load(path)
+    header = "Well plates"
+    if layout is not None:
+        header += f" ({len(layout)} wells on {layout.n_plates} plate"
+        header += "s)" if layout.n_plates > 1 else ")"
+    with st.expander(header, expanded=False):
+        st.caption(
+            "Assign the runs to wells balanced over plates, rows, columns and the edge, "
+            "then read the plates back with the position effects removed. The layout is "
+            f"saved as `{_plate_path(path).name}`, so the readings can arrive later."
+        )
+        tabs = st.tabs(["Lay out", "Worklist", "Readings"])
+        with tabs[0]:
+            _plate_layout_tab(path, status)
+        with tabs[1]:
+            _plate_worklist_tab(path)
+        with tabs[2]:
+            _plate_readings_tab(path)
+
+
+def _plate_layout_tab(path: str, status: dict[str, Any]) -> None:
+    n_pending = int(status.get("n_pending") or 0)
+    n_completed = int(status.get("n_completed") or 0)
+    sources = {
+        f"pending ({n_pending})": "pending",
+        f"completed ({n_completed})": "completed",
+        f"all ({n_pending + n_completed})": "all",
+    }
+    labels = [k for k, v in sources.items() if v == "all" or int(k.split("(")[1][:-1]) > 0]
+    col1, col2, col3 = st.columns(3)
+    which = sources[
+        col1.selectbox(
+            "Runs to place",
+            labels,
+            index=0,
+            help="Which runs of the workbook go on the plates. Responses are left out.",
+        )
+    ]
+    wells = int(col2.selectbox("Wells per plate", _PLATE_SIZES, index=_PLATE_SIZES.index(96)))
+    replicates = int(
+        col3.number_input(
+            "Replicates",
+            min_value=1,
+            value=1,
+            help="Wells per run. Runs with equal settings count as replicates too.",
+        )
+    )
+
+    col4, col5, col6 = st.columns(3)
+    n_plates = int(
+        col4.number_input(
+            "Plates (0 = as few as possible)",
+            min_value=0,
+            value=0,
+            help="Wells are shared out evenly over this many plates.",
+        )
+    )
+    empty = col5.selectbox(
+        "Unused wells",
+        ["edge", "spread"],
+        help="Leave the edge empty first, or scatter the unused wells over the plate.",
+    )
+    seed = int(col6.number_input("Random seed", value=0, min_value=0, step=1))
+
+    controls = st.text_area("Controls", value="", height=80, help=_CONTROL_HELP)
+    col7, col8 = st.columns(2)
+    exclude = col7.text_input(
+        "Leave empty",
+        value="",
+        help="`edge`, `edge:2` (two rings), `A1`, a range `A1:B12`, a row `A`, a column `12`.",
+    )
+    columns = [s["name"] for s in status.get("input_specs") or []]
+    show = col8.selectbox(
+        "Show on the map",
+        ["condition", *columns],
+        index=0,
+        help="Which column the plate map colours.",
+    )
+    col9, col10 = st.columns(2)
+    plate_by = col9.multiselect(
+        "One value per plate",
+        columns,
+        help=(
+            "A factor set for the whole plate (an incubation temperature). Ask for at "
+            "least two plates per setting, or its effect cannot be told from the plates'."
+        ),
+    )
+    keep_together = col10.multiselect(
+        "Keep on one plate",
+        columns,
+        help="A column whose values must not be split over plates, e.g. a dose series.",
+    )
+    col11, col12, col13 = st.columns(3)
+    balance = col11.checkbox("Balance over positions", value=True)
+    separate = col12.checkbox("Keep replicates apart", value=True)
+    spread_copies = col13.checkbox(
+        "Spread the copies", value=True, help="With 'keep on one plate': copies on other plates."
+    )
+
+    existing = _plate_load(path)
+    if existing is not None:
+        held = [
+            c for c in existing.rows[0] if c.endswith("_corrected") or c.startswith(("y", "signal"))
+        ]
+        st.warning(
+            f"Placing the runs again replaces `{_plate_path(path).name}`"
+            + (f", and the readings it holds ({', '.join(held)})." if held else ".")
+        )
+    if st.button("Place on plates", type="primary"):
+        try:
+            with st.spinner("Balancing the layout..."):
+                out = do_plate_layout(
+                    PlateLayoutParams(
+                        runs=Path(path),
+                        which=which,
+                        output=_plate_path(path),
+                        show=show,
+                        wells=wells,
+                        replicates=replicates,
+                        controls=_plate_items(controls),
+                        exclude=_plate_items(exclude),
+                        n_plates=n_plates or None,
+                        plate_by=plate_by,
+                        keep_together=keep_together,
+                        spread_copies=spread_copies,
+                        empty=empty,
+                        balance=balance,
+                        separate=separate,
+                        seed=seed,
+                    )
+                )
+        except (DoEError, ValueError, TypeError, KeyError, OSError) as e:
+            st.error(str(e))
+            return
+        st.session_state["last_plate_layout"] = out
+        _flash(f"Placed {out['n_wells']} wells on {out['n_plates']} plate(s).", "success")
+        st.rerun()
+
+    layout = _plate_load(path)
+    if layout is None:
+        return
+    st.divider()
+    cols = st.columns(4)
+    _metric(cols[0], "Plates", layout.n_plates)
+    _metric(cols[1], "Wells", len(layout))
+    _metric(cols[2], "Touching replicates", layout.neighbour_pairs())
+    efficiency = layout.efficiency()
+    _metric(cols[3], "Efficiency", efficiency, fmt="{:.3f}")
+    st.caption(
+        "Efficiency is the precision kept when conditions are compared with plate, row "
+        "and column adjusted for; 1 is a layout that loses nothing to position."
+    )
+    choices = [c for c in ("condition", *layout.factors) if any(c in r for r in layout.rows)]
+    extra = [c for c in layout.rows[0] if c.endswith("_corrected") or c.startswith("y")]
+    col_a, col_b = st.columns(2)
+    column = col_a.selectbox("Column", [*choices, *extra], key="plate_map_column")
+    plate = int(
+        col_b.number_input(
+            "Plate", min_value=1, max_value=layout.n_plates, value=1, key="plate_map_plate"
+        )
+    )
+    chart = _plate_chart(layout, column, plate)
+    if chart is not None:
+        st.altair_chart(chart, width="stretch")
+    st.dataframe(_plate_map_df(layout, column, plate), width="stretch")
+    _plate_downloads(path, layout)
+
+
+def _plate_downloads(path: str, layout: Any) -> None:
+    import io
+
+    cols = st.columns(2)
+    cols[0].download_button(
+        "Download layout (JSON)",
+        data=_plate_path(path).read_bytes(),
+        file_name=_plate_path(path).name,
+        mime="application/json",
+    )
+    buffer = io.StringIO()
+    fields: list[str] = []
+    for row in layout.rows:
+        fields += [k for k in row if k not in fields]
+    writer = csv.DictWriter(buffer, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(layout.rows)
+    cols[1].download_button(
+        "Download wells (CSV)",
+        data=buffer.getvalue(),
+        file_name=f"{Path(path).stem}-wells.csv",
+        mime="text/csv",
+    )
+
+
+def _plate_worklist_tab(path: str) -> None:
+    layout = _plate_load(path)
+    if layout is None:
+        st.info("Place the runs on plates first.")
+        return
+    st.caption(
+        "One line per source and well, down the columns as a multichannel head moves. "
+        "Factors that are volumes are used as they are; factors that are final "
+        "concentrations need the concentration of their stock."
+    )
+    col1, col2 = st.columns(2)
+    volumes = col1.text_area(
+        "Volumes",
+        value="",
+        height=80,
+        help=(
+            "Factors whose value is already a volume, one per line as `cells` or "
+            "`cells=suspension` to name the source."
+        ),
+    )
+    stocks = col2.text_area(
+        "Stock concentrations",
+        value="",
+        height=80,
+        help=(
+            "Factors that are final concentrations, one per line as `drug=1000`, in the "
+            "factor's own unit. Several stocks (`drug=10,1000`): each well takes the "
+            "strongest whose volume it can dispense."
+        ),
+    )
+    col3, col4, col5, col6 = st.columns(4)
+    fill = col3.text_input("Fill source", value="", help="Brings every well up to the total.")
+    total = float(col4.number_input("Total volume", min_value=0.0, value=0.0, step=1.0))
+    min_volume = float(col5.number_input("Smallest transfer", min_value=0.0, value=0.0))
+    decimals = int(col6.number_input("Decimals", min_value=0, max_value=9, value=3))
+    control_settings = st.text_area(
+        "What the controls contain",
+        value="",
+        height=80,
+        help=(
+            "One per line as `pos.drug=100`, in the factor's units. A control that is not "
+            "listed gets no transfers."
+        ),
+    )
+    if not st.button("Build worklist", type="primary"):
+        return
+    try:
+        out = do_plate_worklist(
+            PlateWorklistParams(
+                layout=_plate_path(path),
+                volumes=_plate_items(volumes),
+                stocks=_plate_items(stocks),
+                fill=fill or None,
+                total=total or None,
+                min_volume=min_volume,
+                control_settings=_plate_items(control_settings),
+                decimals=decimals,
+            )
+        )
+    except (DoEError, ValueError, TypeError, KeyError) as e:
+        st.error(str(e))
+        return
+    df = pd.DataFrame(out["transfers"])
+    st.success(
+        f"{out['n_transfers']} transfers: "
+        + ", ".join(f"{k} {v:g}" for k, v in out["total_volume"].items())
+    )
+    st.dataframe(_plate_df(out["transfers"]), width="stretch", hide_index=True)
+    st.download_button(
+        "Download worklist (CSV)",
+        data=df.to_csv(index=False),
+        file_name=f"{Path(path).stem}-worklist.csv",
+        mime="text/csv",
+    )
+
+
+def _plate_readings_tab(path: str) -> None:
+    layout = _plate_load(path)
+    if layout is None:
+        st.info("Place the runs on plates first.")
+        return
+    st.caption(
+        "The conditions are fitted together with the plate, row and column effects, so a "
+        "gradient over the plate is not read as a response to the factors."
+    )
+    upload = st.file_uploader(
+        "Reader export",
+        type=["csv", "tsv", "txt"],
+        help=(
+            "A plate-shaped file: a line of well numbers 1, 2, 3, ... then lines that start "
+            "with the row letters. One table per plate, in plate order. It is saved beside "
+            "the workbook. Leave it empty to re-analyse readings the layout already holds."
+        ),
+    )
+    col1, col2, col3 = st.columns(3)
+    response = col1.text_input("Response name", value="y")
+    model = col2.selectbox(
+        "Model",
+        ["conditions", "linear", "quadratic"],
+        help=(
+            "**conditions** gives each condition its own mean and needs replicated wells. "
+            "An optimize batch has none: fit the factors with **linear** or **quadratic**."
+        ),
+    )
+    position = col3.multiselect(
+        "Position effects",
+        ["row", "column", "edge", "surface"],
+        default=["row", "column"],
+        help="`surface` is a smooth quadratic over the plate: 5 degrees of freedom, not 18.",
+    )
+    controls = list(layout.controls)
+    col4, col5 = st.columns(2)
+    use_controls = col4.multiselect(
+        "Compare controls too", controls, help="Treat a control as a condition of its own."
+    )
+    per_plate = col5.checkbox(
+        "Position effects per plate",
+        value=True,
+        help="Off shares one pattern over the plates, which saves degrees of freedom.",
+    )
+    labels = {}
+    for r in layout.rows:
+        if r["condition"] is not None and r["condition"] not in labels:
+            settings = ", ".join(f"{f}={r[f]}" for f in layout.factors if f in r)
+            labels[r["condition"]] = f"{r['condition']} ({settings})" if settings else ""
+    col6, col7 = st.columns(2)
+    compare = col6.selectbox(
+        "Compare every condition with",
+        ["(none)", *[labels[c] or str(c) for c in labels], *use_controls],
+        help="The reference the comparisons are against.",
+    )
+    adjust = col7.selectbox(
+        "Multiplicity correction",
+        ["holm", "bh", "none"],
+        help="`holm` controls the chance of any false hit, `bh` the share of them.",
+    )
+    col8, col9, col10 = st.columns(3)
+    normalize = col8.selectbox(
+        "Normalize",
+        ["(none)", "percent_control", "percent_inhibition", "zscore", "robust_zscore", "bscore"],
+    )
+    positive = col9.selectbox("Positive control", ["(none)", *controls])
+    negative = col10.selectbox("Negative control", ["(none)", *controls])
+    quality = st.checkbox("Report Z', SSMD and CVs", value=bool(controls))
+
+    if not st.button("Analyse readings", type="primary"):
+        return
+    readings_path: Path | None = None
+    if upload is not None:
+        readings_path = _plate_path(path).with_name(f"{Path(path).stem}-readings.csv")
+        readings_path.write_bytes(upload.getvalue())
+    try:
+        out = do_plate_analyze(
+            PlateAnalyzeParams(
+                layout=_plate_path(path),
+                readings=readings_path,
+                response=response or "y",
+                position=position,
+                per_plate=per_plate,
+                use_controls=use_controls,
+                compare=None if compare == "(none)" else compare.split(" (")[0],
+                adjust=adjust,
+                normalize=None if normalize == "(none)" else normalize,
+                positive=None if positive == "(none)" else positive,
+                negative=None if negative == "(none)" else negative,
+                quality=quality,
+                model=model,
+                save_layout=_plate_path(path),
+            )
+        )
+    except (DoEError, ValueError, TypeError, KeyError, OSError) as e:
+        st.error(str(e))
+        return
+    st.session_state["last_plate_analysis"] = out
+    cols = st.columns(3)
+    _metric(cols[0], "Well-to-well SD", out["sigma"], fmt="{:.4g}")
+    _metric(cols[1], "Residual df", out["df"])
+    _metric(cols[2], "Efficiency", out["efficiency"], fmt="{:.3f}")
+    if out["n_plates"] > 1 and not out["plates_removed"]:
+        st.warning(
+            "The plates share no condition, so their effects cannot be told apart from "
+            "the conditions and stay in the residual."
+        )
+    st.markdown("**ANOVA**")
+    st.dataframe(_plate_df(out["anova"]), width="stretch", hide_index=True)
+    if out["means"]:
+        st.markdown("**Position-adjusted means**")
+        st.dataframe(_plate_df(out["means"]), width="stretch", hide_index=True)
+    if out["coefficients"]:
+        st.markdown("**Coefficients**")
+        st.dataframe(_plate_df(out["coefficients"]), width="stretch", hide_index=True)
+    if out["plate_means"]:
+        st.markdown(f"**Plate means** ({', '.join(out['plate_level_factors'])})")
+        st.dataframe(_plate_df(out["plate_means"]), width="stretch", hide_index=True)
+    if out.get("comparisons"):
+        st.markdown(f"**Against {out['compare']}** ({out['adjust']}-adjusted)")
+        st.dataframe(_plate_df(out["comparisons"]), width="stretch", hide_index=True)
+    if out.get("quality"):
+        st.markdown("**Assay quality**")
+        st.dataframe(_plate_df(out["quality"]), width="stretch", hide_index=True)
+        st.caption(
+            "Z' over 0.5 is the usual bar for a screening assay; SSMD is the effect size "
+            "between the controls."
+        )
+    if out.get("extremes"):
+        st.markdown(f"**Lowest and highest {out['normalized_column']}**")
+        low = _plate_df(out["extremes"]["lowest"])
+        high = _plate_df(out["extremes"]["highest"])
+        pair = st.columns(2)
+        pair[0].dataframe(low, width="stretch", hide_index=True)
+        pair[1].dataframe(high, width="stretch", hide_index=True)
+    st.caption(
+        "The layout now holds the readings and the corrected values; pick them on the "
+        "**Lay out** tab to map them."
     )
 
 

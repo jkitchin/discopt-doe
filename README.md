@@ -238,6 +238,8 @@ discopt doe foldover screen.xlsx      # de-alias a 2-level screening design
 discopt doe shift dhl.xlsx -o next.xlsx --to-best max   # move a Doehlert design
 discopt doe add-factor dhl.xlsx -o big.xlsx --input S:10:30  # add a factor to one
 discopt doe optimize run.xlsx        # one active-learning round (optimize template)
+discopt doe plate layout run.xlsx --control blank:8 --exclude edge  # put the runs on well plates
+discopt doe plate analyze run.plate.json --readings reader.csv     # and read the plates back
 discopt doe gui run.xlsx              # Streamlit GUI (needs [gui] extra)
 ```
 

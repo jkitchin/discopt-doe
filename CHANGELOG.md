@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read back by the other two, so the readings can arrive days later.
 - `discopt doe optimize --batch-strategy auto|fantasy|thompson`, which is how a
   plate-sized batch is asked for from the command line.
+- A **Well plates** panel in the GUI, with the same three steps as tabs: place the runs
+  and see the plate map as a heat map, build the worklist, and upload the reader's export
+  to analyse it. The layout is saved beside the workbook, and the analysis writes its
+  corrected and normalized columns back so the map can show them.
 - A notebook, *Designs on well plates*, and `benchmarks/plate_layouts`, which measures
   layouts against those of `designit`, `blocksdesign` and `wellshuffled`, and lists what other
   plate tools offer.
