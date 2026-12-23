@@ -16,9 +16,11 @@ from typing import Any, Mapping, Sequence
 
 __all__ = [
     "PlateAnalyzeParams",
+    "PlateCurvesParams",
     "PlateLayoutParams",
     "PlateWorklistParams",
     "do_plate_analyze",
+    "do_plate_curves",
     "do_plate_layout",
     "do_plate_worklist",
 ]
@@ -72,8 +74,14 @@ def _read_runs_workbook(path: Path, which: str) -> tuple[list[dict[str, Any]], d
 
 
 def _runs_from(source: Path, which: str) -> tuple[list[dict[str, Any]], list[str] | None]:
-    """``(runs, the factor columns)``; the factors are None for a CSV, where every
-    column that is not bookkeeping counts."""
+    """``(runs, the factor columns)``.
+
+    The factors come back as None, which leaves them to :func:`~discopt.doe.plate_layout`:
+    every column that is left defines the condition. A workbook's own extra columns are
+    among them, because a run of the same settings with another compound is another
+    condition, whatever the workbook calls the column. Bookkeeping and the responses are
+    dropped first.
+    """
     source = Path(source)
     if not source.exists():
         raise _error(f"no such file: {source}")
@@ -82,7 +90,7 @@ def _runs_from(source: Path, which: str) -> tuple[list[dict[str, Any]], list[str
     if source.suffix.lower() in (".xlsx", ".xlsm"):
         rows, about = _read_runs_workbook(source, which)
         drop = {*_BOOKKEEPING, *about["responses"]}
-        return [{k: v for k, v in r.items() if k not in drop} for r in rows], about["inputs"]
+        return [{k: v for k, v in r.items() if k not in drop} for r in rows], None
     return _read_runs_csv(source), None
 
 
@@ -386,7 +394,7 @@ def _load_layout(path: Path | str) -> Any:
         raise _error(f"{path} is not a layout written by `discopt doe plate layout`: {e}") from e
 
 
-def _attach_readings(layout: Any, params: PlateAnalyzeParams) -> Any:
+def _attach_readings(layout: Any, params: Any) -> Any:
     """The layout with the readings from ``--readings``, if any were given."""
     from discopt.doe.assay import read_plates
 
@@ -566,3 +574,93 @@ def do_plate_analyze(params: PlateAnalyzeParams) -> dict[str, Any]:
     out["n_wells"] = len(layout)
     out["n_plates"] = layout.n_plates
     return out
+
+
+# ──────────────────────────────────────────────────────────────────
+# plate dose-response
+# ──────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class PlateCurvesParams:
+    """Inputs to :func:`do_plate_curves`.
+
+    The readings come from ``readings`` or from the layout itself, as for
+    :func:`do_plate_analyze`.
+    """
+
+    layout: Path
+    dose: str
+    readings: Path | None = None
+    tables: Sequence[str] = ()
+    response: str = "y"
+    group: Sequence[str] = ()
+    position: Sequence[str] = ("surface",)
+    per_plate: bool = True
+    share: Sequence[str] = ()
+    anchors: Sequence[str] | Mapping[str, str] = ()
+    confidence: float = 0.95
+    output: Path | None = None
+    save_layout: Path | None = None
+
+
+def _anchors(items: Sequence[str] | Mapping[str, str]) -> dict[str, str]:
+    """``["dmso=bottom", "kill=top"]`` as ``{"dmso": "bottom", "kill": "top"}``."""
+    if isinstance(items, Mapping):
+        return dict(items)
+    out: dict[str, str] = {}
+    for item in items or ():
+        control, sep, what = str(item).partition("=")
+        if not (sep and control.strip() and what.strip()):
+            raise _error(f"an anchor is CONTROL=bottom or CONTROL=top, got {item!r}")
+        out[control.strip()] = what.strip()
+    return out
+
+
+def do_plate_curves(params: PlateCurvesParams) -> dict[str, Any]:
+    """Fit a dose-response curve per group, with the position effects in the same fit."""
+    from discopt.doe.assay import dose_response
+
+    layout = _attach_readings(_load_layout(params.layout), params)
+    position = _names(params.position)
+    if position in (("none",), ("",)):
+        position = ()
+    share = _names(params.share)
+    anchors = _anchors(params.anchors)
+    try:
+        fit = dose_response(
+            layout,
+            params.response,
+            dose=params.dose,
+            group=_names(params.group),
+            position=position,
+            per_plate=bool(params.per_plate),
+            shared=share,
+            use_controls=anchors or None,
+            confidence=float(params.confidence),
+        )
+    except (ValueError, KeyError) as e:
+        raise _error(str(e)) from e
+
+    written: dict[str, str] = {}
+    if params.output:
+        _write_rows(Path(params.output), fit.curves)
+        written["csv"] = str(params.output)
+    if params.save_layout:
+        layout.save(params.save_layout)
+        written["layout"] = str(params.save_layout)
+    return {
+        "layout_path": str(params.layout),
+        "response": params.response,
+        "dose": fit.dose,
+        "group": list(fit.group),
+        "position": list(position),
+        "shared": list(share),
+        "anchors": anchors,
+        "confidence": float(params.confidence),
+        "sigma": fit.sigma,
+        "df": fit.df,
+        "curves": fit.curves,
+        "summary": fit.summary(),
+        "written": written,
+    }

@@ -45,9 +45,11 @@ from discopt.doe.templates import (
 from discopt.doe.anova import _effect_coded
 from discopt.doe.plate_commands import (
     PlateAnalyzeParams,
+    PlateCurvesParams,
     PlateLayoutParams,
     PlateWorklistParams,
     do_plate_analyze,
+    do_plate_curves,
     do_plate_layout,
     do_plate_worklist,
 )
@@ -6792,6 +6794,54 @@ def _cmd_plate_analyze(args) -> int:
     return 0
 
 
+def _cmd_plate_curves(args) -> int:
+    try:
+        out = do_plate_curves(
+            PlateCurvesParams(
+                layout=Path(args.layout),
+                dose=args.dose,
+                readings=args.readings,
+                tables=args.table or (),
+                response=args.response,
+                group=args.group or (),
+                position=args.position,
+                per_plate=not args.pooled_position,
+                share=args.share or (),
+                anchors=args.anchor or (),
+                confidence=float(args.confidence),
+                output=args.output,
+                save_layout=args.save_layout,
+            )
+        )
+    except (DoEError, FileNotFoundError, OSError, ValueError, TypeError, KeyError) as e:
+        return _fail(args, str(e))
+    if args.json:
+        print(_dump_json(out, indent=2, default=str))
+        return 0
+    print(f"residual SD {out['sigma']:.4g} ({out['df']} df)")
+    columns = [
+        *out["group"],
+        "ec50",
+        ("ec50_low", "low"),
+        ("ec50_high", "high"),
+        "hill",
+        "bottom",
+        "top",
+        "n",
+        "note",
+    ]
+    _print_table(out["curves"], columns)
+    print(
+        f"  EC50 in the units of {out['dose']}, with "
+        f"{out['confidence']:.0%} limits (symmetric in the logarithm)."
+    )
+    if any(c["note"] for c in out["curves"]):
+        print("  A note means the EC50 is not pinned down by the doses tested.")
+    for kind, path in out["written"].items():
+        print(f"wrote {kind}: {path}")
+    return 0
+
+
 def _cmd_gui(args) -> int:
     from discopt.doe.gui.launcher import launch
 
@@ -7775,6 +7825,80 @@ def add_subparser(subparsers) -> None:
     )
     _add_json(p_pa)
     p_pa.set_defaults(doe_func=_cmd_plate_analyze)
+
+    p_pc = plate_sub.add_parser(
+        "dose-response",
+        help="Fit a four-parameter logistic curve per compound.",
+        description=(
+            "Fit the curves and the position effects in one go, so a gradient over the "
+            "plate does not bend them. Reports each curve's EC50 with confidence limits, "
+            "its Hill slope and its asymptotes."
+        ),
+    )
+    p_pc.add_argument("layout", help="Layout JSON from `discopt doe plate layout`.")
+    p_pc.add_argument(
+        "--dose",
+        required=True,
+        metavar="FACTOR",
+        help="The factor that is the dose: zero or positive, in linear units, not its logarithm.",
+    )
+    p_pc.add_argument(
+        "--group",
+        action="append",
+        metavar="FACTOR",
+        help="A factor that identifies a curve, e.g. 'compound'. Repeatable.",
+    )
+    p_pc.add_argument(
+        "--readings",
+        help="A plate-shaped reader export; without it the layout must hold the readings.",
+    )
+    p_pc.add_argument(
+        "--table",
+        action="append",
+        help="Name of a table in --readings, one per plate, in plate order. Repeatable.",
+    )
+    p_pc.add_argument("--response", default="y", help="Name for the readings (default y).")
+    p_pc.add_argument(
+        "--position",
+        default="surface",
+        help=(
+            "Position effects: 'surface' (default, a smooth quadratic), 'row,column', "
+            "'edge', or 'none' for a shift per plate only."
+        ),
+    )
+    p_pc.add_argument(
+        "--pooled-position",
+        action="store_true",
+        help="One position pattern for all plates, rather than one per plate.",
+    )
+    p_pc.add_argument(
+        "--share",
+        action="append",
+        choices=("bottom", "top", "hill"),
+        help=(
+            "A parameter common to every curve. Sharing 'bottom' is natural when dose zero "
+            "is the same for all compounds. Repeatable."
+        ),
+    )
+    p_pc.add_argument(
+        "--anchor",
+        action="append",
+        metavar="CONTROL=bottom|top",
+        help=(
+            "A control that measures an asymptote, e.g. 'dmso=bottom'. The asymptote must "
+            "also be in --share. Repeatable."
+        ),
+    )
+    p_pc.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        help="Confidence level for the EC50 limits (default 0.95).",
+    )
+    p_pc.add_argument("-o", "--output", help="Write the curve table here as CSV.")
+    p_pc.add_argument("--save-layout", help="Write the layout with the readings back to JSON.")
+    _add_json(p_pc)
+    p_pc.set_defaults(doe_func=_cmd_plate_curves)
 
     p_gui = doe_sub.add_parser(
         "gui",

@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read back by the other two, so the readings can arrive days later.
 - `discopt doe optimize --batch-strategy auto|fantasy|thompson`, which is how a
   plate-sized batch is asked for from the command line.
+- `discopt doe plate dose-response`, and a fourth tab in the GUI panel: four-parameter
+  logistic curves per compound with the position effects in the same fit, each EC50 with
+  confidence limits, and a chart of the curves over the measured wells. Sharing the
+  asymptotes (`--share bottom --share top`), optionally anchored to controls
+  (`--anchor dmso=bottom`), pins down a curve whose top dose did not saturate.
 - A **Well plates** panel in the GUI, with the same three steps as tabs: place the runs
   and see the plate map as a heat map, build the worklist, and upload the reader's export
   to analyse it. The layout is saved beside the workbook, and the analysis writes its

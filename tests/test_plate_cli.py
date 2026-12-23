@@ -23,10 +23,12 @@ openpyxl = pytest.importorskip("openpyxl")
 from discopt.doe.cli import (  # noqa: E402
     DoEError,
     PlateAnalyzeParams,
+    PlateCurvesParams,
     PlateLayoutParams,
     PlateWorklistParams,
     add_subparser,
     do_plate_analyze,
+    do_plate_curves,
     do_plate_layout,
     do_plate_worklist,
 )
@@ -576,3 +578,213 @@ def test_cli_plate_rejects_an_unknown_strategy_and_model(tmp_path):
         _parse(["doe", "optimize", "x.xlsx", "--batch-strategy", "magic"])
     with pytest.raises(SystemExit):
         _parse(["doe", "plate", "analyze", "x.json", "--model", "cubic"])
+
+
+# ──────────────────────────────────────────────────────────────────
+# dose-response
+# ──────────────────────────────────────────────────────────────────
+
+
+def _dose_layout(tmp_path: Path, replicates: int = 2, controls=("dmso:8", "kill:8")) -> Path:
+    """Four compounds over a ten-point dose series, with controls."""
+    path = tmp_path / "doses.csv"
+    with path.open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["compound", "conc"])
+        for compound in "ABCD":
+            for dose in (0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100):
+                w.writerow([compound, dose])
+    out = do_plate_layout(
+        PlateLayoutParams(
+            runs=path,
+            replicates=replicates,
+            controls=list(controls),
+            keep_together=["compound"],
+            seed=0,
+        )
+    )
+    return Path(out["written"]["layout"])
+
+
+_EC50 = {"A": 0.05, "B": 0.5, "C": 5.0, "D": 50.0}
+
+
+def _dose_readings(layout_path: Path, path: Path, gradient: float = 6.0) -> Path:
+    """Readings from a 4PL curve per compound, plus a column gradient."""
+    layout = PlateLayout.load(layout_path)
+
+    def signal(row):
+        if row["role"] == "dmso":
+            return 100.0
+        if row["role"] == "kill":
+            return 5.0
+        x = float(row["conc"])
+        frac = 0.0 if x == 0 else 1 / (1 + (_EC50[row["compound"]] / x) ** 1.2)
+        return 100.0 + (5.0 - 100.0) * frac
+
+    rng = np.random.default_rng(3)
+    with path.open("w", newline="") as fh:
+        w = csv.writer(fh)
+        for p in range(layout.n_plates):
+            grid = [[""] * layout.shape[1] for _ in range(layout.shape[0])]
+            for r in layout.rows:
+                pp, i, j = layout._index(r)
+                if pp == p:
+                    bias = gradient * ((j - (layout.shape[1] - 1) / 2) / layout.shape[1]) ** 2
+                    grid[i][j] = round(signal(r) + bias + rng.normal(0, 2), 2)
+            w.writerow([f"plate {p + 1}", *range(1, layout.shape[1] + 1)])
+            for i, line in enumerate(grid):
+                w.writerow([chr(65 + i), *line])
+            w.writerow([])
+    return path
+
+
+def test_curves_recover_the_ec50_of_every_compound(tmp_path):
+    layout_path = _dose_layout(tmp_path)
+    readings = _dose_readings(layout_path, tmp_path / "read.csv")
+    out = do_plate_curves(
+        PlateCurvesParams(
+            layout=layout_path,
+            dose="conc",
+            group=["compound"],
+            readings=readings,
+            share=["bottom", "top"],
+            anchors=["dmso=bottom", "kill=top"],
+            output=tmp_path / "curves.csv",
+        )
+    )
+    assert out["sigma"] == pytest.approx(2.0, abs=0.6)  # the gradient is in the surface
+    assert [c["compound"] for c in out["curves"]] == list("ABCD")
+    covered = 0
+    for c in out["curves"]:
+        true = _EC50[c["compound"]]
+        assert c["ec50"] == pytest.approx(true, rel=0.2)
+        assert c["ec50_low"] < c["ec50"] < c["ec50_high"]
+        assert c["ec50_high"] / c["ec50_low"] < 1.5  # the doses pin every EC50 down
+        assert c["hill"] == pytest.approx(1.2, abs=0.3)
+        assert c["n"] == 20
+        assert not c["note"]
+        covered += c["ec50_low"] < true < c["ec50_high"]
+    assert covered >= 3  # a 95% interval misses now and then
+    # Shared asymptotes mean one bottom and one top for every curve.
+    assert len({c["bottom"] for c in out["curves"]}) == 1
+    assert len({c["top"] for c in out["curves"]}) == 1
+    written = list(csv.DictReader((tmp_path / "curves.csv").open()))
+    assert len(written) == 4 and "ec50" in written[0]
+
+
+def test_curves_widen_when_the_top_is_not_reached(tmp_path):
+    """Compound D's curve is cut off at the highest dose; unshared, it says so."""
+    layout_path = _dose_layout(tmp_path)
+    readings = _dose_readings(layout_path, tmp_path / "read.csv")
+    free = do_plate_curves(
+        PlateCurvesParams(layout=layout_path, dose="conc", group=["compound"], readings=readings)
+    )
+    shared = do_plate_curves(
+        PlateCurvesParams(
+            layout=layout_path,
+            dose="conc",
+            group=["compound"],
+            readings=readings,
+            share=["bottom", "top"],
+        )
+    )
+    d_free = next(c for c in free["curves"] if c["compound"] == "D")
+    d_shared = next(c for c in shared["curves"] if c["compound"] == "D")
+    span = lambda c: c["ec50_high"] / c["ec50_low"]  # noqa: E731
+    assert span(d_free) > 1.8 * span(d_shared)
+    assert span(d_shared) < 1.5
+
+
+def test_curves_use_the_layouts_own_readings_and_can_save_them(tmp_path):
+    layout_path = _dose_layout(tmp_path)
+    readings = _dose_readings(layout_path, tmp_path / "read.csv")
+    do_plate_curves(
+        PlateCurvesParams(
+            layout=layout_path,
+            dose="conc",
+            readings=readings,
+            save_layout=layout_path,
+        )
+    )
+    assert "y" in PlateLayout.load(layout_path).rows[0]
+    out = do_plate_curves(PlateCurvesParams(layout=layout_path, dose="conc"))
+    assert len(out["curves"]) == 1  # no group: one curve over every compound
+    assert out["group"] == []
+
+
+def test_curves_honour_the_confidence_level(tmp_path):
+    layout_path = _dose_layout(tmp_path)
+    readings = _dose_readings(layout_path, tmp_path / "read.csv")
+    kwargs = dict(layout=layout_path, dose="conc", group=["compound"], readings=readings)
+    narrow = do_plate_curves(PlateCurvesParams(**kwargs, confidence=0.5))["curves"][0]
+    wide = do_plate_curves(PlateCurvesParams(**kwargs, confidence=0.99))["curves"][0]
+    assert wide["ec50_low"] < narrow["ec50_low"]
+    assert wide["ec50_high"] > narrow["ec50_high"]
+    assert narrow["ec50"] == pytest.approx(wide["ec50"])
+
+
+@pytest.mark.parametrize(
+    "params, message",
+    [
+        (dict(dose="nope"), "are not in the layout"),
+        (dict(dose="conc", anchors=["dmso"]), "CONTROL=bottom"),
+        (dict(dose="conc", anchors=["dmso=bottom"]), "named in shared"),
+        (dict(dose="conc", share=["middle"]), "cannot share"),
+        (dict(dose="conc", position=["sideways"]), "unknown position term"),
+        (dict(dose="conc", confidence=1.0), "confidence must be between 0 and 1"),
+    ],
+)
+def test_curves_refuse_bad_inputs(tmp_path, params, message):
+    layout_path = _dose_layout(tmp_path)
+    readings = _dose_readings(layout_path, tmp_path / "read.csv")
+    with pytest.raises(DoEError, match=message):
+        do_plate_curves(PlateCurvesParams(layout=layout_path, readings=readings, **params))
+
+
+def test_cli_fits_curves_and_prints_them(tmp_path, capsys):
+    layout_path = _dose_layout(tmp_path)
+    readings = _dose_readings(layout_path, tmp_path / "read.csv")
+    args = _parse(
+        [
+            "doe",
+            "plate",
+            "dose-response",
+            str(layout_path),
+            "--dose",
+            "conc",
+            "--group",
+            "compound",
+            "--readings",
+            str(readings),
+            "--share",
+            "bottom",
+            "--share",
+            "top",
+            "--anchor",
+            "dmso=bottom",
+            "--anchor",
+            "kill=top",
+        ]
+    )
+    assert args.doe_func(args) == 0
+    printed = capsys.readouterr().out
+    assert "residual SD" in printed
+    assert "ec50" in printed and "hill" in printed
+    assert "95% limits" in printed
+
+    args = _parse(
+        [
+            "doe",
+            "plate",
+            "dose-response",
+            str(layout_path),
+            "--dose",
+            "sideways",
+            "--readings",
+            str(readings),
+            "--json",
+        ]
+    )
+    assert args.doe_func(args) == 1
+    assert "not in the layout" in json.loads(capsys.readouterr().out)["error"]

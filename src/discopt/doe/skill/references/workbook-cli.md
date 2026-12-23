@@ -128,7 +128,9 @@ discopt doe plate analyze c.plate.json --readings reader.csv --position surface 
 ```
 - `--runs-from pending|completed|all` chooses which runs of a workbook to place;
   pending is the default, so `optimize` then `plate layout` places the new batch.
-  Responses and bookkeeping columns are left out of the layout.
+  Responses and bookkeeping columns are left out; a workbook's own extra columns count
+  as part of the condition, since a run of the same settings with another compound is a
+  different well. `--factor` overrides the lot.
 - `--control NAME:COUNT` spreads the controls with the samples; `NAME:A1,H12` fixes
   wells, which makes them share that position's bias. Repeat the option per control.
 - `--exclude edge` (or `edge:2`, `A1`, `A1:B12`, a row `A`, a column `12`) leaves wells
@@ -140,6 +142,17 @@ discopt doe plate analyze c.plate.json --readings reader.csv --position surface 
   `--stock FACTOR=CONC[,CONC]` for final concentrations (several stocks: each well uses
   the strongest it can). `--decimals` (default 3) keeps the file readable; the fill
   volume is rounded too, so a well can miss its total by one step.
+```bash
+# 4. dose-response curves, if the design is a dose series
+discopt doe plate dose-response c.plate.json --dose conc --group compound \
+    --share bottom --share top --anchor dmso=bottom --anchor kill=top -o curves.csv
+```
+- `dose-response` reports each curve's EC50 with confidence limits, its Hill slope and its
+  asymptotes, fitted together with the position effects. `--share bottom --share top` pins down a
+  compound whose highest dose did not saturate: without it the EC50 limits of such a curve
+  widen by a factor of two or more, and a `note` column says so. `--anchor dmso=bottom`
+  uses a control to measure an asymptote, which also needs that asymptote in `--share`.
+  Doses are linear, not logarithms, and dose zero is allowed (it is the `bottom`).
 - `analyze` needs replicated wells for the default `--model conditions`. An optimize
   batch has none, so use `--model linear|quadratic`, which fits the factors instead.
 - `--compare` takes a condition's label or its settings (`"compound=A, dose=1"`); the

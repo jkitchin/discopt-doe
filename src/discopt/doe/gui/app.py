@@ -31,6 +31,7 @@ from discopt.doe.cli import (
     NewParams,
     OptimizeParams,
     PlateAnalyzeParams,
+    PlateCurvesParams,
     PlateLayoutParams,
     PlateWorklistParams,
     _design_row,
@@ -40,6 +41,7 @@ from discopt.doe.cli import (
     do_new,
     do_optimize,
     do_plate_analyze,
+    do_plate_curves,
     do_plate_layout,
     do_plate_worklist,
     do_shift,
@@ -2993,13 +2995,15 @@ def _plate_panel(path: str, status: dict[str, Any]) -> None:
             "then read the plates back with the position effects removed. The layout is "
             f"saved as `{_plate_path(path).name}`, so the readings can arrive later."
         )
-        tabs = st.tabs(["Lay out", "Worklist", "Readings"])
+        tabs = st.tabs(["Lay out", "Worklist", "Readings", "Dose-response"])
         with tabs[0]:
             _plate_layout_tab(path, status)
         with tabs[1]:
             _plate_worklist_tab(path)
         with tabs[2]:
             _plate_readings_tab(path)
+        with tabs[3]:
+            _plate_curves_tab(path)
 
 
 def _plate_layout_tab(path: str, status: dict[str, Any]) -> None:
@@ -3260,15 +3264,7 @@ def _plate_readings_tab(path: str) -> None:
         "The conditions are fitted together with the plate, row and column effects, so a "
         "gradient over the plate is not read as a response to the factors."
     )
-    upload = st.file_uploader(
-        "Reader export",
-        type=["csv", "tsv", "txt"],
-        help=(
-            "A plate-shaped file: a line of well numbers 1, 2, 3, ... then lines that start "
-            "with the row letters. One table per plate, in plate order. It is saved beside "
-            "the workbook. Leave it empty to re-analyse readings the layout already holds."
-        ),
-    )
+    readings_path = _plate_readings_upload(path, "plate_readings_upload", "readings")
     col1, col2, col3 = st.columns(3)
     response = col1.text_input("Response name", value="y")
     model = col2.selectbox(
@@ -3322,10 +3318,6 @@ def _plate_readings_tab(path: str) -> None:
 
     if not st.button("Analyse readings", type="primary"):
         return
-    readings_path: Path | None = None
-    if upload is not None:
-        readings_path = _plate_path(path).with_name(f"{Path(path).stem}-readings.csv")
-        readings_path.write_bytes(upload.getvalue())
     try:
         out = do_plate_analyze(
             PlateAnalyzeParams(
@@ -3390,6 +3382,189 @@ def _plate_readings_tab(path: str) -> None:
         "The layout now holds the readings and the corrected values; pick them on the "
         "**Lay out** tab to map them."
     )
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _curve_chart(out: dict[str, Any], layout: Any, response: str) -> Any:
+    """The fitted curves over the measured wells, dose on a log axis."""
+    import altair as alt
+
+    from discopt.doe.plate import SAMPLE
+
+    dose = out["dose"]
+    group = out["group"]
+
+    def label(row: Any) -> str:
+        return ", ".join(f"{g}={row[g]}" for g in group) if group else "all"
+
+    points = [
+        {
+            "dose": float(r[dose]),
+            response: float(r[response]),
+            "curve": label(r),
+            "well": r["well"],
+        }
+        for r in layout.rows
+        if r["role"] == SAMPLE and _is_number(r.get(dose)) and _is_number(r.get(response))
+    ]
+    doses = [p["dose"] for p in points if p["dose"] > 0]
+    if not doses:
+        return None
+    lo, hi = min(doses) / 3, max(doses) * 3
+    grid = [lo * (hi / lo) ** (i / 60) for i in range(61)]
+    lines = []
+    for c in out["curves"]:
+        name = ", ".join(f"{g}={c[g]}" for g in group) if group else "all"
+        span = c["top"] - c["bottom"]
+        for x in grid:
+            # The same 4PL as DoseResponse.predict: x^h / (x^h + EC50^h).
+            fraction = 1.0 / (1.0 + (c["ec50"] / x) ** c["hill"])
+            lines.append({"dose": x, response: c["bottom"] + span * fraction, "curve": name})
+    scale = alt.Scale(type="log", domain=[lo, hi])
+    colour = alt.Color("curve:N", title=None)
+    measured = (
+        alt.Chart(pd.DataFrame(points))
+        .mark_circle(size=55, opacity=0.6)
+        .encode(
+            x=alt.X("dose:Q", scale=scale, title=dose),
+            y=alt.Y(f"{response}:Q", title=response),
+            color=colour,
+            tooltip=["well", "curve", "dose", response],
+        )
+    )
+    fitted = (
+        alt.Chart(pd.DataFrame(lines))
+        .mark_line()
+        .encode(
+            x=alt.X("dose:Q", scale=scale, title=dose),
+            y=alt.Y(f"{response}:Q", title=response),
+            color=colour,
+        )
+    )
+    return (fitted + measured).properties(height=380)
+
+
+def _plate_readings_upload(path: str, key: str, name: str) -> Path | None:
+    """The reader export, saved beside the workbook. None when nothing was uploaded.
+
+    Each tab writes its own file: both uploaders run on every rerun, so one name would
+    let whichever renders last decide what the other one reads.
+    """
+    upload = st.file_uploader(
+        "Reader export",
+        type=["csv", "tsv", "txt"],
+        key=key,
+        help=(
+            "A plate-shaped file: a line of well numbers 1, 2, 3, ... then lines that start "
+            "with the row letters. One table per plate, in plate order. It is saved beside "
+            "the workbook. Leave it empty to use readings the layout already holds."
+        ),
+    )
+    if upload is None:
+        return None
+    readings = _plate_path(path).with_name(f"{Path(path).stem}-{name}.csv")
+    readings.write_bytes(upload.getvalue())
+    return readings
+
+
+def _plate_curves_tab(path: str) -> None:
+    layout = _plate_load(path)
+    if layout is None:
+        st.info("Place the runs on plates first.")
+        return
+    st.caption(
+        "A four-parameter logistic curve per compound, fitted together with the position "
+        "effects so a gradient over the plate does not bend them."
+    )
+    readings = _plate_readings_upload(path, "plate_curves_upload", "dose-readings")
+    factors = list(layout.factors)
+    if not factors:
+        st.info("The layout has no factors to use as a dose.")
+        return
+    numeric = [f for f in factors if any(_is_number(r.get(f)) for r in layout.rows)]
+    col1, col2, col3 = st.columns(3)
+    dose = col1.selectbox(
+        "Dose factor",
+        numeric or factors,
+        help="Zero or positive, in linear units — not its logarithm.",
+    )
+    group = col2.multiselect(
+        "One curve per",
+        [f for f in factors if f != dose],
+        help="The factors that identify a curve, e.g. the compound.",
+    )
+    response = col3.text_input("Response name", value="y", key="plate_curves_response")
+    col4, col5, col6 = st.columns(3)
+    position = col4.multiselect(
+        "Position effects",
+        ["row", "column", "edge", "surface"],
+        default=["surface"],
+        help="A smooth quadratic by default: 5 degrees of freedom, where rows and columns take 18.",
+    )
+    share = col5.multiselect(
+        "Shared between curves",
+        ["bottom", "top", "hill"],
+        help=(
+            "`bottom` is natural when dose zero is the same for every compound. Sharing the "
+            "asymptotes pins down a curve whose top dose did not saturate."
+        ),
+    )
+    confidence = float(
+        col6.number_input(
+            "Confidence", min_value=0.5, max_value=0.999, value=0.95, step=0.01, format="%.3f"
+        )
+    )
+    controls = list(layout.controls)
+    anchors: list[str] = []
+    if controls:
+        col7, col8 = st.columns(2)
+        at_bottom = col7.selectbox("Control at the bottom", ["(none)", *controls])
+        at_top = col8.selectbox("Control at the top", ["(none)", *controls])
+        anchors = [
+            f"{c}={what}" for c, what in ((at_bottom, "bottom"), (at_top, "top")) if c != "(none)"
+        ]
+        if anchors:
+            st.caption("A control that measures an asymptote also has to share it, above.")
+    if not st.button("Fit curves", type="primary"):
+        return
+    try:
+        out = do_plate_curves(
+            PlateCurvesParams(
+                layout=_plate_path(path),
+                dose=dose,
+                readings=readings,
+                response=response or "y",
+                group=group,
+                position=position,
+                share=share,
+                anchors=anchors,
+                confidence=confidence,
+                save_layout=_plate_path(path),
+            )
+        )
+    except (DoEError, ValueError, TypeError, KeyError) as e:
+        st.error(str(e))
+        return
+    cols = st.columns(3)
+    _metric(cols[0], "Residual SD", out["sigma"], fmt="{:.4g}")
+    _metric(cols[1], "Residual df", out["df"])
+    _metric(cols[2], "Curves", len(out["curves"]))
+    st.dataframe(_plate_df(out["curves"]), width="stretch", hide_index=True)
+    st.caption(
+        f"EC50 in the units of {out['dose']}, with {out['confidence']:.0%} limits that are "
+        "symmetric in the logarithm. A note says the doses do not pin the EC50 down."
+    )
+    chart = _curve_chart(out, _plate_load(path), response or "y")
+    if chart is not None:
+        st.altair_chart(chart, width="stretch")
+        st.caption(
+            "The wells are drawn as measured; the curves have the position effects removed, "
+            "so a point sits off its curve by that well's share of the plate pattern. Dose "
+            "zero is not on a logarithmic axis: it is the `bottom` of each curve."
+        )
 
 
 # ──────────────────────────────────────────────────────────────────

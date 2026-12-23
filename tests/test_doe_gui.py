@@ -10,6 +10,7 @@ subprocess or a TCP port the test runner doesn't own.
 from __future__ import annotations
 
 import importlib.util
+import math
 from pathlib import Path
 
 import numpy as np
@@ -697,3 +698,124 @@ def test_gui_plate_tables_survive_mixed_labels() -> None:
     assert df["mean"].dtype.kind == "f"
     untouched = _plate_df([{"label": 1, "se": None}, {"label": 2, "se": 0.5}])
     assert list(untouched["label"]) == [1, 2]
+
+
+def _dose_app(tmp_path: Path, monkeypatch):
+    """A workbook whose runs are a dose series of four compounds, opened in the app."""
+    pytest.importorskip("streamlit.testing.v1")
+    from discopt.doe.workbook import InputSpec, Workbook
+    from streamlit.testing.v1 import AppTest
+
+    wb_path = tmp_path / "doses.xlsx"
+    Workbook.create(
+        wb_path,
+        template="latin-hypercube",
+        template_args={},
+        input_specs=[InputSpec("conc", 0.0, 100.0)],
+        criterion="custom",
+        measurement_error=1.0,
+        seed=0,
+        response_name="y",
+        extra_columns=["compound"],
+    )
+    wb = Workbook.open(wb_path)
+    wb.append_runs(
+        0,
+        [
+            {"conc": float(d), "compound": c}
+            for c in "ABCD"
+            for d in (0, 0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100)
+        ],
+    )
+    wb.save()
+    monkeypatch.setenv("DISCOPT_DOE_WORKBOOK", str(wb_path))
+    app_path = importlib.util.find_spec("discopt.doe.gui.app").origin
+    at = AppTest.from_file(str(app_path), default_timeout=240)
+    at.run()
+    return at, wb_path
+
+
+_DOSE_EC50 = {"A": 0.05, "B": 0.5, "C": 5.0, "D": 50.0}
+
+
+def _dose_readings(layout_path: Path) -> None:
+    from discopt.doe.plate import PlateLayout
+
+    layout = PlateLayout.load(layout_path)
+    rng = np.random.default_rng(3)
+    by_plate: dict[int, dict[str, float]] = {}
+    for r in layout.rows:
+        if r["role"] == "dmso":
+            signal = 100.0
+        elif r["role"] == "kill":
+            signal = 5.0
+        else:
+            x = float(r["conc"])
+            frac = 0.0 if x == 0 else 1 / (1 + (_DOSE_EC50[r["compound"]] / x) ** 1.2)
+            signal = 100.0 - 95.0 * frac
+        by_plate.setdefault(r["plate"], {})[r["well"]] = signal + rng.normal(0, 2)
+    layout.with_response(by_plate, "y").save(layout_path)
+
+
+def test_gui_fits_dose_response_curves(tmp_path: Path, monkeypatch) -> None:
+    at, _ = _dose_app(tmp_path, monkeypatch)
+    _widget(at.number_input, "Replicates").set_value(2)
+    _widget(at.text_area, "Controls").set_value("dmso:8; kill:8")
+    _widget(at.multiselect, "Keep on one plate").set_value(["compound"]).run()
+    _widget(at.button, "Place on plates").click().run()
+    assert not at.exception, [str(e) for e in at.exception]
+
+    layout_path = tmp_path / "doses.plate.json"
+    from discopt.doe.plate import PlateLayout
+
+    # An extra column of the workbook defines the condition as much as an input does.
+    assert set(PlateLayout.load(layout_path).factors) == {"conc", "compound"}
+    _dose_readings(layout_path)
+    at.run()
+
+    _widget(at.selectbox, "Dose factor").set_value("conc")
+    _widget(at.multiselect, "One curve per").set_value(["compound"])
+    _widget(at.multiselect, "Shared between curves").set_value(["bottom", "top"])
+    _widget(at.selectbox, "Control at the bottom").set_value("dmso")
+    _widget(at.selectbox, "Control at the top").set_value("kill").run()
+    _widget(at.button, "Fit curves").click().run()
+
+    assert not at.exception, [str(e) for e in at.exception]
+    assert not at.error, [e.value for e in at.error]
+    metrics = {m.label: m.value for m in at.metric}
+    assert metrics["Curves"] == "4"
+    assert 1.0 < float(metrics["Residual SD"]) < 3.5
+    assert any("symmetric in the logarithm" in c.value for c in at.caption)
+
+
+def test_gui_dose_response_needs_readings(tmp_path: Path, monkeypatch) -> None:
+    at, _ = _dose_app(tmp_path, monkeypatch)
+    _widget(at.button, "Place on plates").click().run()
+    _widget(at.selectbox, "Dose factor").set_value("conc").run()
+    _widget(at.button, "Fit curves").click().run()
+    assert not at.exception, [str(e) for e in at.exception]
+    assert any("has no column 'y'" in e.value for e in at.error)
+
+
+def test_gui_curve_chart_draws_the_fitted_logistic() -> None:
+    """The chart's own 4PL must match the one the fit reports."""
+    from discopt.doe.gui.app import _curve_chart
+    from discopt.doe.plate import plate_layout
+
+    placed = plate_layout([{"conc": d} for d in (0.1, 1, 10)], wells=24, replicates=2, seed=0)
+    layout = placed.with_response({r["well"]: 1.0 for r in placed.rows}, "y")
+    out = {
+        "dose": "conc",
+        "group": [],
+        "curves": [
+            {"ec50": 2.0, "hill": 1.0, "bottom": 100.0, "top": 0.0, "log10_ec50": math.log10(2.0)}
+        ],
+    }
+    chart = _curve_chart(out, layout, "y")
+    assert chart is not None
+    line = chart.layer[0].data
+    at_ec50 = line.loc[(line["dose"] - 2.0).abs().idxmin()]
+    assert at_ec50["y"] == pytest.approx(50.0, abs=2.0)  # halfway between the asymptotes
+    assert line["dose"].min() < 0.1 and line["dose"].max() > 10
+    # Every measured sample well is drawn, dose zero included.
+    assert len(chart.layer[1].data) == 6
