@@ -1848,8 +1848,10 @@ def _rename_panel(path: str, status: dict[str, Any]) -> None:
     with st.expander("Rename factors / response", expanded=False):
         st.caption(
             "Rename the response or any factor column. Updates the `runs` "
-            "header, `metadata`, and template levels. `run_id`, `batch`, "
-            "and `measured_at` are reserved and cannot be renamed."
+            "header, `metadata`, and template levels. The workbook's own "
+            "columns ("
+            + ", ".join(f"`{n}`" for n in sorted(_RESERVED_COLUMN_NAMES))
+            + ") are reserved and cannot be used."
         )
         if has_fit:
             st.warning(
@@ -1968,7 +1970,15 @@ def _runs_editor(path: str, status: dict[str, Any]) -> None:
 
     col_a, col_b = st.columns([1, 1])
     if col_a.button("Save responses", type="primary"):
-        n = _save_responses(path, edited, responses)
+        # Every other write in this app reports its failure (fit, extend, plate
+        # layout, rename); this one used to raise through Streamlit, so a
+        # workbook held open by Excel lost the typed readings with a traceback
+        # and no word that nothing had been saved.
+        try:
+            n = _save_responses(path, edited, responses)
+        except (ValueError, KeyError, OSError) as e:
+            st.error(f"Could not save: {e}. Your edits are still in the table above.")
+            return
         if n == 0:
             st.info("No changes detected.")
         else:

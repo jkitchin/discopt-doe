@@ -152,10 +152,22 @@ def _expand_wells(spec: str | Iterable[str], shape: tuple[int, int]) -> list[Wel
                     for c in range(min(a[1], b[1]), max(a[1], b[1]) + 1)
                 ]
             elif p.isdigit():
-                c = _parse_well(f"A{p}", shape)[1]
+                # Checked here rather than through ``_parse_well(f"A{p}")``, which
+                # used to report the synthesized name: a user who wrote '999' was
+                # told about 'A999', and one who wrote 'abc' about 'abc1'.
+                c = int(p) - 1
+                if not 0 <= c < shape[1]:
+                    raise ValueError(f"column {p!r} is not on a {shape[0]} x {shape[1]} plate")
                 wells = [(r, c) for r in range(shape[0])]
             elif p.isalpha():
-                r = _parse_well(f"{p}1", shape)[0]
+                if len(p) > 2:
+                    raise ValueError(
+                        f"cannot read {p!r}; a row is one or two letters ('A', 'AB'), "
+                        "a well is a letter and a number ('A1', 'H12')"
+                    )
+                r = _row_index(p)
+                if r >= shape[0]:
+                    raise ValueError(f"row {p!r} is not on a {shape[0]} x {shape[1]} plate")
                 wells = [(r, c) for c in range(shape[1])]
             else:
                 wells = [_parse_well(p, shape)]

@@ -286,3 +286,65 @@ def test_joint_draws_match_the_surrogates_own_latent_spread(preset):
     # basis, which left the draws up to 30% too wide or too narrow, point by point.
     assert np.all(np.abs(draws.mean(axis=0) - mean) < 5 * draws.std(axis=0) / math.sqrt(len(draws)))
     assert np.allclose(draws.std(axis=0, ddof=1), std, rtol=0.05)
+
+
+# ---------------------------------------------------------------------------
+# A refused well spec must quote what the user wrote. The bare row and column
+# forms were checked by synthesizing a well name ("abc" -> "abc1", "999" ->
+# "A999") and letting ``_parse_well`` complain, so the message named a string
+# the user had never typed, in the one message whose job is to say what to
+# write instead.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("spec", "shape", "n_wells"),
+    [
+        ("A", (8, 12), 12),
+        ("H", (8, 12), 12),
+        ("I", (16, 24), 24),
+        ("1", (8, 12), 8),
+        ("12", (8, 12), 8),
+        ("24", (16, 24), 16),
+        ("A1:B3", (8, 12), 6),
+        ("edge", (8, 12), 36),
+        ("edge:2", (8, 12), 64),
+    ],
+)
+def test_the_well_forms_that_worked_still_work(
+    spec: str, shape: tuple[int, int], n_wells: int
+) -> None:
+    from discopt.doe.plate import _expand_wells
+
+    assert len(_expand_wells(spec, shape)) == n_wells
+
+
+@pytest.mark.parametrize(
+    ("spec", "must_not_say"),
+    [
+        ("abc", "abc1"),
+        ("xyz", "xyz1"),
+        ("999", "A999"),
+        ("0", "A0"),
+    ],
+)
+def test_a_refused_well_names_what_was_typed(spec: str, must_not_say: str) -> None:
+    from discopt.doe.plate import _expand_wells
+
+    with pytest.raises(ValueError) as excinfo:
+        _expand_wells(spec, (8, 12))
+    message = str(excinfo.value)
+    assert repr(spec) in message
+    assert must_not_say not in message
+
+
+def test_a_row_or_column_off_the_plate_says_so() -> None:
+    from discopt.doe.plate import _expand_wells
+
+    with pytest.raises(ValueError, match=r"row 'I' is not on a 8 x 12 plate"):
+        _expand_wells("I", (8, 12))
+    with pytest.raises(ValueError, match=r"column '13' is not on a 8 x 12 plate"):
+        _expand_wells("13", (8, 12))
+    # a well, as opposed to a bare row or column, was always reported correctly
+    with pytest.raises(ValueError, match=r"well 'Z9' is not on a 8 x 12 plate"):
+        _expand_wells("Z9", (8, 12))

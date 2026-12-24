@@ -129,6 +129,27 @@ Most of these come from an adversarial review of 0.9.1, which looked for inputs 
 the package gave a wrong answer that looked normal, or silently did something other
 than what the user asked. Each of those fixes has a regression test.
 
+GUI and plates (from an adversarial review of the Streamlit app)
+
+- The **Save responses** button was the only write in the app with no error handling:
+  fit, extend, plate layout and rename all report a failure, while this one raised
+  through Streamlit. A workbook held open by another program, moved since the page
+  loaded, or whose response column had been renamed outside the app took the typed
+  readings down with a traceback and no word that nothing had been saved. It now says
+  what went wrong and that the edits are still in the table.
+- A refused well spec quoted a string the user had never typed. The bare row and
+  column forms were checked by synthesizing a well name, so `abc` was reported as
+  `'abc1'` and `999` as `'A999'`, in the one message whose job is to say what to write
+  instead. Rows and columns off the plate now say so by name.
+- `scheffe_quadratic_template` and `scheffe_special_cubic_template` name a term by
+  joining its component indices, so from twelve components component 12's own term and
+  the 1-2 blending term are both `b12`. The model refused the repeated name deep in the
+  design search, which surfaced as "No feasible design point found" -- a message about
+  the design region, not the component count. They now refuse the component count up
+  front and name the remedy. Eleven components and the linear template are unaffected.
+- The rename panel's caption named three reserved columns when there are seven; it now
+  lists them from the reserved set itself, so it cannot drift again.
+
 CLI (from an adversarial review of the command line)
 
 - `new` accepted `is_center` as a factor, input, level factor or response name, and the
