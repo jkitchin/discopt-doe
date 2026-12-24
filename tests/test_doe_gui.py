@@ -819,3 +819,98 @@ def test_gui_curve_chart_draws_the_fitted_logistic() -> None:
     assert line["dose"].min() < 0.1 and line["dose"].max() > 10
     # Every measured sample well is drawn, dose zero included.
     assert len(chart.layer[1].data) == 6
+
+
+# ---------------------------------------------------------------------------
+# The button that saves measured readings is the one write in the app that used
+# to have no error handling: fit, extend, plate layout and rename all report a
+# failure, while this one raised through Streamlit, so a workbook held open by
+# another program took the typed readings down with a traceback.
+# ---------------------------------------------------------------------------
+
+
+def test_a_failed_save_is_reported_not_raised() -> None:
+    from discopt.doe.gui import app
+
+    # The panel itself must hold the guard: assert on its source, so removing
+    # the try/except fails this test rather than passing a re-implementation.
+    import inspect
+    import re
+
+    source = inspect.getsource(app._runs_editor)
+    guarded = re.search(
+        r"try:\s*\n\s*n = _save_responses\(.*?\)\s*\n"
+        r"\s*except \(([^)]*)\) as e:\s*\n\s*st\.error\(",
+        source,
+        re.S,
+    )
+    assert guarded, "the Save responses button must report a failed write, not raise"
+    caught = {c.strip() for c in guarded.group(1).split(",")}
+    assert {"ValueError", "KeyError", "OSError"} <= caught
+    assert "return" in source[guarded.end() : guarded.end() + 200]
+
+
+@pytest.mark.parametrize(
+    ("make", "expected"),
+    [
+        ("missing", FileNotFoundError),
+        ("folder", OSError),
+        ("no-response-column", ValueError),
+    ],
+)
+def test_the_save_failures_the_guard_catches(tmp_path: Path, make: str, expected) -> None:
+    """Each of these reaches the ``(ValueError, KeyError, OSError)`` clause."""
+    import pandas as pd
+
+    from discopt.doe.cli import NewParams, do_new
+    from discopt.doe.gui.app import _save_responses
+
+    edits = pd.DataFrame([{"run_id": 1, "y": 5.0}])
+    if make == "missing":
+        target = tmp_path / "gone.xlsx"
+    elif make == "folder":
+        target = tmp_path / "a.xlsx"
+        target.mkdir()
+    else:
+        target = tmp_path / "wb.xlsx"
+        do_new(
+            NewParams(
+                output=target,
+                n=4,
+                inputs=[("A", 0.0, 1.0)],
+                response_name="y",
+                measurement_error=1.0,
+                criterion="determinant",
+                seed=0,
+                n_starts=3,
+                template="linear",
+            )
+        )
+        import openpyxl
+
+        book = openpyxl.load_workbook(target)
+        sheet = book["runs"]
+        headers = [c.value for c in sheet[1]]
+        sheet.cell(1, headers.index("y") + 1, "yield")
+        book.save(target)
+
+    with pytest.raises(expected):
+        _save_responses(str(target), edits, "y")
+    # and all three are caught by the clause the panel uses
+    try:
+        _save_responses(str(target), edits, "y")
+    except (ValueError, KeyError, OSError):
+        pass
+
+
+def test_the_rename_caption_lists_every_reserved_name() -> None:
+    """It used to name three of them, and there are now seven."""
+    import inspect
+
+    from discopt.doe.gui import app
+
+    source = inspect.getsource(app._rename_panel)
+    assert "_RESERVED_COLUMN_NAMES" in source
+    # the stale wording, which undercounted the reserved set
+    assert "`run_id`, `batch`, " not in source
+    assert "is_center" in app._RESERVED_COLUMN_NAMES

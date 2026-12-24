@@ -181,3 +181,44 @@ def test_check_mixture_bounds_message_states_the_new_bounds() -> None:
 
     r = check_mixture_bounds({"A": (0.0, 1.0), "B": (0.0, 0.2), "C": (0.0, 0.2)})
     assert "A [0, 1] -> [0.6, 1]" in r.message
+
+
+# ---------------------------------------------------------------------------
+# A Scheffé term is named by joining its component indices, so the names stop
+# being distinct past eleven components. The model used to refuse the repeated
+# name deep inside the design search, where it surfaced as "No feasible design
+# point found" -- a message about the design region, not the component count.
+# ---------------------------------------------------------------------------
+
+
+def test_eleven_components_still_build() -> None:
+    from discopt.doe import scheffe_quadratic_template, scheffe_special_cubic_template
+
+    names = [f"c{i}" for i in range(1, 12)]
+    for template in (scheffe_quadratic_template, scheffe_special_cubic_template):
+        model = template(names).create_model()
+        assert len(set(model.parameter_names)) == len(model.parameter_names)
+
+
+@pytest.mark.parametrize("q", [12, 13, 20])
+def test_twelve_or_more_components_are_refused_by_name(q: int) -> None:
+    from discopt.doe import scheffe_quadratic_template, scheffe_special_cubic_template
+
+    names = [f"c{i}" for i in range(1, q + 1)]
+    for template in (scheffe_quadratic_template, scheffe_special_cubic_template):
+        with pytest.raises(ValueError) as excinfo:
+            template(names)
+        message = str(excinfo.value)
+        # the cause and the remedy, not "no feasible design point"
+        assert f"{q} components" in message
+        assert "'b12'" in message
+        assert "at most 11 components" in message
+        assert "feasible" not in message
+
+
+def test_the_linear_template_has_no_such_limit() -> None:
+    """Only pure terms, so ``b1 .. bq`` never collides."""
+    from discopt.doe import scheffe_linear_template
+
+    model = scheffe_linear_template([f"c{i}" for i in range(1, 21)]).create_model()
+    assert len(set(model.parameter_names)) == 20

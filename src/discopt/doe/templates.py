@@ -397,6 +397,27 @@ def _mixture_input_specs(
     return out
 
 
+def _check_distinct_param_names(param_names: Sequence[str], template: str, q: int) -> None:
+    """Refuse a component count whose parameter names are not distinct.
+
+    These templates name a term by concatenating its component indices, so from
+    twelve components the pure term of component 12 and the pair term of
+    components 1 and 2 are both ``b12``. The model then refused the second
+    variable of that name, deep inside the design search, as "No feasible
+    design point found; the FIM could not be evaluated at any candidate" --
+    which blames the bounds or the mixture total, not the component count.
+    """
+    duplicates = sorted({n for n in param_names if param_names.count(n) > 1})
+    if duplicates:
+        raise ValueError(
+            f"{template} cannot name its terms for {q} components: {duplicates[0]!r} would "
+            "mean two different terms, because a term is named by joining its component "
+            "indices (component 12's own term and the 1-2 blending term are both 'b12'). "
+            "Use at most 11 components with this template, or build the model yourself "
+            "with term names of your own."
+        )
+
+
 def scheffe_linear_template(
     components: Sequence[str],
     *,
@@ -488,6 +509,7 @@ def scheffe_quadratic_template(
     pair_indices = list(combinations(range(q), 2))
     cross_names = [f"b{i + 1}{j + 1}" for i, j in pair_indices]
     param_names = [*main_names, *cross_names]
+    _check_distinct_param_names(param_names, "scheffe_quadratic_template", q)
     sigma = float(measurement_error)
 
     dm, Experiment, ExperimentModel = _modeling()
@@ -540,6 +562,7 @@ def scheffe_special_cubic_template(
     cross_names = [f"b{i + 1}{j + 1}" for i, j in pair_indices]
     triple_names = [f"b{i + 1}{j + 1}{k + 1}" for i, j, k in triple_indices]
     param_names = [*main_names, *cross_names, *triple_names]
+    _check_distinct_param_names(param_names, "scheffe_special_cubic_template", q)
     sigma = float(measurement_error)
 
     dm, Experiment, ExperimentModel = _modeling()
