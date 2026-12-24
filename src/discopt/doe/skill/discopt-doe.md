@@ -45,7 +45,10 @@ designs in detail). Read the relevant section before acting on those topics.
   discopt doe anova c.xlsx                     # ANOVA for level designs (Latin, screening, mixed-level; Taguchi S/N tables)
   discopt doe screen c.xlsx                    # Lasso factor selection (supersaturated designs)
   discopt doe optimize c.xlsx --batch-size 4  # one active-learning round (surrogate + acquisition)
-  discopt doe gui c.xlsx                       # Streamlit GUI (needs discopt-doe[gui])
+  discopt doe plate layout c.xlsx --control blank:8 --exclude edge  # put the pending runs on well plates
+  discopt doe plate worklist c.plate.json --stock drug=10 --fill buffer --total 200
+  discopt doe plate analyze c.plate.json --readings reader.csv --compare "drug=0" --quality
+  discopt doe gui c.xlsx                       # Streamlit GUI (plate panel included; needs discopt-doe[gui])
   ```
   Mixed-level fractions and Taguchi robust designs are templates too
   (`new generalized-subset`, `new orthogonal-array`, `new taguchi`; Python
@@ -295,6 +298,12 @@ design.active_constraints                        # the ones that restrict this r
   `(confidence 0.95, throughout)`.
 - None of this protects against a wrong model. For a safety limit say so, and advise a
   margin from elsewhere and an interlock.
+- The plate verbs are file-driven: `layout` writes `<workbook>.plate.json` (or `-o`),
+  and `worklist` and `analyze` read it back, so the readings can arrive days later. See
+  `references/workbook-cli.md`.
+- `optimize_round(batch_strategy=...)`: `"auto"` (default) uses Thompson sampling
+  from 8 runs per batch up, mean imputation below; `"thompson"` and `"fantasy"` force
+  one. Use `"thompson"` for a plate-sized batch, then `plate_layout(...)` to place it.
 - In `optimize_round`, `ResponseLimit` names a measured column of the workbook (add it
   with `--extra-column`). A second surrogate learns it. The best run so far is then
   the best one that *met* the limits, or none.

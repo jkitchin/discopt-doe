@@ -20,6 +20,7 @@ the CLI takes as `discopt doe new --template NAME`.
 | …and there are more of them than runs I can afford | Supersaturated | `supersaturated` |
 | …and they have three or more levels (catalysts, solvents, …) | Generalized subset, orthogonal array | `generalized-subset`, `orthogonal-array` |
 | …and some factors are hard to change, or runs come in batches | Split-plot, blocked factorial | Python: `split_plot_design`, `blocked_factorial_design` |
+| …and the runs go in a 96- or 384-well plate | Any design, then a plate layout | Python: `plate_layout`, `plate_analysis` |
 | …and something I cannot hold constant is also varying | Latin square family | `latin-square`, `graeco-latin`, `hyper-graeco-latin` |
 | Which settings keep the result steady when things I cannot control vary? | Taguchi robust design | `taguchi` |
 | Where is the optimum, and what does the surface look like near it? | Central composite, Box-Behnken, Doehlert | `central-composite`, `box-behnken`, `doehlert` |
@@ -222,6 +223,12 @@ the other factors vary within it. `split_plot_design` builds that structure and
 `split_plot_anova` tests each effect against the right error term
 {cite:p}`Jones2009-splitplot`. Analysing a split-plot as if it were fully
 randomized makes whole-plot effects look far more significant than they are.
+
+**Well plates.** Wells differ by row, column and distance to the edge, so which
+well a run goes in matters as much as which runs you choose. `plate_layout`
+takes any design on this page and spreads its conditions evenly over the plate,
+and `plate_analysis` removes the position effects from the readings. See
+{doc}`notebooks/well-plates`.
 
 ## Where is the optimum? — response surfaces
 
@@ -468,6 +475,14 @@ describe each option with a few numbers {cite:p}`hase2021-gryffin`; see
 rather than one point at a time — the information matrix is additive over
 independent runs, so a joint design beats picking the best point $N$ times
 {cite:p}`Galvanin2007,Sandrin2025`. See {doc}`notebooks/tutorial_batch_doe`.
+
+**A whole plate at once.** For an optimization round the size of a 96- or
+384-well plate, `optimize_round(batch_size=88, batch_strategy="thompson")` draws
+one plausible response surface per pick instead of imputing means, which keeps
+the late picks informative and fits the surrogate once rather than once per run
+{cite:p}`HernandezLobato2017`. Hand `result.next_designs` to `plate_layout` to
+place them. Expect the batch *size* to cost more than the rule that chose it,
+the more so with many factors: see `benchmarks/batch_active_learning`.
 
 **Only some quantities matter.** With many parameters and a small budget, the
 question is often narrower than "all the parameters": a prediction at the

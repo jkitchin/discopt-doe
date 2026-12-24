@@ -16,6 +16,7 @@ from discopt.doe import (
     fractional,
     latin,
     orthogonal,
+    plate,
     restricted,
     screening,
     screening_designs,
@@ -71,6 +72,7 @@ GENERATORS = {
     "blocked_factorial_design": lambda s: restricted.blocked_factorial_design(
         TWO, n_blocks=2, seed=s
     ),
+    "plate_layout": lambda s: plate.plate_layout([{"A": i} for i in range(20)], seed=s),
     "split_plot_design": lambda s: restricted.split_plot_design(
         {"A": (-1, 1)}, {"B": (-1, 1)}, seed=s
     ),
@@ -100,6 +102,7 @@ def test_every_generator_with_a_seed_is_covered() -> None:
         fractional,
         latin,
         orthogonal,
+        plate,
         restricted,
         screening,
         screening_designs,
@@ -170,6 +173,7 @@ def _find(name: str):
         fractional,
         latin,
         orthogonal,
+        plate,
         restricted,
         screening,
         screening_designs,

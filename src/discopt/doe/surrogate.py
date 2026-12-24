@@ -62,6 +62,14 @@ Conventions
   ``n_samples``. ``std`` is non-negative; surrogates with no native
   UQ should not silently return zeros -- use the bootstrap adapter
   or raise.
+* Optionally, ``sample_latent(X, n, rng)`` returns ``n`` *joint* draws of the
+  latent function at ``X``, which is what Thompson sampling needs to propose a
+  large batch (:func:`discopt.doe.optimize_round` with
+  ``batch_strategy="thompson"``). Marginal means and standard deviations are not
+  enough: they say how each point varies, not how points vary together, and a
+  batch drawn from them would crowd wherever the response is most uncertain.
+  :func:`joint_latent_samples` returns None for a surrogate without it, and the
+  caller falls back to mean imputation.
 * Optionally, ``predict_latent(X)`` returns ``(mean, std)`` where ``std``
   is the uncertainty of the *mean response* only, without the
   observation noise that ``predict`` includes. Acquisition functions use
@@ -256,6 +264,30 @@ class _SklearnUQAdapter:
             std = np.sqrt(np.clip(std**2 - noise_var, 0.0, None))
         return mean, std
 
+    def sample_latent(
+        self, X: np.ndarray, n_samples: int, rng: np.random.Generator
+    ) -> np.ndarray | None:
+        """``n_samples`` joint draws of the latent function at ``X``, or None.
+
+        From the covariance for an estimator that has one (a scikit-learn GP), else
+        from the bootstrap refits, each of which is one draw of the whole function.
+        """
+        X = np.asarray(X, dtype=float)
+        if self._mode is None:
+            raise RuntimeError("call fit() before sample_latent()")
+        if self._mode == "bootstrap":
+            assert self._bootstrap_models is not None
+            preds = np.stack(
+                [np.asarray(m.predict(X), dtype=float).ravel() for m in self._bootstrap_models]
+            )
+            return preds[rng.integers(0, len(preds), int(n_samples))]
+        from_cov = _gp_latent_samples(
+            self._estimator, X, n_samples, rng, noise_var=_white_noise_variance(self._estimator)
+        )
+        if from_cov is not None:
+            return from_cov
+        return _linear_latent_samples(self._estimator, X, n_samples, rng)
+
     def _bootstrap_predict(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         assert self._bootstrap_models is not None
         preds = np.stack([m.predict(X) for m in self._bootstrap_models], axis=0)
@@ -299,6 +331,101 @@ class _SklearnUQAdapter:
             m.fit(X[idx], y[idx])
             models.append(m)
         return models
+
+
+def _gp_latent_samples(
+    estimator: Any,
+    X: np.ndarray,
+    n_samples: int,
+    rng: np.random.Generator,
+    noise_var: float = 0.0,
+) -> np.ndarray | None:
+    """Joint draws of the latent function from an estimator with ``return_cov``.
+
+    ``(n_samples, len(X))``, or None when the estimator has no joint covariance.
+    The test kernel of a scikit-learn GP puts the observation noise on the
+    diagonal; it is taken off again, so the draws are of the mean response.
+    """
+    X = np.atleast_2d(np.asarray(X, dtype=float))
+    try:
+        mean, cov = estimator.predict(X, return_cov=True)
+    except (TypeError, ValueError):
+        return None
+    mean = np.asarray(mean, dtype=float).ravel()
+    cov = np.asarray(cov, dtype=float)
+    if cov.shape != (len(mean), len(mean)):
+        return None
+    cov = (cov + cov.T) / 2.0
+    if noise_var > 0.0:
+        cov[np.diag_indices_from(cov)] = np.clip(np.diag(cov) - noise_var, 0.0, None)
+    scale = float(np.max(np.diag(cov)))
+    if not scale > 0.0:
+        return np.repeat(mean[None, :], n_samples, axis=0)
+    draws = rng.standard_normal((n_samples, len(mean)))
+    for jitter in (1e-10, 1e-8, 1e-6, 1e-4, 1e-2):
+        try:
+            L = np.linalg.cholesky(cov + jitter * scale * np.eye(len(mean)))
+        except np.linalg.LinAlgError:
+            continue
+        return mean[None, :] + draws @ L.T
+    # Not even a jittered Cholesky: fall back to the eigenvalues, clipped at zero.
+    values, vectors = np.linalg.eigh(cov)
+    root = vectors * np.sqrt(np.clip(values, 0.0, None))
+    return mean[None, :] + draws @ root.T
+
+
+def _linear_latent_samples(
+    estimator: Any, X: np.ndarray, n_samples: int, rng: np.random.Generator
+) -> np.ndarray | None:
+    """Joint draws from a Bayesian linear model's posterior over its coefficients.
+
+    For ``BayesianRidge`` and ``ARDRegression``, alone or at the end of a pipeline:
+    each draw of the coefficient vector is one draw of the whole function, which is
+    what makes the draws joint. None for anything else.
+    """
+    X = np.atleast_2d(np.asarray(X, dtype=float))
+    final = estimator
+    if hasattr(estimator, "steps"):  # a pipeline: push X through all but the last step
+        try:
+            X = np.asarray(estimator[:-1].transform(X), dtype=float)
+        except Exception:  # pragma: no cover - a transformer that cannot transform alone
+            return None
+        final = estimator.steps[-1][1]
+    coef = getattr(final, "coef_", None)
+    cov = getattr(final, "sigma_", None)  # posterior covariance of the coefficients
+    if coef is None or cov is None:
+        return None
+    coef = np.asarray(coef, dtype=float).ravel()
+    cov = np.asarray(cov, dtype=float)
+    if cov.shape != (len(coef), len(coef)) or X.shape[1] != len(coef):
+        return None
+    cov = (cov + cov.T) / 2.0
+    values, vectors = np.linalg.eigh(cov)
+    root = vectors * np.sqrt(np.clip(values, 0.0, None))
+    beta = coef[None, :] + rng.standard_normal((int(n_samples), len(coef))) @ root.T
+    return beta @ X.T + float(np.ravel(getattr(final, "intercept_", 0.0))[0])
+
+
+def joint_latent_samples(
+    surrogate: Any, X: np.ndarray, n_samples: int, rng: np.random.Generator
+) -> np.ndarray | None:
+    """``n_samples`` joint draws of the latent function at ``X``, or None.
+
+    None means the surrogate cannot draw them, not that the draws are zero.
+    """
+    fn = getattr(surrogate, "sample_latent", None)
+    if not callable(fn):
+        return None
+    out = fn(X, int(n_samples), rng)
+    if out is None:
+        return None
+    out = np.atleast_2d(np.asarray(out, dtype=float))
+    if out.shape != (int(n_samples), len(np.atleast_2d(X))):
+        raise ValueError(
+            f"{type(surrogate).__name__}.sample_latent returned {out.shape}, expected "
+            f"{(int(n_samples), len(np.atleast_2d(X)))}"
+        )
+    return out
 
 
 def _require_sklearn() -> None:
@@ -656,6 +783,16 @@ class GPSurrogate:
         noise_var = (self.noise_sd_ or 0.0) ** 2
         return mean, np.sqrt(np.clip(std**2 - noise_var, 0.0, None))
 
+    def sample_latent(
+        self, X: np.ndarray, n_samples: int, rng: np.random.Generator
+    ) -> np.ndarray | None:
+        """``n_samples`` joint draws of the mean response at ``X``."""
+        if self.estimator is None:
+            raise RuntimeError("call fit() before sample_latent()")
+        return _gp_latent_samples(
+            self.estimator, X, n_samples, rng, noise_var=(self.noise_sd_ or 0.0) ** 2
+        )
+
     def describe(self) -> dict[str, Any]:
         """The fitted hyperparameters in plain terms."""
         if self.estimator is None:
@@ -827,4 +964,5 @@ __all__ = [
     "Surrogate",
     "coerce_surrogate",
     "gp_surrogate",
+    "joint_latent_samples",
 ]

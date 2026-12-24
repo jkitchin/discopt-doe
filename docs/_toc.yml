@@ -14,6 +14,7 @@ parts:
       - file: notebooks/supersaturated-designs
       - file: notebooks/mixture-designs
       - file: notebooks/latin-designs
+      - file: notebooks/well-plates
       - file: notebooks/maxpro-designs
       - file: notebooks/uniform-designs
       - file: notebooks/mixed-level-designs

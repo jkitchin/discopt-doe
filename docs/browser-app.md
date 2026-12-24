@@ -116,9 +116,10 @@ be analysed in the browser.
 
 ## What it does not do
 
-The page itself covers design and analysis. Two verbs are command-line only:
-`extend`, which designs the next batch from what you have measured so far, and
-`optimize`, which runs active-learning rounds against a surrogate. So is the
+The page itself covers design and analysis. Three things are command-line only:
+`extend`, which designs the next batch from what you have measured so far,
+`optimize`, which runs active-learning rounds against a surrogate, and `plate`,
+which puts the runs on well plates and reads the plates back. So is the
 `--module` escape hatch, where a model is a Python callable rather than an
 expression.
 
@@ -147,8 +148,8 @@ discopt doe shift campaign.xlsx -o next.xlsx --to-best max --limit T:300:430
 
 You do not need a Python setup for that. With [uv](https://docs.astral.sh/uv/)
 installed, one command downloads everything into uv's cache, jax included,
-and opens the full workbook GUI, where `extend`, `optimize` and `--module` all
-work:
+and opens the full workbook GUI, where `extend`, `optimize`, `plate` and
+`--module` all work:
 
 ```bash
 uvx --from discopt --with "discopt-doe[gui]" discopt doe gui

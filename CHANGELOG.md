@@ -8,6 +8,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Well plates. `plate_layout` assigns the runs of any design to wells (6 to 1536, or
+  any shape), balancing conditions and factor settings over plates, rows, columns and
+  the edge. It handles controls (spread or in fixed wells), excluded wells, replicates,
+  several plates, and factors that are constant on a plate (`plate_by`). The layout
+  draws plate maps, writes CSV files and liquid-handler worklists, and takes readings
+  back with `with_response`.
+- `plate_analysis` fits plate, row, column or edge effects together with the conditions
+  or a polynomial model, and returns adjusted means, comparisons and corrected
+  readings. Factors that are constant on a plate are tested between plates.
+  `z_prime` gives the Z'-factor of each plate from two controls.
+- `optimize_round(batch_strategy=...)` chooses how a batch is built. The new
+  `"thompson"` draws one plausible response surface per pick from the surrogate's joint
+  posterior, which keeps a plate-sized batch informative where mean imputation flattens
+  the acquisition function, and fits the surrogate once instead of once per pick (48 runs
+  on the notebook's example: 0.4 s instead of 9.7 s). `"auto"`, the default, uses it from 8
+  runs up and mean imputation below. Surrogates gained `sample_latent` for the joint
+  draws; one that cannot draw them falls back with a warning. The mean-imputation path no
+  longer refits after its final pick.
+- `plate_layout` also keeps replicates and controls from touching (`separate`), keeps a
+  dose series on one plate (`keep_together`, `spread_copies`), leaves a border of any
+  width empty (`exclude="edge:2"`) and can spread empty wells (`empty="spread"`).
+  `plate_analysis` accepts a smooth `position=("surface",)`, and `comparisons` tests every
+  condition against a control with Holm or Benjamini-Hochberg correction. Worklists
+  compute volumes from stock concentrations.
+- Assay tools: `read_plates` reads plate-shaped files and most reader exports,
+  `normalize_plates` computes percent of control, percent inhibition, z-scores and
+  B-scores, `plate_quality` reports Z', SSMD and related measures, and `dose_response`
+  fits four-parameter logistic curves together with the position effects.
+- `discopt doe plate layout|worklist|analyze`, so a plate campaign needs no Python.
+  `layout` places a workbook's pending runs (or a CSV of runs) on plates and prints a
+  plate map; `worklist` turns the settings into transfers; `analyze` reads a plate reader's
+  export and reports the conditions with the position effects removed, with Z', the usual
+  screening scores and comparisons against a reference. The layout is written as JSON and
+  read back by the other two, so the readings can arrive days later.
+- `discopt doe optimize --batch-strategy auto|fantasy|thompson`, which is how a
+  plate-sized batch is asked for from the command line.
+- `discopt doe plate dose-response`, and a fourth tab in the GUI panel: four-parameter
+  logistic curves per compound with the position effects in the same fit, each EC50 with
+  confidence limits, and a chart of the curves over the measured wells. Sharing the
+  asymptotes (`--share bottom --share top`), optionally anchored to controls
+  (`--anchor dmso=bottom`), pins down a curve whose top dose did not saturate.
+- A **Well plates** panel in the GUI, with the same steps as tabs: place the runs and see
+  the plate map as a heat map, build the worklist, upload the reader's export to analyse
+  it, and fit the dose-response curves. The layout is saved beside the workbook, and the analysis writes its
+  corrected and normalized columns back so the map can show them.
+- A notebook, *Designs on well plates*, and `benchmarks/plate_layouts`, which measures
+  layouts against those of `designit`, `blocksdesign` and `wellshuffled`, and lists what other
+  plate tools offer.
 - Constraints on the runs, stated as data (#97). `constraints=[...]` takes these kinds:
   - `Limit("3*A + 12*B", upper=50)` bounds a known function of the settings, per run
     or, with `over="batch"`, as a total over the runs designed together. With
