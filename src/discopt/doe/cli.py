@@ -7430,8 +7430,9 @@ def add_subparser(subparsers) -> None:
         help="Design of experiments with Excel-workbook campaigns",
         description=(
             "Optimal experimental design. Verbs: templates, new, status, "
-            "fit, anova, screen, extend, foldover, optimize, shift, add-factor, gui. "
-            "Each accepts --json for machine-readable output."
+            "fit, anova, screen, optimize, extend, foldover, shift, add-factor, "
+            "plate, gui. Each accepts --json for machine-readable output "
+            "(on the subcommand, for new and plate)."
         ),
     )
     doe_sub = p.add_subparsers(dest="doe_cmd", metavar="<verb>", required=True)

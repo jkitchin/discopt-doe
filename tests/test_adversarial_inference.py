@@ -54,7 +54,9 @@ class Decay(Experiment):
         a = m.continuous("A", lb=0.01, ub=100)
         k = m.continuous("k", lb=1e-3, ub=10)
         t = m.continuous("t", lb=0.0, ub=20)
-        return ExperimentModel(m, {"A": a, "k": k}, {"t": t}, {"y": a * dm.exp(-k * t)}, {"y": SIGMA})
+        return ExperimentModel(
+            m, {"A": a, "k": k}, {"t": t}, {"y": a * dm.exp(-k * t)}, {"y": SIGMA}
+        )
 
 
 class Quadratic(Experiment):
@@ -124,8 +126,10 @@ def test_anova_matches_statsmodels(label, rows, factors, interactions) -> None:
 
     index = {}
     for i, name in enumerate(ref.index):
-        key = "Residual" if name == "Residual" else tuple(
-            sorted(part.split("'")[1] for part in name.split(":"))
+        key = (
+            "Residual"
+            if name == "Residual"
+            else tuple(sorted(part.split("'")[1] for part in name.split(":")))
         )
         index[key] = i
     for row in table.rows:
@@ -212,7 +216,9 @@ def _best_quadratic_design(approx, n_runs: int, seed: int) -> float:
     best = objective(best_start)
     for start in [best_start, *(rng.uniform(-1.0, 1.0, n_runs) for _ in range(2))]:
         polished = minimize(
-            objective, start, method="Nelder-Mead",
+            objective,
+            start,
+            method="Nelder-Mead",
             options={"maxiter": 3000, "fatol": 1e-14, "xatol": 1e-11},
         )
         best = min(best, float(polished.fun))
@@ -235,8 +241,12 @@ def test_no_design_beats_the_certified_bound(criterion: str, n_runs: int) -> Non
     """The bound claims no design of this size does better. Go looking for one."""
     design = [{"x": float(v)} for v in np.linspace(-0.9, 0.9, n_runs)]
     cert = certify_design(
-        Quadratic(), QUAD_PARAMS, design, Target.parameters(["b0", "b1", "b2"]),
-        criterion=criterion, design_bounds=QB,
+        Quadratic(),
+        QUAD_PARAMS,
+        design,
+        Target.parameters(["b0", "b1", "b2"]),
+        criterion=criterion,
+        design_bounds=QB,
     )
     assert 0 < cert.efficiency_lower_bound <= 1 + 1e-9
     assert cert.optimum_lower_bound <= cert.value + 1e-12
@@ -260,7 +270,9 @@ def test_the_region_certificate_holds_against_a_hard_search(criterion: str) -> N
     from scipy.optimize import differential_evolution, minimize
 
     model = SymbolicModel(
-        source="A*exp(-k*t)", parameter_names=("A", "k"), input_names=("t",),
+        source="A*exp(-k*t)",
+        parameter_names=("A", "k"),
+        input_names=("t",),
         measurement_error=0.05,
     )
     from discopt.doe.runs import symbolic_experiment
@@ -269,8 +281,14 @@ def test_the_region_certificate_holds_against_a_hard_search(criterion: str) -> N
     target = Target.parameters(["k"]) if criterion == "trace" else Target.parameters(["A", "k"])
     prior = np.asarray(compute_fim(exp, DT, {"t": 0.3}).fim, dtype=float)
     cert = certify_design(
-        exp, DT, [{"t": 1.0}, {"t": 3.0}], target, criterion=criterion,
-        design_bounds=DB, global_bound=True, prior_fim=prior,
+        exp,
+        DT,
+        [{"t": 1.0}, {"t": 3.0}],
+        target,
+        criterion=criterion,
+        design_bounds=DB,
+        global_bound=True,
+        prior_fim=prior,
     )
     if not cert.region_certified:  # pragma: no cover - solver-dependent
         pytest.skip(f"no region certificate: {cert.approximate.region_note}")
@@ -289,12 +307,26 @@ def test_the_region_certificate_holds_against_a_hard_search(criterion: str) -> N
 
     rng = np.random.default_rng(0)
     best = min(objective(rng.uniform(lo, hi, 2)) for _ in range(800))
-    best = min(best, float(differential_evolution(
-        objective, [(lo, hi), (lo, hi)], seed=0, maxiter=80, tol=1e-12, polish=True).fun))
+    best = min(
+        best,
+        float(
+            differential_evolution(
+                objective, [(lo, hi), (lo, hi)], seed=0, maxiter=80, tol=1e-12, polish=True
+            ).fun
+        ),
+    )
     for _ in range(4):
-        best = min(best, float(minimize(
-            objective, rng.uniform(lo, hi, 2), method="Nelder-Mead",
-            options={"maxiter": 2000, "fatol": 1e-13}).fun))
+        best = min(
+            best,
+            float(
+                minimize(
+                    objective,
+                    rng.uniform(lo, hi, 2),
+                    method="Nelder-Mead",
+                    options={"maxiter": 2000, "fatol": 1e-13},
+                ).fun
+            ),
+        )
     bound = cert.optimum_lower_bound
     assert best >= bound - 1e-7 * max(1.0, abs(bound)), (
         f"found a design scoring {best:.10g}, below the certified bound {bound:.10g}"
@@ -406,9 +438,7 @@ class _SecondOrder(Experiment):
         m = dm.Model("m2")
         k = m.continuous("k", lb=1e-3, ub=10)
         t = m.continuous("t", lb=0.0, ub=10.0)
-        return ExperimentModel(
-            m, {"k": k}, {"t": t}, {"y": (k * t) / (1.0 + k * t)}, {"y": SIGMA}
-        )
+        return ExperimentModel(m, {"k": k}, {"t": t}, {"y": (k * t) / (1.0 + k * t)}, {"y": SIGMA})
 
 
 _RIVALS = {"first": _FirstOrder(), "second": _SecondOrder()}
@@ -420,8 +450,11 @@ def test_hunter_reiner_is_the_weighted_squared_prediction_gap() -> None:
     ts = np.linspace(0.2, 9.0, 15)
     for t in ts:
         got = evaluate_discrimination_criterion(
-            _RIVALS, _RIVAL_EST, {"t": float(t)},
-            criterion=DiscriminationCriterion.HR, seed=0,
+            _RIVALS,
+            _RIVAL_EST,
+            {"t": float(t)},
+            criterion=DiscriminationCriterion.HR,
+            seed=0,
         )
         y1 = 1.0 - np.exp(-0.7 * t)
         y2 = (0.7 * t) / (1.0 + 0.7 * t)
@@ -434,8 +467,7 @@ def test_hunter_reiner_is_the_weighted_squared_prediction_gap() -> None:
 )
 def test_the_discrimination_optimum_is_the_grid_maximum(criterion) -> None:
     bounds = {"t": (0.0, 10.0)}
-    res = discriminate_design(_RIVALS, _RIVAL_EST, bounds, criterion=criterion,
-                              n_starts=8, seed=0)
+    res = discriminate_design(_RIVALS, _RIVAL_EST, bounds, criterion=criterion, n_starts=8, seed=0)
     at_star = evaluate_discrimination_criterion(
         _RIVALS, _RIVAL_EST, res.design, criterion=criterion, seed=0
     )
@@ -487,8 +519,12 @@ def test_efficiency_never_exceeds_one_against_each_samples_own_optimum() -> None
     exp = Decay()
     samples = _decay_samples(4, seed=1)
     locals_ = [
-        [dict(d) for d in batch_optimal_experiment(
-            exp, s, DB, 2, criterion="determinant", strategy="joint", n_starts=6).designs]
+        [
+            dict(d)
+            for d in batch_optimal_experiment(
+                exp, s, DB, 2, criterion="determinant", strategy="joint", n_starts=6
+            ).designs
+        ]
         for s in samples
     ]
     eff = design_efficiencies(exp, [{"t": 0.5}, {"t": 2.0}], samples, reference_designs=locals_)
@@ -501,7 +537,9 @@ def test_efficiency_never_exceeds_one_against_each_samples_own_optimum() -> None
     assert np.all(singular == 0.0)
     with pytest.raises(ValueError, match="singular"):
         design_efficiencies(
-            exp, [{"t": 0.5}, {"t": 2.0}], samples,
+            exp,
+            [{"t": 0.5}, {"t": 2.0}],
+            samples,
             reference_designs=[[{"t": 1.0}, {"t": 1.0}]] * len(samples),
         )
 
@@ -513,15 +551,25 @@ def test_each_robust_mode_wins_on_its_own_measure() -> None:
     exp = Decay()
     samples = _decay_samples(10, seed=1)
     locals_ = [
-        [dict(d) for d in batch_optimal_experiment(
-            exp, s, DB, 2, criterion="determinant", strategy="joint", n_starts=8).designs]
+        [
+            dict(d)
+            for d in batch_optimal_experiment(
+                exp, s, DB, 2, criterion="determinant", strategy="joint", n_starts=8
+            ).designs
+        ]
         for s in samples
     ]
     designs = {}
     for mode in ("expected", "maximin"):
         res = robust_optimal_experiment(
-            exp, samples, DB, criterion="D", robust=mode, n_experiments=2,
-            n_starts=12, seed=0,
+            exp,
+            samples,
+            DB,
+            criterion="D",
+            robust=mode,
+            n_experiments=2,
+            n_starts=12,
+            seed=0,
         )
         designs[mode] = [dict(d) for d in res.designs]
         # the reported log dets must be the real ones

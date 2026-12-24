@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
 ### Added
 - `tests/test_adversarial_inference.py` cross-checks the statistical core against
   independent implementations, from a review that looked for a wrong number that
@@ -166,6 +168,12 @@ GUI and plates (from an adversarial review of the Streamlit app)
 
 CLI (from an adversarial review of the command line)
 
+- `discopt doe --help` opened with a hand-written list of the verbs that had
+  drifted: the whole `plate` verb, this release's headline feature, was missing
+  from it, so a user reading the help to find out what the tool does would not
+  learn that plate support exists. The list now names every verb, and a test
+  reads it back off the real parser so it cannot drift again. (Found by the
+  release checklist's own clean-venv smoke test.)
 - `new` accepted `is_center` as a factor, input, level factor or response name, and the
   centre-point flag then replaced the factor's own settings: a two-level factorial asked
   for with `--factor is_center:-1:1` wrote a runs sheet whose `is_center` column held
@@ -2172,7 +2180,8 @@ First public release on PyPI.
 ### Changed
 - Depend on `discopt>=0.6` from PyPI (removed the temporary `[tool.uv.sources]` git pin).
 
-[Unreleased]: https://github.com/jkitchin/discopt-doe/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/jkitchin/discopt-doe/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/jkitchin/discopt-doe/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/jkitchin/discopt-doe/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/jkitchin/discopt-doe/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/jkitchin/discopt-doe/compare/v0.7.1...v0.8.0

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "discopt-doe"
-version = "0.9.1"
+version = "0.10.0"
 description = "Design-of-experiments plugin for the discopt modeling language"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -16,7 +16,7 @@ dependencies = [
     # declared infeasible, a false `Unbounded` on a bounded LP, vectorized
     # models silently unrelaxed, and a non-zero `Constraint.rhs` silently
     # ignored through the public API. 0.9 split locally-found results into their
-    # own terminal statuses. The floor is now 0.10 (which pulls pounce-solver>=0.14).
+    # own terminal statuses. 0.10 pulled pounce-solver>=0.14.
     # 0.10 made JAX an optional extra; discopt.estimate and discopt.parametric,
     # which fim.py / model_based.py / workbook.py import, need it.
     # The floor is 0.17 (which pulls pounce-solver>=0.22).

@@ -182,3 +182,35 @@ def test_every_template_name_is_in_the_skill():
     text = _skill_text()
     missing = [t for t in doe.TEMPLATE_NAMES if t not in text]
     assert not missing, f"template names not in the skill: {missing}"
+
+
+# ---------------------------------------------------------------------------
+# ``discopt doe --help`` opens with a hand-written list of the verbs. It is the
+# first thing a user reads, and it had drifted: the whole ``plate`` verb, the
+# headline of its release, was missing from it.
+# ---------------------------------------------------------------------------
+
+
+def test_the_help_text_lists_every_verb() -> None:
+    """Read the real parser's description, not the source that writes it."""
+    import argparse
+
+    from discopt.doe import cli
+
+    root = argparse.ArgumentParser(prog="discopt")
+    cli.add_subparser(root.add_subparsers(dest="cmd"))
+    top = next(a for a in root._actions if isinstance(a, argparse._SubParsersAction))
+    description = top.choices["doe"].description or ""
+
+    match = re.search(r"Verbs: (.*?)\.\s", description)
+    assert match, f"no verb list in the description: {description!r}"
+    listed = {v.strip() for v in match.group(1).split(",") if v.strip()}
+
+    # top-level verbs only; `plate layout` and friends are checked elsewhere
+    registered = {v.split(" ")[0] for v in _cli_verbs()}
+    assert registered - listed == set(), (
+        f"verbs missing from `discopt doe --help`: {sorted(registered - listed)}"
+    )
+    assert listed - registered == set(), (
+        f"`discopt doe --help` lists verbs that do not exist: {sorted(listed - registered)}"
+    )
