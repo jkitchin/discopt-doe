@@ -403,7 +403,13 @@ def _linear_latent_samples(
     values, vectors = np.linalg.eigh(cov)
     root = vectors * np.sqrt(np.clip(values, 0.0, None))
     beta = coef[None, :] + rng.standard_normal((int(n_samples), len(coef))) @ root.T
-    return beta @ X.T + float(np.ravel(getattr(final, "intercept_", 0.0))[0])
+    # sigma_ is the posterior covariance in the basis the fit centred, so the draws
+    # apply it to X - X_offset_, as scikit-learn's own return_std does; the mean is
+    # put back afterwards and is exactly predict()'s.
+    offset = np.asarray(getattr(final, "X_offset_", 0.0), dtype=float).ravel()
+    mean = X @ coef + float(np.ravel(getattr(final, "intercept_", 0.0))[0])
+    centred = X - offset if offset.size in (1, X.shape[1]) else X
+    return (beta - coef[None, :]) @ centred.T + mean[None, :]
 
 
 def joint_latent_samples(
