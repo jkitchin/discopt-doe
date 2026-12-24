@@ -1,10 +1,34 @@
 """Write docs/notebooks/media-optimization.ipynb."""
+
 import json
 from pathlib import Path
 
 C = []
-def md(text): C.append({"cell_type": "markdown", "id": f"media-{len(C):02d}", "metadata": {}, "source": text.strip("\n").splitlines(keepends=True)})
-def code(text): C.append({"cell_type": "code", "id": f"media-{len(C):02d}", "execution_count": None, "metadata": {}, "outputs": [], "source": text.strip("\n").splitlines(keepends=True)})
+
+
+def md(text):
+    C.append(
+        {
+            "cell_type": "markdown",
+            "id": f"media-{len(C):02d}",
+            "metadata": {},
+            "source": text.strip("\n").splitlines(keepends=True),
+        }
+    )
+
+
+def code(text):
+    C.append(
+        {
+            "cell_type": "code",
+            "id": f"media-{len(C):02d}",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": text.strip("\n").splitlines(keepends=True),
+        }
+    )
+
 
 md(r"""
 # Optimizing a microbial growth medium

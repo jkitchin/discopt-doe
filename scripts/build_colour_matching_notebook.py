@@ -1,10 +1,34 @@
 """Write docs/notebooks/colour-matching.ipynb."""
+
 import json
 from pathlib import Path
 
 C = []
-def md(t): C.append({"cell_type": "markdown", "id": f"colour-{len(C):02d}", "metadata": {}, "source": t.strip("\n").splitlines(keepends=True)})
-def code(t): C.append({"cell_type": "code", "id": f"colour-{len(C):02d}", "execution_count": None, "metadata": {}, "outputs": [], "source": t.strip("\n").splitlines(keepends=True)})
+
+
+def md(t):
+    C.append(
+        {
+            "cell_type": "markdown",
+            "id": f"colour-{len(C):02d}",
+            "metadata": {},
+            "source": t.strip("\n").splitlines(keepends=True),
+        }
+    )
+
+
+def code(t):
+    C.append(
+        {
+            "cell_type": "code",
+            "id": f"colour-{len(C):02d}",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": t.strip("\n").splitlines(keepends=True),
+        }
+    )
+
 
 md(r"""
 # Matching a colour with a pH indicator
@@ -306,7 +330,7 @@ swings -- and both are identifiable from these same wells once the fit is writte
 in pH.
 """)
 
-code('''
+code("""
 def indicator(ph, pka, acid_form, base_form):
     base = 1.0 / (1.0 + 10.0 ** (pka - ph))
     return acid_form * (1 - base) + base_form * base
@@ -321,7 +345,7 @@ for w in EPS:
     print(f"  {w}: pKa {pka:.2f}   acid form {a_acid:.3f}   base form {a_base:.3f}"
           f"   RMSE {np.sqrt(np.mean(resid**2)):.4f}")
 print(f"  (true pKa {PKA_IND}, true end members {EPS})")
-''')
+""")
 
 md(r"""
 Three parameters per wavelength instead of fifteen, a recovered pKa within 0.02
@@ -458,8 +482,12 @@ included on purpose, which is the part most people leave out.
   cheapest well on the plate.
 """)
 
-nb = {"cells": C, "metadata": {"language_info": {"name": "python"}},
-      "nbformat": 4, "nbformat_minor": 5}
+nb = {
+    "cells": C,
+    "metadata": {"language_info": {"name": "python"}},
+    "nbformat": 4,
+    "nbformat_minor": 5,
+}
 out = Path("docs/notebooks/colour-matching.ipynb")
 out.write_text(json.dumps(nb, indent=1) + "\n")
 print(f"wrote {out} with {len(C)} cells")
