@@ -129,3 +129,56 @@ def test_skill_description_fits_the_spec():
     assert match, "description must be a folded (>-) block"
     description = " ".join(match.group(1).split())
     assert 0 < len(description) <= 1024, len(description)
+
+
+# ──────────────────────────────────────────────────────────────────
+# the CLI surface must be in the skill too
+# ──────────────────────────────────────────────────────────────────
+
+
+def _cli_verbs() -> list[str]:
+    """Every ``discopt doe`` verb, nested ones spelled ``plate layout``."""
+    import argparse
+
+    from discopt.doe import cli
+
+    root = argparse.ArgumentParser(prog="discopt")
+    cli.add_subparser(root.add_subparsers(dest="cmd"))
+    top = next(a for a in root._actions if isinstance(a, argparse._SubParsersAction))
+    doe_parser = top.choices["doe"]
+    verbs_action = next(a for a in doe_parser._actions if isinstance(a, argparse._SubParsersAction))
+    verbs: list[str] = []
+    for name, parser in verbs_action.choices.items():
+        nested = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+        if nested and name != "new":
+            # ``new``'s own subcommands are the design templates, which
+            # test_every_template_name_is_in_the_skill checks by name.
+            verbs += [f"{name} {inner}" for inner in nested[0].choices]
+        else:
+            verbs.append(name)
+    return sorted(set(verbs))
+
+
+def test_every_cli_verb_is_in_the_skill():
+    """A verb named nowhere in the skill bundle is one Claude will not offer.
+
+    This checks the body, the reference files and the agents together, as the
+    public-name test above does, so a verb documented only in
+    ``references/workbook-cli.md`` passes. It catches a verb that reaches none
+    of them.
+    """
+    text = _skill_text()
+    missing = [v for v in _cli_verbs() if v not in text]
+    assert not missing, f"CLI verbs not named anywhere in the skill: {missing}"
+
+
+def test_every_template_name_is_in_the_skill():
+    """The skill lists the template names so no shell round-trip is needed.
+
+    Thirteen of them (``box-behnken``, ``plackett-burman``, the Scheffe three,
+    the Latin squares, ...) were named only by their Python functions, so the
+    CLI spelling had to be guessed or looked up.
+    """
+    text = _skill_text()
+    missing = [t for t in doe.TEMPLATE_NAMES if t not in text]
+    assert not missing, f"template names not in the skill: {missing}"

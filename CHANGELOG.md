@@ -56,6 +56,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A notebook, *Designs on well plates*, and `benchmarks/plate_layouts`, which measures
   layouts against those of `designit`, `blocksdesign` and `wellshuffled`, and lists what other
   plate tools offer.
+- Two worked campaigns, under a new *Worked Examples* part of the book.
+  *Optimizing a microbial growth medium* screens eight medium components on one
+  96-well plate with a definitive screening design and then fits a Box-Behnken
+  surface to the three that survive; it quantifies what the position adjustment is
+  worth (here it recovers a real salt inhibition the raw readings miss, p = 0.27 to
+  p = 0.03) and ends with a stationary point outside the explored range, which is the
+  usual honest outcome. *Matching a colour with a pH indicator* designs a bounded
+  five-component blend of two acids, two bases and water read at two wavelengths; it
+  shows a Scheffé quadratic failing on a response that is sigmoid in a derived
+  quantity, replaces it with a three-parameter mechanistic fit, and judges candidate
+  recipes by whether they survive a 1% pipetting error rather than by fit quality.
 - Constraints on the runs, stated as data (#97). `constraints=[...]` takes these kinds:
   - `Limit("3*A + 12*B", upper=50)` bounds a known function of the settings, per run
     or, with `over="batch"`, as a total over the runs designed together. With
@@ -117,6 +128,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Most of these come from an adversarial review of 0.9.1, which looked for inputs where
 the package gave a wrong answer that looked normal, or silently did something other
 than what the user asked. Each of those fixes has a regression test.
+
+CLI (from an adversarial review of the command line)
+
+- `new` accepted `is_center` as a factor, input, level factor or response name, and the
+  centre-point flag then replaced the factor's own settings: a two-level factorial asked
+  for with `--factor is_center:-1:1` wrote a runs sheet whose `is_center` column held
+  True and False where it should have said -1 or +1, so one of its factors had no
+  settings and every analysis read those runs as centre points. It is now reserved for
+  factors and responses exactly as `replicate` is, in the CLI, the GUI and the library;
+  the two-level templates still write the column themselves, and real centre points,
+  which are marked by their values, are untouched.
+- `--input`, `--factor` and `--levels` refused an empty name but accepted one that was
+  only whitespace, which put a column in the runs sheet whose name the user cannot see.
 
 Classical analysis (from an adversarial review of the rest of the package)
 - A factor value standing for "not recorded" became a level of its own in
