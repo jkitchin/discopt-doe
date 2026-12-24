@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `tests/test_adversarial_inference.py` cross-checks the statistical core against
+  independent implementations, from a review that looked for a wrong number that
+  looks like a right one. ANOVA sums of squares, degrees of freedom, F and p are
+  checked against a Type-I fit in statsmodels over four design shapes;
+  profile-likelihood intervals against their closed form on a linear model at three
+  confidence levels; Hunter-Reiner against its documented formula; D-efficiency
+  against its definition; the robust modes against the measure each claims to
+  optimise; and `certify_design`'s bound against a search for any design of the same
+  size that beats it, in the two configurations where that bound is tight to parts
+  per billion. The review found no defect in `anova_report`, `level_means`,
+  `certify_design`, `profile_likelihood`, the discrimination criteria,
+  `design_efficiencies` or `robust_optimal_experiment`. Each new check was confirmed
+  to fail when the quantity it checks is deliberately broken, so the tests have
+  teeth rather than merely passing.
 - Well plates. `plate_layout` assigns the runs of any design to wells (6 to 1536, or
   any shape), balancing conditions and factor settings over plates, rows, columns and
   the edge. It handles controls (spread or in fixed wells), excluded wells, replicates,
