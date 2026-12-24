@@ -38,6 +38,7 @@ from discopt.doe.plate import (
     SAMPLE,
     PlateLayout,
     _is_number,
+    _RESERVED,
     _key,
     _number_by_first_use,
     _orthonormal,
@@ -276,8 +277,18 @@ def normalize_plates(
             raise ValueError(f"plate {p + 1}: the readings have no spread to scale by")
         out[on] = (y[on] - shift) / scale
     column = name or f"{response}_{method}"
-    if column in layout.rows[0] and column in (*layout.factors, "plate", "well", "row", "column"):
-        raise ValueError(f"{column!r} is already a column of the layout; choose another name")
+    if column in _RESERVED or column in layout.factors or column == response:
+        what = (
+            "holds the readings being normalized"
+            if column == response
+            else "is a factor of the design"
+            if column in layout.factors
+            else "is the layout's own"
+        )
+        raise ValueError(
+            f"name={column!r} {what}; normalizing into it would replace what it holds, "
+            "so choose another name"
+        )
     return replace(
         layout,
         rows=[{**r, column: None if math.isnan(v) else float(v)} for r, v in zip(layout.rows, out)],

@@ -118,6 +118,28 @@ Most of these come from an adversarial review of 0.9.1, which looked for inputs 
 the package gave a wrong answer that looked normal, or silently did something other
 than what the user asked. Each of those fixes has a regression test.
 
+Well plates (from an adversarial review of the plate work itself)
+- Every `discopt doe plate` verb would write its output over one of its own inputs when
+  given the same path: `plate layout c.xlsx -o c.xlsx` replaced the campaign workbook,
+  runs and recorded responses and all, with layout JSON, and `plate worklist`,
+  `analyze` and `dose-response` would do the same to the layout or the readings. Each
+  verb now refuses, as `discopt doe reuse` already did for workbooks, and refuses two
+  outputs that name one file.
+- A mistyped CSV of runs was read as a design: two columns of the same name silently
+  kept one, a row short of a value became a condition with a missing setting, and an
+  extra value was dropped. All three are refused now, by name and line number. Blank
+  lines, a BOM and quoted commas still read.
+- `normalize_plates(name=...)` would replace whatever column the name held. `name="y"`
+  overwrote the readings it had just normalized; `name="role"` replaced the column that
+  says which wells are controls, leaving a layout nothing downstream could read. It now
+  reserves the layout's own columns, the design's factors and the response, as
+  `with_response` already did, while still allowing a re-run over its own output.
+- The joint posterior draws behind `batch_strategy="thompson"` applied the posterior
+  covariance in the wrong basis for the `"response-surface"` surrogate, because
+  scikit-learn's `BayesianRidge` keeps `sigma_` in the basis its fit centred. The draws
+  were up to 30% too wide or too narrow, point by point, and disagreed with the
+  surrogate's own `predict_latent`. The GP path was always right.
+
 Constraints
 - `batch_optimal_experiment` with callable constraints could return runs that break
   them: `strategy="penalized"` ignored them when choosing among the candidates, and

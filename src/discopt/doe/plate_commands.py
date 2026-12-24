@@ -50,10 +50,64 @@ def _number(text: Any) -> Any:
 
 def _read_runs_csv(path: Path) -> list[dict[str, Any]]:
     with path.open(newline="", encoding="utf-8-sig") as fh:
-        rows = [{k: _number(v) for k, v in row.items() if k} for row in csv.DictReader(fh)]
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        if header is None:
+            raise _error(f"{path} is empty")
+        names = [h.strip() for h in header]
+        if repeated := sorted({h for h in names if h and names.count(h) > 1}):
+            raise _error(f"{path} has more than one column called {', '.join(repeated)}")
+        if not any(names):
+            raise _error(f"{path} has no column names in its first line")
+        rows = []
+        for n, values in enumerate(reader, start=2):
+            if not any(str(v).strip() for v in values):  # a blank line
+                continue
+            if len(values) != len(names):
+                raise _error(
+                    f"{path} line {n} has {len(values)} value(s) for {len(names)} column(s); "
+                    "every row needs a value for every column"
+                )
+            rows.append({k: _number(v) for k, v in zip(names, values) if k})
     if not rows:
         raise _error(f"{path} has no runs")
     return rows
+
+
+def _not_over_input(
+    outputs: Mapping[str, Path | None],
+    inputs: Mapping[str, Path | None],
+    *,
+    may_update: Mapping[str, str] | None = None,
+) -> None:
+    """Refuse an output path that is one of the command's own inputs, or another output.
+
+    Writing the layout over the run list, or the worklist over the layout, destroys what
+    the next step reads; the campaign workbook goes the same way. ``discopt doe reuse``
+    refuses this for workbooks, and so do the plate verbs.
+
+    ``may_update`` maps a flag to the one input it is allowed to write back to, for
+    ``--save-layout``, whose whole point is to keep the readings and the corrected
+    columns with the layout they belong to.
+    """
+    allowed = dict(may_update or {})
+    seen: dict[Path, str] = {}
+    for flag, path in outputs.items():
+        if path is None:
+            continue
+        here = Path(path).expanduser().resolve()
+        for name, source in inputs.items():
+            if source is None or here != Path(source).expanduser().resolve():
+                continue
+            if allowed.get(flag) == name:
+                break
+            raise _error(f"{flag} would write over {name} ({path}); write to a new file")
+        else:
+            if (other := seen.get(here)) is not None:
+                raise _error(
+                    f"{flag} and {other} are the same file ({path}); write to separate files"
+                )
+            seen[here] = flag
 
 
 def _read_runs_workbook(path: Path, which: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -204,6 +258,10 @@ def do_plate_layout(params: PlateLayoutParams) -> dict[str, Any]:
     from discopt.doe.plate import plate_layout
 
     source = Path(params.runs)
+    _not_over_input(
+        {"-o": params.output, "--csv": params.csv_path, "--plate-csv": params.plate_csv},
+        {"the runs it reads": source},
+    )
     runs, inputs = _runs_from(source, params.which)
     factors = _names(params.factors) or inputs
     try:
@@ -313,6 +371,7 @@ def do_plate_worklist(params: PlateWorklistParams) -> dict[str, Any]:
     """Turn a layout into the transfers that make up its wells."""
     from discopt.doe.plate import PlateLayout
 
+    _not_over_input({"-o": params.output}, {"the layout": params.layout})
     layout = _load_layout(params.layout)
     try:
         transfers = layout.worklist(
@@ -485,6 +544,11 @@ def do_plate_analyze(params: PlateAnalyzeParams) -> dict[str, Any]:
     from discopt.doe.assay import normalize_plates, plate_quality
     from discopt.doe.plate import plate_analysis
 
+    _not_over_input(
+        {"-o": params.output, "--plate-csv": params.plate_csv, "--save-layout": params.save_layout},
+        {"the layout": params.layout, "the readings": params.readings},
+        may_update={"--save-layout": "the layout"},
+    )
     layout = _attach_readings(_load_layout(params.layout), params)
     out: dict[str, Any] = {"layout_path": str(params.layout), "response": params.response}
     written: dict[str, str] = {}
@@ -621,6 +685,11 @@ def do_plate_curves(params: PlateCurvesParams) -> dict[str, Any]:
     """Fit a dose-response curve per group, with the position effects in the same fit."""
     from discopt.doe.assay import dose_response
 
+    _not_over_input(
+        {"-o": params.output, "--save-layout": params.save_layout},
+        {"the layout": params.layout, "the readings": params.readings},
+        may_update={"--save-layout": "the layout"},
+    )
     layout = _attach_readings(_load_layout(params.layout), params)
     position = _names(params.position)
     if position in (("none",), ("",)):
