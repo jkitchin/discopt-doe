@@ -118,6 +118,24 @@ Most of these come from an adversarial review of 0.9.1, which looked for inputs 
 the package gave a wrong answer that looked normal, or silently did something other
 than what the user asked. Each of those fixes has a regression test.
 
+Classical analysis (from an adversarial review of the rest of the package)
+- A factor value standing for "not recorded" became a level of its own in
+  `anova_report` and `level_means`: a blank cell, an empty string or a non-finite
+  number was counted as a setting the factor was run at. Each one took a run and a
+  degree of freedom with it, so three blank cells turned a two-level factor into a
+  five-level one (NaN compares unequal even to itself, so no two blanks shared a
+  level) and its F from 199 to 62, with nothing in the table naming the cause. The
+  response column was already refused for the same values, and the workbook reader
+  already refuses a value that is not one of the design's levels, so only rows
+  assembled by hand were affected. Both now refuse it, naming the row and the factor.
+  `level_means` previously raised a bare `StopIteration` out of its level lookup on
+  the same rows.
+- `alias_structure` took only `FactorialDesign`. Every other design object of this
+  package carries its runs in `rows` but is not itself a sequence, so
+  `alias_structure(full_factorial_design(...))` died with `TypeError:
+  'GeneralFactorialDesign' object is not iterable`. It now reads any of them, giving
+  what passing `design.rows` gave.
+
 Well plates (from an adversarial review of the plate work itself)
 - Every `discopt doe plate` verb would write its output over one of its own inputs when
   given the same path: `plate layout c.xlsx -o c.xlsx` replaced the campaign workbook,
