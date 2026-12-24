@@ -232,6 +232,7 @@ def anova_report(
             f"column(s) {missing} missing from some rows; every row must carry the "
             "response and every factor"
         )
+    _check_factor_values(rows, factors)
     rows = _normalize_numeric_text(rows, factors)
 
     y = []
@@ -817,6 +818,7 @@ def level_means(
             f"column(s) {missing} missing or blank in some rows; every row must carry the "
             "response and every factor"
         )
+    _check_factor_values(rows, factors)
     y = []
     for r in rows:
         try:
@@ -899,6 +901,33 @@ def _same_level(a: object, b: object) -> bool:
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         return abs(float(a) - float(b)) < 1e-12
     return str(a) == str(b)
+
+
+def _check_factor_values(rows: Sequence[Mapping[str, object]], factors: Sequence[str]) -> None:
+    """Refuse a factor value that cannot name a level.
+
+    A level is what the table compares, so a value standing for "not recorded" must
+    not become one. Each such value becomes a level of its own holding one run, which
+    spends a degree of freedom and changes every F and p in the table: three blank
+    cells turned a two-level factor into a five-level one and its F from 199 to 62.
+    NaN is the worst of them, since it compares unequal even to itself, so two blank
+    cells become two different levels. The response column is already refused for the
+    same values, and the workbook reader refuses a value that is not one of the
+    design's levels; this says the same for rows assembled by hand.
+    """
+    for f in factors:
+        for i, r in enumerate(rows, start=1):
+            v = r.get(f)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and not np.isfinite(v):
+                what = str(v)
+            elif v is None or (isinstance(v, str) and not v.strip()):
+                what = "blank"
+            else:
+                continue
+            raise ValueError(
+                f"row {i}: {f!r} is {what}, which cannot be a level of the factor. Enter the "
+                "level the run was assigned, or leave the run out of the analysis."
+            )
 
 
 def _factor_levels(

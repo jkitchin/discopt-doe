@@ -248,3 +248,90 @@ def test_stationary_point_ci_rejects_zero_dof():
     coef = dict(zip(names, [1.0, 0.1, 0.2, -1.0, -1.0, 0.1]))
     with pytest.raises(ValueError, match="dof"):
         stationary_point_ci(coef, np.eye(6) * 0.01, dof=0)
+
+
+# ─────────────────────────────────────────────────────────────────────
+# A value standing for "not recorded" must not become a level
+# ─────────────────────────────────────────────────────────────────────
+
+
+def _two_level_rows():
+    rng = np.random.default_rng(3)
+    return [
+        {"A": a, "B": b, "y": float(2 * a - b + rng.normal(0, 0.3))}
+        for a in (-1, 1)
+        for b in (-1, 1)
+        for _ in range(3)
+    ]
+
+
+@pytest.mark.parametrize("blank", [float("nan"), float("inf"), float("-inf"), None, "", "  "])
+@pytest.mark.parametrize("analyse", [anova_report, level_means])
+def test_a_blank_factor_cell_is_not_a_level(blank, analyse):
+    """It used to become one, changing every F and p in the table.
+
+    Each unrecorded value became a level of its own holding a single run. Three of
+    them turned a two-level factor into a five-level one (NaN compares unequal even
+    to itself, so no two blanks shared a level) and its F from 199 to 62, with
+    nothing in the output naming the cause: only the usual "unbalanced" note. The
+    response column was refused for exactly these values all along.
+    """
+    rows = [dict(r) for r in _two_level_rows()]
+    for i in (0, 3, 7):
+        rows[i]["A"] = blank
+    with pytest.raises(ValueError, match="cannot be a level|missing or blank"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            analyse(rows, "y", factors=["A", "B"])
+
+
+def test_the_refusal_names_the_row_and_the_factor():
+    rows = [dict(r) for r in _two_level_rows()]
+    rows[4]["B"] = float("nan")
+    with pytest.raises(ValueError, match=r"row 5: 'B' is nan"):
+        anova_report(rows, "y", factors=["A", "B"])
+
+
+@pytest.mark.parametrize("analyse", [anova_report, level_means])
+def test_level_means_and_anova_agree_about_what_a_level_is(analyse):
+    """The two used to disagree: one silently added a level, the other raised a bare
+    StopIteration out of its level lookup, on the same rows."""
+    rows = [dict(r) for r in _two_level_rows()]
+    rows[0]["A"] = float("nan")
+    with pytest.raises(ValueError):
+        analyse(rows, "y", factors=["A", "B"])
+
+
+def test_text_levels_and_clean_data_still_analyse():
+    rows = [dict(r) for r in _two_level_rows()]
+    table = anova_report(rows, "y", factors=["A", "B"])
+    effect_a = next(r for r in table.rows if r.source == "A")
+    assert effect_a.df == 1  # two levels, as recorded
+    assert effect_a.p is not None and effect_a.p < 1e-4
+    for i in range(len(rows)):
+        rows[i]["A"] = "low" if rows[i]["A"] < 0 else "high"
+    named = anova_report(rows, "y", factors=["A", "B"])
+    assert next(r for r in named.rows if r.source == "A").df == 1
+    assert level_means(rows, "y", factors=["A", "B"]) is not None
+
+
+def test_alias_structure_takes_the_packages_own_design_objects():
+    """It used to take only FactorialDesign.
+
+    Every other design object carries its runs in ``rows`` but is not itself a
+    sequence, so ``alias_structure(full_factorial_design(...))`` -- the obvious
+    call -- died with a bare ``TypeError: 'GeneralFactorialDesign' object is not
+    iterable``, while passing ``design.rows`` worked.
+    """
+    from discopt.doe import alias_structure, full_factorial_design, plackett_burman_design
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        full = full_factorial_design({"A": (-1, 1), "B": (-1, 1), "C": (-1, 1)})
+        pb = plackett_burman_design({f"x{i + 1}": (-1, 1) for i in range(7)})
+    from_object = alias_structure(full)
+    from_rows = alias_structure(full.rows, ["A", "B", "C"])
+    assert from_object.labels == from_rows.labels
+    np.testing.assert_allclose(from_object.correlation, from_rows.correlation)
+    assert from_object.words == ()  # a full factorial aliases nothing
+    assert alias_structure(pb).resolution == 3

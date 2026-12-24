@@ -299,6 +299,17 @@ def _coded_matrix(design: object, factors: Sequence[str] | None) -> tuple[np.nda
         X = np.array([[_code(r[f], *lo_hi[f]) for f in names] for r in design.rows], dtype=float)
         return X, names
 
+    # Every other design object of this package (GeneralFactorialDesign from
+    # full_factorial_design, orthogonal_array_design and the mixed-level designs)
+    # carries its runs in ``rows`` but is not itself a sequence, so it used to reach
+    # the row branch below and fail there with a bare "object is not iterable".
+    # Its rows are coded exactly as hand-written row dicts are, which is what
+    # passing ``design.rows`` did as a workaround.
+    if not isinstance(design, (np.ndarray, Sequence, Mapping)) and hasattr(design, "rows"):
+        if factors is None and getattr(design, "factors", None):
+            factors = list(design.factors)
+        design = list(design.rows)
+
     if isinstance(design, np.ndarray) or (
         isinstance(design, Sequence) and design and not isinstance(design[0], Mapping)
     ):
