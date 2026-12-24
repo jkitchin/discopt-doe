@@ -35,6 +35,14 @@ designs in detail). Read the relevant section before acting on those topics.
   user runs real experiments and records results in a spreadsheet:
   ```bash
   discopt doe templates                       # list built-in design templates
+  # the 26 template names, for `discopt doe new <name>`, in the order that command prints them:
+  #   linear polynomial-1d response-surface-2d response-surface-3d
+  #   scheffe-linear scheffe-quadratic scheffe-special-cubic
+  #   latin-square graeco-latin hyper-graeco-latin generalized-subset
+  #   orthogonal-array taguchi factorial-2level fractional-factorial
+  #   plackett-burman supersaturated definitive-screening
+  #   latin-hypercube maxpro uniform central-composite box-behnken doehlert
+  #   symbolic optimize
   discopt doe new response-surface-2d -o c.xlsx --input T:300:500 --input P:1:5 --n 8
   discopt doe status c.xlsx                    # campaign state + suggested next step
   discopt doe fit c.xlsx                       # estimate params from completed runs
@@ -299,8 +307,16 @@ design.active_constraints                        # the ones that restrict this r
 - None of this protects against a wrong model. For a safety limit say so, and advise a
   margin from elsewhere and an interlock.
 - The plate verbs are file-driven: `layout` writes `<workbook>.plate.json` (or `-o`),
-  and `worklist` and `analyze` read it back, so the readings can arrive days later. See
-  `references/workbook-cli.md`.
+  and `worklist`, `analyze` and `dose-response` read it back, so the readings can
+  arrive days later. See `references/workbook-cli.md`.
+- `plate dose-response` fits a four-parameter logistic per compound from a layout plus
+  readings, which is the usual readout of a plate titration (EC50/IC50, Hill slope).
+- Two worked campaigns are in the docs, and are the fastest way to see the plate
+  verbs in a real sequence: `media-optimization` (screen eight medium components on
+  one plate, then a response surface on the three that matter; shows what the
+  position adjustment is worth) and `colour-matching` (a bounded five-component
+  mixture read at two wavelengths; shows a Scheffe quadratic failing on a sigmoid
+  response, and testing a recipe against pipetting error rather than against fit).
 - `optimize_round(batch_strategy=...)`: `"auto"` (default) uses Thompson sampling
   from 8 runs per batch up, mean imputation below; `"thompson"` and `"fantasy"` force
   one. Use `"thompson"` for a plate-sized batch, then `plate_layout(...)` to place it.

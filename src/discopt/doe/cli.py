@@ -249,7 +249,7 @@ def _parse_input_spec(s: str) -> tuple[str, float, float]:
     if len(parts) != 3:
         raise argparse.ArgumentTypeError(f"expected 'name:lb:ub', got {s!r}")
     name, lb_s, ub_s = parts
-    if not name:
+    if not name.strip():
         raise argparse.ArgumentTypeError(f"input name is empty in {s!r}")
     try:
         lb = float(lb_s)
@@ -274,7 +274,7 @@ def _parse_levels_spec(s: str) -> tuple[str, list[object]]:
     if ":" not in s:
         raise argparse.ArgumentTypeError(f"expected 'name:L1,L2,...', got {s!r}")
     name, _, levels_s = s.partition(":")
-    if not name:
+    if not name.strip():
         raise argparse.ArgumentTypeError(f"factor name is empty in {s!r}")
     raw = [p.strip() for p in levels_s.split(",") if p.strip()]
     if len(raw) < 2:
@@ -334,7 +334,7 @@ def _parse_factor_pair(s: str) -> tuple[str, object, object]:
     if len(parts) != 3:
         raise argparse.ArgumentTypeError(f"expected 'name:LOW:HIGH', got {s!r}")
     name, lo_s, hi_s = parts
-    if not name:
+    if not name.strip():
         raise argparse.ArgumentTypeError(f"factor name is empty in {s!r}")
 
     def _maybe_num(v: str) -> object:

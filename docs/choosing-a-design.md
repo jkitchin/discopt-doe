@@ -228,7 +228,9 @@ randomized makes whole-plot effects look far more significant than they are.
 well a run goes in matters as much as which runs you choose. `plate_layout`
 takes any design on this page and spreads its conditions evenly over the plate,
 and `plate_analysis` removes the position effects from the readings. See
-{doc}`notebooks/well-plates`.
+{doc}`notebooks/well-plates` for the mechanics, and
+{doc}`notebooks/media-optimization` for a two-plate campaign that screens eight
+medium components and then puts a response surface on the three that survive.
 
 ## Where is the optimum? — response surfaces
 
@@ -435,6 +437,10 @@ vertices, edge and face centroids, and the overall centroid
 {cite:p}`mclean1966`. `to_pseudo_components` rescales the region so the
 standard Scheffé designs apply again. The optimal-design templates accept the
 same bounds and refuse ones that no blend can satisfy.
+{doc}`notebooks/colour-matching` works a bounded five-component blend end to
+end, and is also a warning: where the response is sigmoid in a derived quantity
+(there, colour through pH), the Scheffé polynomial fits badly however good the
+design is, and the fix is a smaller mechanistic model rather than more runs.
 
 ## Your own model
 

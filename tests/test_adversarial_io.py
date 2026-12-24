@@ -523,3 +523,99 @@ def test_unbalanced_note_is_printed_once(tmp_path) -> None:
     _fill(path, "y", [*YS[:7], None])
     out = do_anova({"workbook": str(path)})
     assert out["summary"].lower().count("unbalanced") == 1
+
+
+# ──────────────────────────────────────────────────────────────────
+# is_center is the workbook's own column, not a factor name
+# ──────────────────────────────────────────────────────────────────
+
+
+def test_is_center_is_reserved_like_replicate() -> None:
+    """It used to be absent from the reserved set that every other one is in.
+
+    ``anova`` reads ``is_center`` as the centre-point flag, so a factor of that
+    name is not a factor at all.
+    """
+    assert "is_center" in RESERVED_COLUMN_NAMES
+
+
+def test_a_factor_named_is_center_is_refused(tmp_path) -> None:
+    """It used to be accepted, and the flag then replaced the factor's settings.
+
+    ``new factorial-2level --factor is_center:-1:1 --factor B:-1:1 --center-points 2``
+    wrote a runs sheet whose ``is_center`` column held True and False -- the
+    centre-point flag -- where it should have said -1 or +1. The design could not be
+    run: one of its two factors had no settings, and every analysis then read those
+    runs as centre points.
+    """
+    out = tmp_path / "w.xlsx"
+    rc = _cli(
+        "new",
+        "factorial-2level",
+        "--factor",
+        "is_center:-1:1",
+        "--factor",
+        "B:-1:1",
+        "--center-points",
+        "2",
+        "-o",
+        str(out),
+    )
+    assert rc == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("new", "linear", "--input", "is_center:0:10", "--input", "B:0:10", "--n", "4"),
+        ("new", "latin-square", "--levels", "is_center:a,b,c", "--levels", "B:1,2,3"),
+        ("new", "linear", "--input", "A:0:10", "--n", "2", "--response", "is_center"),
+    ],
+)
+def test_is_center_is_refused_as_an_input_a_level_factor_and_a_response(tmp_path, argv) -> None:
+    out = tmp_path / "w.xlsx"
+    assert _cli(*argv, "-o", str(out)) == 1
+    assert not out.exists()
+
+
+def test_center_points_still_work_and_are_found_by_the_analysis(tmp_path) -> None:
+    """The fix must not touch the real centre points, which are marked by value."""
+    out = tmp_path / "w.xlsx"
+    assert (
+        _cli(
+            "new",
+            "factorial-2level",
+            "--factor",
+            "A:-1:1",
+            "--factor",
+            "B:-1:1",
+            "--center-points",
+            "2",
+            "-o",
+            str(out),
+        )
+        == 0
+    )
+    wb = openpyxl.load_workbook(out)
+    ws = wb["runs"]
+    header = [c.value for c in ws[1]]
+    assert "is_center" not in header
+    rows = [dict(zip(header, r)) for r in ws.iter_rows(min_row=2, values_only=True)]
+    assert sum(1 for r in rows if r["A"] == 0 and r["B"] == 0) == 2
+
+
+@pytest.mark.parametrize(
+    "parse,spec",
+    [
+        (_parse_input_spec, " :0:10"),
+        (_parse_input_spec, "\t:0:10"),
+        (_parse_factor_pair, "  :-1:1"),
+        (_parse_levels_spec, " :a,b,c"),
+    ],
+)
+def test_a_name_of_only_whitespace_is_as_empty_as_the_empty_name(parse, spec) -> None:
+    """An empty name was refused; a space was accepted, and the sheet then carried a
+    column whose name the user cannot see."""
+    with pytest.raises(argparse.ArgumentTypeError, match="is empty"):
+        parse(spec)

@@ -19,6 +19,10 @@ parts:
       - file: notebooks/uniform-designs
       - file: notebooks/mixed-level-designs
       - file: notebooks/doehlert-designs
+  - caption: Worked Examples
+    chapters:
+      - file: notebooks/media-optimization
+      - file: notebooks/colour-matching
   - caption: Model-Based & Sequential DoE
     chapters:
       - file: notebooks/model_based_doe

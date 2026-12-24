@@ -84,7 +84,11 @@ SHEET_ANOVA = "anova"
 # templates as an extra column, so it is reserved for factors and responses but
 # may be passed as an ``extra_columns`` entry.
 BOOKKEEPING_COLUMNS: frozenset[str] = frozenset({"run_id", "batch", "measured_at", "run_order"})
-RESERVED_COLUMN_NAMES: frozenset[str] = BOOKKEEPING_COLUMNS | {"replicate"}
+# ``is_center`` is the same case as ``replicate``: the two-level templates write it
+# themselves, and every analysis reads it as the centre-point flag (see
+# ``anova._center_rows``), so a factor of that name would be replaced by the flag and
+# the design would say True/False where it should say what to set the factor to.
+RESERVED_COLUMN_NAMES: frozenset[str] = BOOKKEEPING_COLUMNS | {"replicate", "is_center"}
 
 # Instructions sheet layout: a list of (style, text) blocks rendered top-to-bottom.
 # Styles: "title" (large bold), "h2" (bold section header), "body" (wrapped prose),
