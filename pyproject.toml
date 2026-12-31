@@ -19,8 +19,8 @@ dependencies = [
     # own terminal statuses. 0.10 pulled pounce-solver>=0.14.
     # 0.10 made JAX an optional extra; discopt.estimate and discopt.parametric,
     # which fim.py / model_based.py / workbook.py import, need it.
-    # The floor is 0.17 (which pulls pounce-solver>=0.22).
-    "discopt[jax]>=0.17",
+    # The floor is 0.19 (which pulls pounce-solver>=0.24.1).
+    "discopt[jax]>=0.19",
     "jax>=0.4",          # fim.py / model_based.py use jax directly
     "numpy>=1.24",
     "scipy>=1.10",
