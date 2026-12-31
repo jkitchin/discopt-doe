@@ -58,7 +58,7 @@ package; both share the same `Experiment` interface.
 
 ## Install
 
-Both `discopt-doe` and its `discopt>=0.17` dependency are published on
+Both `discopt-doe` and its `discopt>=0.19` dependency are published on
 [PyPI](https://pypi.org/project/discopt-doe/), so pip resolves everything:
 
 ```bash

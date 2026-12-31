@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Requires `discopt>=0.19` (was 0.17), which pulls `pounce-solver>=0.24.1`.
+
 ## [0.10.0] - 2026-12-24
 
 ### Added

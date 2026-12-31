@@ -433,7 +433,7 @@ wheels = [
 
 [[package]]
 name = "discopt"
-version = "0.17.0"
+version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "highspy" },
@@ -441,13 +441,13 @@ dependencies = [
     { name = "pounce-solver" },
     { name = "scipy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bc/04/4d6c90d9ab35d8da14702b92837fb7d08dfeaba9b6a85e880153a041e051/discopt-0.17.0.tar.gz", hash = "sha256:a462f413971b288b51b08e30b9951014c507e7a3578f2f7d8af7c64bd0234ba5", size = 8166036, upload-time = "2026-12-19T14:52:17.05Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/87/32/2f6d429b3ee1ae91d09a9c5715a3fa84bde4ba15b8aa86d09c9a3f27110b/discopt-0.19.0.tar.gz", hash = "sha256:e4dd51347002526f3df80e13b4411d0ce1598282932a32aef6e70574a94ba76d", size = 9008859, upload-time = "2026-12-31T03:47:20.666Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f6/60/8fc91f56f34e28da999f6adf7030432c3f6c54a42eb1b1f45ddb315f8764/discopt-0.17.0-cp312-abi3-macosx_10_12_x86_64.whl", hash = "sha256:99a610d192aa59b97614853ec3af7de57dc49868703d175f3bd57f751c10bca0", size = 9099188, upload-time = "2026-12-19T14:52:06.361Z" },
-    { url = "https://files.pythonhosted.org/packages/5c/06/2ba13083eed110158c5b9b50b987fcb2b1e1ddca67f42072990ecd41bc54/discopt-0.17.0-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:165b0db3814d5358c2b6e5aea1b599147c5b26f4e901224d515c95ea8545be94", size = 8798036, upload-time = "2026-12-19T14:52:08.723Z" },
-    { url = "https://files.pythonhosted.org/packages/e9/1a/b853a271a2f26871fa0fee97c3458f94792f2616845bf2bbba6aced8e0e7/discopt-0.17.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:c53781c101fb365f2da135293da8f53bc4fb12297e75d8842650a58b5a62cc54", size = 9038089, upload-time = "2026-12-19T14:52:10.578Z" },
-    { url = "https://files.pythonhosted.org/packages/25/8c/82367597a7a90fbe2801c8055bb7e77a12002cee8b4c0a595b880453a51b/discopt-0.17.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:7694209aa1754f1692daab250a6267a8e76c1a35dea944dd50e09baf71a7dd4f", size = 9309650, upload-time = "2026-12-19T14:52:12.513Z" },
-    { url = "https://files.pythonhosted.org/packages/30/12/0d15928d9d641a33eb4676f2209ada837c2c6c8af050af8342a7fd3ca842/discopt-0.17.0-cp312-abi3-win_amd64.whl", hash = "sha256:969eed199d5be754090996b3c54a5b4eba74532e0dc5d1325a549ba1a0fa6854", size = 9162761, upload-time = "2026-12-19T14:52:14.455Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/39/d737455469d2a84acd04381900beba98739c2177cc5910ae1c4c55f95fb8/discopt-0.19.0-cp312-abi3-macosx_10_12_x86_64.whl", hash = "sha256:449d2b1203d2aa1be2f623813c09d1618e5e07149311a7c10ce341032bd77eaf", size = 16438722, upload-time = "2026-12-31T03:47:09.338Z" },
+    { url = "https://files.pythonhosted.org/packages/da/54/dc0277500ba36eecdc0bc543598c9de8f6e752dfabd9c79b245bba61b4f9/discopt-0.19.0-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:7dcc509535c0ea71b751c51346d4ab5d7ae7ddff63b796e76d42bd08f6f0d4fd", size = 15657177, upload-time = "2026-12-31T03:47:11.937Z" },
+    { url = "https://files.pythonhosted.org/packages/53/41/01c36ccadeb61c07929edbf9abb660130c1762a50682812b320d808d258d/discopt-0.19.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:24d09343efd87c22611171e5cfa6f3d465814339b2b57d8320732468ead45ec9", size = 16270734, upload-time = "2026-12-31T03:47:14.038Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/80/3ca3fc3a8c7cb3bb19331c63595b31b91d291ba8191df02e50c7a300956c/discopt-0.19.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:8da4743aac8bdbedd64b5af1c9cae229253a6a52a043edeec851a9c8e3d72847", size = 16938027, upload-time = "2026-12-31T03:47:16.147Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/d5/00b58d1b387511ef6fe026e0ba73d3e444fcd170b3bf9b3dada1548dd641/discopt-0.19.0-cp312-abi3-win_amd64.whl", hash = "sha256:865e4e2cc14d479a80148270371f38efdfb4b74232a8ca9dc76ca992b89f3f5f", size = 16750614, upload-time = "2026-12-31T03:47:18.345Z" },
 ]
 
 [package.optional-dependencies]
@@ -458,7 +458,7 @@ jax = [
 
 [[package]]
 name = "discopt-doe"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "." }
 dependencies = [
     { name = "discopt", extra = ["jax"] },
@@ -501,7 +501,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "diffrax", marker = "extra == 'diffrax'", specifier = ">=0.7" },
-    { name = "discopt", extras = ["jax"], specifier = ">=0.17" },
+    { name = "discopt", extras = ["jax"], specifier = ">=0.19" },
     { name = "jax", specifier = ">=0.4" },
     { name = "matplotlib", marker = "extra == 'gui'", specifier = ">=3.5" },
     { name = "numpy", specifier = ">=1.24" },
@@ -1872,19 +1872,19 @@ wheels = [
 
 [[package]]
 name = "pounce-solver"
-version = "0.22.0"
+version = "0.25.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "scipy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ff/a4/4e35220a2a88385b2dfbba87eb3454bd500253834e19c7be5cdefdd3f2af/pounce_solver-0.22.0.tar.gz", hash = "sha256:297a1d7802fa40a5a457edf607e878eceaacc0bfcd31ed8ef7cabfa87896da02", size = 5685618, upload-time = "2026-12-18T22:45:45.802Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bd/0d/b76fff4fe2e28bea00f416677306acb681ad097f0fe1206665022cff447d/pounce_solver-0.25.0.tar.gz", hash = "sha256:21a8ede5bbbf68b75a458bfd4d050ec52b56ecaf7e4b43ede4ca7cd27859bb23", size = 6076121, upload-time = "2026-12-29T01:23:42.733Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/da/f4/d144ecb969f19a4dbe502393751c4040b5ad3d9a42d681eec201936eee32/pounce_solver-0.22.0-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:a2879ae8999e203a4c8abc7d60c211269d1379ac0caf68374fe217db182535e2", size = 13285534, upload-time = "2026-12-18T22:45:26.643Z" },
-    { url = "https://files.pythonhosted.org/packages/a7/1a/a89cb57ceb35c506f5af6ffa26ac06d10ba2d8f1f66b72ff145da967f1dd/pounce_solver-0.22.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:69fb5653e246023dae43c964bf0077b9f251ac75014e2c50494e4da557c82b54", size = 11979511, upload-time = "2026-12-18T22:45:30.226Z" },
-    { url = "https://files.pythonhosted.org/packages/0a/53/0cab6d6d7ea56ff0fb7b765ffaea6967edaac6cd3388e31474a9138473f9/pounce_solver-0.22.0-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:3c596dcaf5690aaf0592b715e13848bb45e8fbf136707f9a14b947350a789cbc", size = 26924741, upload-time = "2026-12-18T22:45:34.428Z" },
-    { url = "https://files.pythonhosted.org/packages/b5/5d/86368b6a2873ef47a3d4841864d664280b048d2a0ef71e03401816e75881/pounce_solver-0.22.0-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:81b442268328ae3fe3cc01daf94c08ed2ab038be47a556ca2b55ccdac6f09887", size = 31198449, upload-time = "2026-12-18T22:45:39.088Z" },
-    { url = "https://files.pythonhosted.org/packages/45/bc/9ba8d8a71b60c212e1c742688ba32c36d6bccdd7d0b184c5b15150ca8dbe/pounce_solver-0.22.0-cp39-abi3-win_amd64.whl", hash = "sha256:eed96834fd95712969aefb8959e27de7a7f1166a87e334b53edb2d9212a5ca35", size = 14149257, upload-time = "2026-12-18T22:45:43.161Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/70/dad493b130f2d64dbd581cd9a4187c9a0a39224529aedb356c536da953df/pounce_solver-0.25.0-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:a6d5fb24d0ddac79d6226b860695acd17efc78c34462fe2945a2a241ae1fc8d3", size = 14569789, upload-time = "2026-12-29T01:23:29.467Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/24/93b36fd22f1d4aa15080df26fd0555c07bfb93f443a0facbc9f7df3d12ee/pounce_solver-0.25.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:44846af4954ea7c3172d45713119699a40fb799f5538675c69150b3795f7fcfa", size = 13011949, upload-time = "2026-12-29T01:23:32.008Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/85/d1ecc44cd9a4c5a162fa8b7195d1eec32855b5a1b9e0e57d4a6d2cc21794/pounce_solver-0.25.0-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0509c0b88b3183097b3e3c11a5155713789960761a0c90ceecb290b36eea05e6", size = 29247916, upload-time = "2026-12-29T01:23:34.417Z" },
+    { url = "https://files.pythonhosted.org/packages/22/aa/40caed3bc13ff93e9aa51905c1ad4e841b4fb53f6a1a2094a03c07baa1e4/pounce_solver-0.25.0-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:7ea765acfa2dbd66c30a4268c28590be1b2866500dc4a93ed83aba7180c349b2", size = 34192210, upload-time = "2026-12-29T01:23:37.604Z" },
+    { url = "https://files.pythonhosted.org/packages/df/7b/c4ea564100372c5693c55e0a871aff26b0f9ddb6c09b96784650d5534cef/pounce_solver-0.25.0-cp39-abi3-win_amd64.whl", hash = "sha256:acccf19d5a8d29da372d9a93ef52c90f855280213105dc71f4f0577ae7844a8a", size = 15622885, upload-time = "2026-12-29T01:23:40.437Z" },
 ]
 
 [[package]]
